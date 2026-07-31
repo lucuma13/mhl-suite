@@ -4,7 +4,7 @@ Cross-dialect discovery and verification orchestrator.
 The engine behind the `mhlver` CLI, in two halves that feed each other:
 
 Discovery finds every MHL under a path and classifies it once into typed items
-— ClassicManifest for a classic (v1) file, AscmhlHistory for an ASC MHL History
+- ClassicManifest for a classic (v1) file, AscmhlHistory for an ASC MHL History
 (one item per History, however many generation manifests its ascmhl/ folder
 holds; a History nested inside another discovered History's media directory is
 folded into the outer item, spec 5.3.2/5.3.3).
@@ -15,7 +15,7 @@ authoritative (is_ascmhl_v2 reads only the root start-tag), so a classic v1
 file is never treated as ASC-MHL even inside a folder named `ascmhl`; the
 folder-name check is a pure performance gate.
 
-verify_item() then runs the right dialect verify for each item — classic via
+verify_item() then runs the right dialect verify for each item - classic via
 classic_verify, ASC-MHL via ascmhl_history, both in-process through the shared
 engine. It is print-free: it returns structured ManifestResults and emits
 per-manifest StatusLine render data through an injected `emit` callback, so the
@@ -71,7 +71,7 @@ def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
 
     Reads only the root start-tag (iterparse, stopping at the first element)
     and checks for the ASC-MHL v2 namespace (urn:ASC:MHL:v2.0) or a `version`
-    whose major component is > 1 — so a future 2.x/3.x is recognised even
+    whose major component is > 1 - so a future 2.x/3.x is recognised even
     without the namespace. Any parse/read error yields False (treat as
     not-v2); the malformedness surfaces later where the file is actually
     verified.
@@ -101,7 +101,7 @@ class ClassicManifest:
 
     def try_parsed(self) -> "ParsedManifest | None":
         """
-        The parsed manifest, cached; None when it is malformed — the verify
+        The parsed manifest, cached; None when it is malformed - the verify
         pass re-parses then and reports the real error, so nothing is lost by
         swallowing it here.
         """
@@ -144,7 +144,7 @@ class AscmhlHistory:
     def try_history(self) -> "History | None":
         """
         The loaded history, cached; None when loading fails (broken chain,
-        malformed XML, …) — the verify pass reloads then and reports the real
+        malformed XML, …) - the verify pass reloads then and reports the real
         error with its pinned code.
         """
         if self._history is None and not self._load_failed:
@@ -186,7 +186,7 @@ def classify(mhl_file: Path) -> DiscoveredItem:
     Classify a single manifest path into its typed item.
 
     A v2 manifest stands for its whole History: the item collects every
-    sibling generation file — by the loader's own rule (the NNNN_* naming
+    sibling generation file - by the loader's own rule (the NNNN_* naming
     convention and a v2 header), so a stray classic manifest sitting inside
     the ascmhl/ folder is never mistaken for a generation.
     """
@@ -206,7 +206,7 @@ def discover(src: Path) -> list[DiscoveredItem]:
     Find and classify every manifest under `src` (or `src` itself when it is a
     file), sorted by path with ASC MHL Histories deduplicated twice over: a
     History's generations verify as one unit, so its ascmhl/ folder contributes
-    a single item however many .mhl files it holds — and a History nested
+    a single item however many .mhl files it holds - and a History nested
     inside another discovered History's media directory contributes none. Hash
     records live in the History closest to the file and the whole record set is
     assembled across nested Histories (spec 5.3.2/5.3.3), so the outer item
@@ -240,7 +240,7 @@ def discover(src: Path) -> list[DiscoveredItem]:
 # -----------------------------------------------------------------------------
 # A verify produces one or more StatusLine values describing what to print:
 # which dispatch table, the exit code, the target label, and the per-file
-# output text. The orchestrator never prints — it hands these to the injected
+# output text. The orchestrator never prints - it hands these to the injected
 # `emit` callback, which the CLI turns into coloured terminal output. Emitting
 # per manifest as the loop yields it preserves live status streaming;
 # `emit=None` discards (a library caller that only wants the ManifestResults).
@@ -277,13 +277,13 @@ def _emit(
 # Wording note: the per-file detail (which files, what kind of failure) comes
 # from the render module's structured `[ERROR] <category>: <path>` lines, which
 # are self-explanatory standalone. The tables therefore only say "this manifest
-# failed" — the lines below the status explain why. The exit code itself still
+# failed" - the lines below the status explain why. The exit code itself still
 # encodes the precise failure category for tooling.
 
 _CLASSICMHL_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("✅ MHL verified: {target}", "success"),
     ExitCode.ERROR: (
-        "🚨 Verification Error: {target} — file not found or invalid argument (not an MHL file).",
+        "🚨 Verification Error: {target} - file not found or invalid argument (not an MHL file).",
         "warning",
     ),
     ExitCode.MISSING: ("❌ Verification failed: {target}", "error"),
@@ -302,7 +302,7 @@ _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
 _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("✅ ASC-MHL verified: {target}", "success"),
     # The append the spec mandates could not happen (or the engine balked at
-    # the target) — the notice lines above the status carry the specifics.
+    # the target) - the notice lines above the status carry the specifics.
     ExitCode.ERROR: ("🚨 ASC-MHL verification error: {target}", "warning"),
     ExitCode.MISSING: ("❌ ASC-MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC-MHL verification failed: {target}", "error"),
@@ -334,12 +334,12 @@ _ASCMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
 
 
 # -----------------------------------------------------------------------------
-# verify_item — per-item dispatch
+# verify_item - per-item dispatch
 # -----------------------------------------------------------------------------
 
 
 def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[int, tuple[str, str]]") -> ManifestResult:
-    """Fold one item's VerifyReport into the report model (entries carried as-is — same type)."""
+    """Fold one item's VerifyReport into the report model (entries carried as-is - same type)."""
     if report.code == 0:
         mstatus = "ok"
     elif report.entries:
@@ -372,11 +372,11 @@ def verify_item(
 
     Verifying an ASC MHL History appends a new generation recording the
     results, as spec 5.6.4 requires; `read_only` keeps the check from writing
-    anything (a flatten → manifest-verify, spec 5.6.7/5.6.4 — for locked or
+    anything (a flatten → manifest-verify, spec 5.6.7/5.6.4 - for locked or
     WORM media). Classic MHL verification never writes either way. `size_only`
     requests the fast size-only check and `schema` validates against the
     bundled XSDs instead of verifying; neither computes content hashes, so
-    neither is a spec 5.6.4 verification to record — no generation is
+    neither is a spec 5.6.4 verification to record - no generation is
     appended. `emit`, if given, receives a StatusLine per manifest for the CLI
     to render; `on_bytes` advances a progress bar as each file is hashed (per
     chunk, possibly from worker threads). `on_total`, if given, receives the
@@ -453,7 +453,7 @@ def _verify_and_append(
 ) -> "tuple[VerifyReport, list[str]]":
     """
     The conformant default: verify the managed data set and append a new
-    generation recording the results (spec 5.6.4/5.6.5), via the generation engine —
+    generation recording the results (spec 5.6.4/5.6.5), via the generation engine -
     which also propagates generations through nested histories (spec 5.3.2).
     The report carries verify semantics (its code treats unknown files as drift).
 

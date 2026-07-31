@@ -22,16 +22,22 @@ from mhl_suite.verify import VerifyReport
 
 from .helpers import make_mhl_with_size, make_package, make_tree
 
-# Minimal ASC-MHL v2 manifest body — enough for is_ascmhl_v2()'s header check
+# Minimal ASC-MHL v2 manifest body - enough for is_ascmhl_v2()'s header check
 # (namespace + version) to classify a file as ASC-MHL during selection. Dedup
 # groups generations by their `ascmhl/` package only when the header says v2.
 _V2_MHL = b'<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"/>'
+
+# Windows reserved device names: creating a directory/file with one of these
+# stems (any case) fails with WinError 3, regardless of extension.
+_WINDOWS_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+)
 
 # Hypothesis strategy for valid filename stems: Unicode letters, digits and
 # symbols (including emoji), plus "_-". We keep only NFC-normalised stems so two
 # "distinct" names can't collapse onto the same file on a
 # normalisation-insensitive filesystem (APFS/HFS+), and skip leading "._" (the
-# resource-fork filter) and blanks.
+# resource-fork filter), blanks, and Windows-reserved device names.
 _filename_stem = strategies.text(
     alphabet=strategies.characters(
         whitelist_categories=("Ll", "Lu", "Nd", "So"),
@@ -39,7 +45,14 @@ _filename_stem = strategies.text(
     ),
     min_size=1,
     max_size=20,
-).filter(lambda s: not s.startswith("._") and s.strip() and unicodedata.is_normalized("NFC", s))
+).filter(
+    lambda s: (
+        not s.startswith("._")
+        and s.strip()
+        and unicodedata.is_normalized("NFC", s)
+        and s.upper() not in _WINDOWS_RESERVED_NAMES
+    )
+)
 
 _generations_per_pkg = strategies.integers(min_value=1, max_value=4)
 
@@ -120,7 +133,7 @@ class TestDiscover:
     def test_ascmhl_folder_directly_under_scan_root_yields_latest(self, tmp_path):
         """
         An ascmhl/ immediately under the scan root (no package dir) still dedups
-        to exactly one item — represented by the latest generation.
+        to exactly one item - represented by the latest generation.
         """
         make_tree(
             tmp_path,
@@ -140,7 +153,7 @@ class TestDiscover:
         contributes no item of its own: hash records live in the History
         closest to the file and the loader assembles the full record set
         across nested Histories (spec 5.3.2/5.3.3), so the outer item already
-        covers it — a second item would verify its files twice (and append a
+        covers it - a second item would verify its files twice (and append a
         second, unreferenced generation when recording).
         """
         make_tree(
@@ -174,7 +187,7 @@ class TestDiscover:
         """
         Dialect is decided by the header, not the folder name: a classic v1
         manifest that happens to sit inside an `ascmhl/` folder passes through
-        as its own classic item instead of being folded into — and distorting —
+        as its own classic item instead of being folded into - and distorting -
         the real v2 package's generation dedup.
         """
         make_tree(

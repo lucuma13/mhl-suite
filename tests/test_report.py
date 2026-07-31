@@ -140,7 +140,7 @@ class TestRenderReportDetails:
     def test_summary_existence_only_verdict_is_labelled_distinctly(self):
         """
         An existence-only entry (null, no <size>) downgrades the global verdict
-        to a warning and is labelled EXISTENCE-ONLY — never SIZE-ONLY, since no
+        to a warning and is labelled EXISTENCE-ONLY - never SIZE-ONLY, since no
         size was checked.
         """
         mr = report.ManifestResult(
@@ -218,8 +218,8 @@ class TestRenderReportDetails:
 
     def test_issues_section_collects_non_ok_across_manifests(self):
         """
-        The Issues section surfaces every non-OK entry — including unknown/not-recorded
-        warnings and manifest-level errors — pulled above the per-manifest
+        The Issues section surfaces every non-OK entry - including unknown/not-recorded
+        warnings and manifest-level errors - pulled above the per-manifest
         Manifests section.
         """
         good = report.ManifestResult(

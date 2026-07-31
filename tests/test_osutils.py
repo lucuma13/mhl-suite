@@ -1,5 +1,5 @@
 """
-Tests for mhl_suite.osutils — friendly_hostname, supports_color and resolve_on_disk.
+Tests for mhl_suite.osutils - friendly_hostname, supports_color and resolve_on_disk.
 
 The CLI wiring that consumes the resolver (the "did you mean" not-found hint)
 lives with the CLI tests; the resolver tests here pin it against a simulated
@@ -62,7 +62,7 @@ class TestFriendlyHostname:
     def test_scutil_decoded_as_utf8_regardless_of_locale(self, monkeypatch):
         """
         scutil output must be decoded as UTF-8, not via the (possibly ASCII)
-        locale — otherwise a ComputerName with a curly apostrophe, accent, or
+        locale - otherwise a ComputerName with a curly apostrophe, accent, or
         emoji would raise UnicodeDecodeError under LANG=C. A non-ASCII name must
         round-trip intact.
         """
@@ -93,7 +93,7 @@ class TestFriendlyHostname:
 class TestToTerminalSep:
     """
     to_terminal_sep renders the canonical forward-slash path with the platform
-    separator — the one place we leave the forward-slash form. Both CLIs route
+    separator - the one place we leave the forward-slash form. Both CLIs route
     terminal output through it, so the same manifest shows the same separators
     whichever tool verified it.
     """
@@ -182,7 +182,7 @@ class TestResolveOnDisk:
 
     The host filesystem on dev machines (APFS) is normalization-*insensitive*
     and cannot host coexisting NFC + NFD entries, so the sensitive-FS behaviour
-    — the entire reason the resolver exists — must be exercised with patched
+    - the entire reason the resolver exists - must be exercised with patched
     lexists/scandir rather than real files.
     """
 
@@ -199,7 +199,7 @@ class TestResolveOnDisk:
 
     def test_fast_path_literal_hit_does_not_scandir(self, monkeypatch):
         """When the literal path exists, resolution returns it without scanning
-        — the common case, and the only correct choice when forms coexist."""
+        - the common case, and the only correct choice when forms coexist."""
         nfc_file = os.path.join(self._BASE, self._NFC, "text.txt")
         existing = {self._BASE, os.path.join(self._BASE, self._NFC), nfc_file}
         lexists, real_scandir = _sensitive_fs(existing)
@@ -228,7 +228,7 @@ class TestResolveOnDisk:
     def test_scenario2_coexisting_forms_resolve_distinctly(self, monkeypatch):
         """
         Scenario 2: NFC and NFD rosé/ both exist (sensitive FS). Each query
-        resolves to its own distinct directory via the literal fast path — the
+        resolves to its own distinct directory via the literal fast path - the
         two forms never collapse onto one.
         """
         nfc_file = os.path.join(self._BASE, self._NFC, "text.txt")
@@ -312,7 +312,7 @@ class TestResolveOnDisk:
 
     def test_ambiguous_coexisting_equivalents_refuse_fallback(self, monkeypatch):
         """
-        Two coexisting entries share one NFC identity — A+overring (U+00C5) and
+        Two coexisting entries share one NFC identity - A+overring (U+00C5) and
         the Angstrom sign (U+212B), both NFC-normalizing to U+00C5. A third
         spelling of that identity must resolve to None: either pick would be a
         guess, and reporting the queried byte form as missing is a plain fact.
@@ -320,7 +320,7 @@ class TestResolveOnDisk:
         """
         nfd_name = "A\u030a.txt"  # A + combining ring
         angstrom_name = "\u212b.txt"  # angstrom singleton
-        nfc_query = "\u00c5.txt"  # precomposed Å — on disk in no form
+        nfc_query = "\u00c5.txt"  # precomposed Å - on disk in no form
         nfd_file = os.path.join(self._BASE, nfd_name)
         angstrom_file = os.path.join(self._BASE, angstrom_name)
         self._patch(monkeypatch, {self._BASE, nfd_file, angstrom_file})
@@ -331,7 +331,7 @@ class TestResolveOnDisk:
 
     def test_allow_fallback_false_restricts_to_literal_bytes(self, monkeypatch):
         """
-        allow_fallback=False (the record side of the lookup is ambiguous — two
+        allow_fallback=False (the record side of the lookup is ambiguous - two
         manifest records sharing one identity) must skip the equivalence scan
         entirely and miss, while the default still resolves the same query.
         """
@@ -346,7 +346,7 @@ class TestResolveOnDisk:
 class TestSealContext:
     """
     seal_context gathers the OS/volume facts a seal records for name-form
-    provenance. Platform probes are best effort — assertions here stay to
+    provenance. Platform probes are best effort - assertions here stay to
     what must hold on any supported host, plus unit tests of the macOS
     mount-table parse against canned output.
     """
@@ -385,7 +385,7 @@ class TestSealContext:
 
 class TestCollidingIdentityGroups:
     """
-    colliding_identity_groups — the seal-time guard's core: names one NFC
+    colliding_identity_groups - the seal-time guard's core: names one NFC
     identity cannot tell apart must group together; everything else must not.
     Names are built from explicit escapes: a source-file literal's byte form is
     whatever the editor emitted, which is exactly the bug class under test.
@@ -401,14 +401,14 @@ class TestCollidingIdentityGroups:
     def test_three_equivalent_spellings_one_group(self):
         """
         Precomposed Å, decomposed A+ring, and the U+212B singleton all share the
-        identity U+00C5 — one group of three.
+        identity U+00C5 - one group of three.
         """
         forms = ["\u00c5.txt", "A\u030a.txt", "\u212b.txt"]
         assert osutils.colliding_identity_groups(forms) == [forms]
 
     def test_byte_identical_duplicates_group(self):
         """
-        A damaged exFAT directory can list one name twice — the same bytes twice
+        A damaged exFAT directory can list one name twice - the same bytes twice
         is a collision too (one entry's data is unreachable).
         """
         assert osutils.colliding_identity_groups(["x.txt", "x.txt"]) == [["x.txt", "x.txt"]]
@@ -418,7 +418,7 @@ class TestCollidingIdentityGroups:
 
     def test_collision_in_directory_component_groups_full_paths(self):
         """
-        The identity is the whole relative path — equivalent directory spellings
+        The identity is the whole relative path - equivalent directory spellings
         with the same leaf collide as full paths.
         """
         p1 = "ros\u00e9/clip.mov"

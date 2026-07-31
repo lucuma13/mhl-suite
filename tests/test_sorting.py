@@ -1,7 +1,7 @@
 """
 The manifest/report order (mhl_suite.sorting).
 
-Pure string tests — the key never touches the disk, which is the point of
+Pure string tests - the key never touches the disk, which is the point of
 deciding order with a key rather than with a walk.
 """
 
@@ -15,7 +15,7 @@ NFD_ROSE = "rose\u0301.mov"  # e + combining acute, as macOS writes it
 
 def order(paths: "list[str | tuple[str, bool]]") -> list[str]:
     """
-    Sort (path, is_dir) pairs — bare strings are files — from a shuffled input.
+    Sort (path, is_dir) pairs - bare strings are files - from a shuffled input.
     """
     items = [(p, False) if isinstance(p, str) else p for p in paths]
     random.Random(13).shuffle(items)
@@ -95,7 +95,7 @@ class TestNaturalOrder:
 
 class TestTotalOrder:
     """
-    Names the key alone cannot separate — without the raw-path tiebreak these
+    Names the key alone cannot separate - without the raw-path tiebreak these
     fall back to readdir order.
     """
 

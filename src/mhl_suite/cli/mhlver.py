@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-mhlver — one MHL tool to verify them all (CLI).
+mhlver - one MHL tool to verify them all (CLI).
 
 The mhlver command-line interface: walk a path, verify every MHL manifest under
 it (classic and ASC-MHL alike), and report. The cross-dialect verification
 engine lives in mhl_suite.discovery (the print-free orchestrator); this module
-is the terminal front end — argument parsing, the rich progress bar, colour
+is the terminal front end - argument parsing, the rich progress bar, colour
 output, and the report file. It drives discovery.verify_item per manifest and
 renders each returned StatusLine to the terminal via _report_via_table.
 
 Verifying an ASC MHL History appends a new generation recording the results,
 as spec 5.6.4 requires; -R/--read-only keeps the check from writing anything
-(for locked/WORM media — it does not update the chain of custody). Classic MHL
+(for locked/WORM media - it does not update the chain of custody). Classic MHL
 verification never writes either way.
 
 Exit code policy: the first non-zero backend exit code becomes mhlver's exit
@@ -207,7 +207,7 @@ def _report_via_table(
     """
     Look up exit_code in `table`, log the appropriate message, and emit any
     captured backend output. Falls back to a clearly-marked 'unexpected' message
-    for codes not in the table — surfaces the raw exit code so the operator can
+    for codes not in the table - surfaces the raw exit code so the operator can
     investigate.
 
     `show_backend_output` controls whether the backend's captured stdout/ stderr
@@ -240,7 +240,7 @@ def _report_via_table(
 
 def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> None:
     """
-    Render one orchestrator StatusLine to the terminal — the `emit` sink that
+    Render one orchestrator StatusLine to the terminal - the `emit` sink that
     discovery.verify_item calls per manifest, routed through _report_via_table
     so the message colour and backend output match the rest of mhlver's output.
     """
@@ -259,7 +259,7 @@ def _build_live() -> "tuple[Live, Progress, Text, Console]":
     Construct a rich Live display for two-line progress output:
 
     We use Live + Group(Text, Progress) rather than two Progress tasks because
-    rich renders all columns on every task row — there is no per-task column
+    rich renders all columns on every task row - there is no per-task column
     visibility. This approach keeps the label line completely clean (no bar
     artefacts) and the bar line completely clean (no spinner).
     """
@@ -368,7 +368,7 @@ def _main() -> None:
         # rather than silently failing.
         variant = normalization_variant_on_disk(str(src))
         if variant is not None:
-            msg += f"\n  A path with a different Unicode normalization exists — did you mean:\n    {variant}"
+            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
         log_error(msg)
         sys.exit(2)
 
@@ -521,8 +521,8 @@ def _run(
     lines printed to the terminal always show the full picture; the exit code is
     intentionally coarse.
 
-    All terminal output produced during verification — per-manifest status
-    lines, backend ERROR: lines, verbose OK: lines — is routed through the rich
+    All terminal output produced during verification - per-manifest status
+    lines, backend ERROR: lines, verbose OK: lines - is routed through the rich
     Console so the live bar is not disrupted. The bar stays on screen after
     completion (transient=False); the summary line prints below it.
     """
@@ -545,7 +545,7 @@ def _run(
         # on every entry (MediaHashList_v1_1.xsd), so a zero weight there means
         # a genuinely malformed manifest. ASC-MHL's size is an optional
         # path/@size attribute (ASCMHL.xsd), so a low/zero weight can be
-        # legitimate — never an error, just a less precise ETA. Verify, not the
+        # legitimate - never an error, just a less precise ETA. Verify, not the
         # weight, is the source of truth; the weight only paces the bar.
         weights = {item: item.weight(size_only) for item in items}
         exit_status, manifest_results, console = _verify_with_progress(
@@ -563,7 +563,7 @@ def _run(
     # "No MHL files found" warning already stands on its own (nothing was
     # verified or failed, so neither the success nor the failure line applies).
     if found and exit_status == 0:
-        # Flag when any manifest relied on non-hash checks (<null>) — the ✨
+        # Flag when any manifest relied on non-hash checks (<null>) - the ✨
         # becomes a ⚠️ warning and the qualifier is appended.
         has_size_only = any(mr.n_size_only for mr in manifest_results)
         has_existence_only = any(mr.n_existence_only for mr in manifest_results)

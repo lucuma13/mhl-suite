@@ -84,7 +84,7 @@ class TestBundledXsdPathFallbackPaths:
     def test_fallback_resolves_against_real_module_layout(self):
         """The checkout fallback must find the bundled XSD at the module's *real*
         location, not a patched one. The other tests fake __file__ to exercise the path arithmetic, which means they
-        pass regardless of how deep the module actually sits — so they can't catch a restructure that moves the module
+        pass regardless of how deep the module actually sits - so they can't catch a restructure that moves the module
         between directory depths (e.g. the parent.parent → parent flatten). This one forces the importlib path to fail
         and asserts the fallback lands on a file that exists, with no __file__ patching, so it breaks if the relative
         offset stops matching the real tree.

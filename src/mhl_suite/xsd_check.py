@@ -3,7 +3,7 @@ XSD schema validation for both MHL dialects, against the schemas bundled in
 mhl_suite.xsd.
 
 The pip-installed reference `ascmhl` wheel does not ship its XSD files, and a
-classic manifest's schema is defined by MediaHashList_v1_1.xsd — so the suite
+classic manifest's schema is defined by MediaHashList_v1_1.xsd - so the suite
 bundles both dialects' schemas and validates against its own copies. One
 module, one return shape: (ExitCode, error lines); never prints or exits.
 """
@@ -49,7 +49,7 @@ def _validate(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str
     Validate `file_path` against a bundled schema, returning (code, lines):
     0 (valid), 41 (well-formed but schema non-compliant), 40
     (malformed/unreadable XML), or 1 for a broken install (missing bundled
-    XSD — an installation fact, not a manifest fact, so it gets the generic
+    XSD - an installation fact, not a manifest fact, so it gets the generic
     error code rather than its own).
     """
     try:

@@ -1,7 +1,7 @@
 """
 Importable test helpers shared across the test suite.
 
-Plain functions only — fixtures live in conftest.py. These are reusable builders
+Plain functions only - fixtures live in conftest.py. These are reusable builders
 and filesystem models pulled out of the old monolithic CLI test files so the
 test modules can share them without importing each other.
 """
@@ -20,7 +20,7 @@ def make_package(root, files, hash_format="xxh64"):
     Create *files* (rel path -> bytes) under *root* and seal an ASC-MHL package.
 
     `create` runs with its default directory hashes, so the resulting package
-    carries both file and directory hash entries — the latter is what the `-dh`
+    carries both file and directory hash entries - the latter is what the `-dh`
     directory-hash verify path checks.
     """
     root = Path(root)
@@ -105,7 +105,7 @@ def asc_hash_record(
 def make_asc_package(root: Path, generations: list[list[str]], ignore_patterns: list[str] | None = None) -> Path:
     """
     Hand-write an ASC-MHL history (oldest generation first, each a list of
-    asc_hash_record blocks) with a valid chain file — for spec-conformance
+    asc_hash_record blocks) with a valid chain file - for spec-conformance
     cases no sealer here can produce (e.g. rename records labeled `verified`
     per spec 5.6.4, or entries missing the action attribute). Data files must
     already exist under `root`.
@@ -180,7 +180,7 @@ def make_multi_hash_mhl(dest_dir: Path, filename: str, content: bytes, hashes: d
 
 
 class _FakeEntry:
-    """Minimal stand-in for os.DirEntry — only .name is read by the resolver."""
+    """Minimal stand-in for os.DirEntry - only .name is read by the resolver."""
 
     def __init__(self, name: str) -> None:
         self.name = name

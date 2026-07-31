@@ -5,13 +5,13 @@ An Algorithm pairs a hasher constructor with a suite-wide canonical name and a
 verify preference rank. Everything the suite knows about a hash format lives
 here: how to compute it (factory), how each dialect spells it (classic manifest
 tags with their aliases, ASC-MHL format names), and how a stored value is
-matched against a computed digest (HashCheck) — including classic MHL's xxHash
+matched against a computed digest (HashCheck) - including classic MHL's xxHash
 endianness and legacy-decimal quirks, which previously lived in the verify
 engine.
 
 The C4 ID format (ASC-MHL's reference format) is implemented natively:
 SHA-512 re-encoded in the 58-character C4 alphabet, 90 characters with a "c4"
-prefix — byte-for-byte the encoding of the reference `ascmhl` implementation.
+prefix - byte-for-byte the encoding of the reference `ascmhl` implementation.
 
 This module imports only mhl_suite.hashing (the IO leaf); the engines and
 parsers build on it.
@@ -41,7 +41,7 @@ class C4Hasher:
     C4 does not use the hex alphabet: the 512-bit digest is re-encoded base-58
     over the C4 character set (no 0/O/I/l), left-padded with '1' (the C4 zero)
     to a guaranteed 90 characters including the "c4" prefix. hexdigest() is a
-    misnomer kept deliberately — it satisfies the Hasher protocol, so a C4
+    misnomer kept deliberately - it satisfies the Hasher protocol, so a C4
     digest flows through get_hashes/hash_files like any other format.
     """
 
@@ -67,7 +67,7 @@ class C4Hasher:
     @classmethod
     def decode(cls, c4_id: str) -> bytes:
         """
-        The 64 raw SHA-512 digest bytes a C4 ID encodes — the byte
+        The 64 raw SHA-512 digest bytes a C4 ID encodes - the byte
         representation ASC-MHL's hash-of-hashes feeds to a parent hasher
         (spec Appendix D/G). Raises ValueError on a malformed C4 ID.
         """
@@ -93,14 +93,14 @@ class Algorithm:
     One computable hash algorithm.
 
     `name` is the suite-wide canonical name. `rank` is the verify preference when
-    an entry records several formats — lower is preferred (faster). `hex_encoded`
+    an entry records several formats - lower is preferred (faster). `hex_encoded`
     distinguishes formats whose digests are case-insensitive hex from C4's
     case-significant alphabet. `classic_representable` marks the algorithms
     classic MHL can serialise (the rest are ASC-only); `_classic_tag` overrides
     the on-disk element name in the sole case where it differs from the
-    canonical name (xxh64 → <xxhash64be>) — classic spells md5/sha1 as themselves.
+    canonical name (xxh64 → <xxhash64be>) - classic spells md5/sha1 as themselves.
     `asc_representable` marks the ASC-MHL hashFormat elements (ASCMHL.xsd's closed
-    set c4/md5/sha1/xxh128/xxh3/xxh64) — true for all but the legacy xxh32, which
+    set c4/md5/sha1/xxh128/xxh3/xxh64) - true for all but the legacy xxh32, which
     exists only to service classic MHL's <xxhash> decimal read path.
     """
 
@@ -154,7 +154,7 @@ def get_hash(filepath: str, name: str, on_progress: "Callable[[int], None] | Non
 
 
 # -----------------------------------------------------------------------------
-# HashCheck — a stored digest paired with how to verify it
+# HashCheck - a stored digest paired with how to verify it
 # -----------------------------------------------------------------------------
 
 
@@ -167,7 +167,7 @@ class HashCheck:
     ASC-MHL format name); `canonical` is the dialect-normalised form used to
     match a CLI `-a` selection (classic aliases collapse, e.g. <xxhash> and
     <xxhash64> both canonicalise to "xxhash64be"). `matches` receives the
-    computed digest string (hex, or a C4 ID) and decides acceptance — this is
+    computed digest string (hex, or a C4 ID) and decides acceptance - this is
     where classic xxHash's endianness and legacy-decimal shapes are absorbed.
     """
 
@@ -198,9 +198,9 @@ def _exact_matcher(expected: str) -> "Callable[[str], bool]":
 # -----------------------------------------------------------------------------
 # Classic manifests spell xxHash several ways and have historically stored both
 # byte orders and (oldest of all) a 32-bit decimal integer:
-#   * xxhash64be — XXH64 as big-endian hex (the canonical modern form)
-#   * xxhash64   — the above, or XXH64 as little-endian hex
-#   * xxhash     — the above, or XXH32 as a decimal integer
+#   * xxhash64be - XXH64 as big-endian hex (the canonical modern form)
+#   * xxhash64   - the above, or XXH64 as little-endian hex
+#   * xxhash     - the above, or XXH32 as a decimal integer
 # Only one digest is computed per entry: the stored value's shape selects which.
 
 NULL_TAG = "null"
@@ -280,7 +280,7 @@ def _matches_be_or_le(expected: str) -> "Callable[[str], bool]":
     Accept the stored hex value in either byte order.
 
     The two orders are reorderings of the same hash, so accepting both only
-    rescues an intact file recorded in the opposite endianness — it never lets
+    rescues an intact file recorded in the opposite endianness - it never lets
     a differing file pass.
     """
 
@@ -311,7 +311,7 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
     """
     Build the HashCheck for a classic manifest hash element, or None when the
     element is not a recognised computable format (it is then ignored exactly
-    as if absent — <null> is not a HashCheck either; it records no digest).
+    as if absent - <null> is not a HashCheck either; it records no digest).
 
     The stored value's shape decides which algorithm a legacy <xxhash> pays to
     compute: a decimal value of up to 10 digits is a 32-bit XXH32, anything

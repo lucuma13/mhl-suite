@@ -3,22 +3,23 @@ Cross-platform OS / filesystem helpers.
 
 Portable wrappers over platform-specific quirks, shared by both simple_mhl
 (classic MHL verify/seal) and mhlver (the orchestrator) so the two tools cannot
-drift. Not part of the public API — the public surface of mhl-suite is the
+drift. Not part of the public API - the public surface of mhl-suite is the
 simple-mhl and mhlver CLIs.
 
 The concerns that live here:
-  * Host identity — friendly_hostname(): the human-facing machine name.
-  * Seal context — seal_context(): the OS and source-volume facts a seal
+  * Host identity - friendly_hostname(): the human-facing machine name.
+  * Seal context - seal_context(): the OS and source-volume facts a seal
     records into its manifest (name-form provenance).
-  * Unicode path resolution — resolve_on_disk() /
+  * Unicode path resolution - resolve_on_disk() /
     normalization_variant_on_disk() / colliding_identity_groups(): reconciling
     NFC/NFD filenames across normalization-sensitive filesystems.
-  * Terminal display — to_terminal_sep(): the one place manifest paths are
+  * Terminal display - to_terminal_sep(): the one place manifest paths are
     rendered with the platform separator; supports_color(): whether ANSI colour
     should be written to a given stream.
 """
 
 import functools
+import getpass
 import os
 import platform
 import subprocess
@@ -74,7 +75,7 @@ def _enable_ansi(stream: TerminalStream) -> bool:
     if os.name != "nt":
         return True
     try:
-        import ctypes  # noqa: PLC0415 — Windows-only import, skipped entirely on Unix
+        import ctypes  # noqa: PLC0415 - Windows-only import, skipped entirely on Unix
 
         handle_id = _STD_HANDLE_BY_FD.get(stream.fileno())
         if handle_id is None:
@@ -107,7 +108,7 @@ def supports_color(stream: TerminalStream) -> bool:
         return True
     try:
         return stream.isatty() and _enable_ansi(stream)
-    except Exception:  # noqa: BLE001 — the stream may be closed or replaced; stay monochrome
+    except Exception:  # noqa: BLE001 - the stream may be closed or replaced; stay monochrome
         return False
 
 
@@ -132,7 +133,7 @@ def friendly_hostname() -> str:
         try:
             # scutil emits UTF-8 from the dynamic store regardless of locale.
             # Decode it as such (not via the locale, which is ASCII under LANG=C
-            # — common in cron/SSH) so a ComputerName with a curly apostrophe,
+            # - common in cron/SSH) so a ComputerName with a curly apostrophe,
             # accent, or emoji can't raise UnicodeDecodeError.
             name = subprocess.run(
                 ["/usr/sbin/scutil", "--get", "ComputerName"],
@@ -149,15 +150,28 @@ def friendly_hostname() -> str:
     return platform.node() or "unknown"
 
 
+def current_username() -> str:
+    """
+    The operating user's login name, or "unknown" if it cannot be determined.
+
+    getpass.getuser() reads LOGNAME/USER/LNAME/USERNAME and raises OSError when
+    none are set.
+    """
+    try:
+        return getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        return "unknown"
+
+
 # -----------------------------------------------------------------------------
 # Seal context
 #
 # OS and source-volume facts a seal records alongside its hashes. The recorded
 # byte form of a filename is only as meaningful as the filesystem that reported
-# it — e.g. the macOS 26 FSKit exFAT driver reports composable names (é-class)
+# it - e.g. the macOS 26 FSKit exFAT driver reports composable names (é-class)
 # in its own decomposed dialect whichever form is on disk, though singleton
 # codepoints such as U+212B pass through verbatim, while ext4 reports literal
-# disk bytes — so the manifest carries where its paths came from. Best effort
+# disk bytes - so the manifest carries where its paths came from. Best effort
 # throughout: a field that cannot be determined is omitted, and nothing here
 # may abort a seal.
 # -----------------------------------------------------------------------------
@@ -167,9 +181,9 @@ def seal_context(path: str) -> dict[str, str]:
     """
     The seal-context fields for the volume holding `path`, in recording order:
     'os' (marketing name and version), 'kernel' (uname system + release),
-    'filesystem' (the volume's filesystem type as mounted, lowercase — the
+    'filesystem' (the volume's filesystem type as mounted, lowercase - the
     protocol name for network/shared mounts, e.g. "smbfs"), and on macOS
-    'driver' ("fskit" when the volume is mounted through an FSKit module —
+    'driver' ("fskit" when the volume is mounted through an FSKit module -
     the driver generation is part of name provenance, since each ships its
     own Unicode handling).
 
@@ -204,7 +218,7 @@ def _volume_filesystem(path: str) -> "tuple[str | None, str | None]":
     try:
         # A path that doesn't exist has no volume: report nothing rather than
         # guess. (Linux's mount-table prefix match would otherwise answer for
-        # any string — "/" matches everything.)
+        # any string - "/" matches everything.)
         os.stat(path)
         if sys.platform == "darwin":
             return _statfs_typename_darwin(path)
@@ -218,8 +232,8 @@ def _volume_filesystem(path: str) -> "tuple[str | None, str | None]":
 
 
 def _statfs_typename_darwin(path: str) -> "tuple[str | None, str | None]":
-    """f_fstypename and f_mntonname from statfs(2) — the API `mount` itself uses."""
-    import ctypes  # noqa: PLC0415 — platform-specific, imported only on the branch that needs it
+    """f_fstypename and f_mntonname from statfs(2) - the API `mount` itself uses."""
+    import ctypes  # noqa: PLC0415 - platform-specific, imported only on the branch that needs it
 
     class Statfs(ctypes.Structure):
         # struct statfs, sys/mount.h (64-bit inode layout, the only one on
@@ -275,7 +289,7 @@ def _volume_info_windows(path: str) -> "tuple[str | None, str | None]":
     """Filesystem name from GetVolumeInformationW on the path's volume root."""
     if os.name != "nt":  # caller-checked; repeated here so windll narrows
         return None, None
-    import ctypes  # noqa: PLC0415 — platform-specific, imported only on the branch that needs it
+    import ctypes  # noqa: PLC0415 - platform-specific, imported only on the branch that needs it
 
     kernel32 = ctypes.windll.kernel32  # windll is Windows-only
     root = ctypes.create_unicode_buffer(261)
@@ -289,7 +303,7 @@ def _volume_info_windows(path: str) -> "tuple[str | None, str | None]":
 
 def _is_fskit_mount(mount_point: str) -> bool:
     """
-    True when the macOS mount table lists the volume with the `fskit` option —
+    True when the macOS mount table lists the volume with the `fskit` option -
     e.g. `/dev/disk6s1 on /Volumes/CARD (exfat, local, ..., fskit, mounted by
     user)`. The distinction matters for name provenance: the FSKit and kext
     generations of the same filesystem driver render Unicode names differently.
@@ -330,7 +344,7 @@ def _cached_mount_table() -> str:
 # but byte-preserving; exFAT/ext4 (default)/NTFS are normalization-*sensitive*,
 # so "rosé"-NFC and "rosé"-NFD are distinct entries. A path that visually
 # matches may therefore fail a byte-exact lookup. These helpers match on NFC
-# while only ever opening names that actually exist on disk — and only when the
+# while only ever opening names that actually exist on disk - and only when the
 # match is unambiguous: if several coexisting entries share one NFC identity, no
 # fallback is attempted, because any pick would be a guess.
 # -----------------------------------------------------------------------------
@@ -338,7 +352,7 @@ def _cached_mount_table() -> str:
 
 def colliding_identity_groups(rel_paths: "Iterable[str]") -> "list[list[str]]":
     """
-    Groups of paths that share one NFC canonical identity — names that a
+    Groups of paths that share one NFC canonical identity - names that a
     normalization-insensitive filesystem (or any normalizing tool) cannot tell
     apart. Such pairs coexist only on normalization-sensitive volumes; sealing
     them would record entries that verify cannot unambiguously match back to
@@ -364,7 +378,7 @@ def resolve_on_disk(
     Unicode normalization forms.
 
     Walks ``rel_path`` one component at a time from ``base``. Each component is
-    tried as literal bytes first — the common case, and the only correct choice
+    tried as literal bytes first - the common case, and the only correct choice
     when several normalization forms coexist on a normalization-*sensitive*
     filesystem (exFAT/ext4/NTFS), where ``rosé``-NFC and ``rosé``-NFD are
     distinct entries. On a literal miss we scan the directory once and match the
@@ -375,7 +389,7 @@ def resolve_on_disk(
 
     The fallback fires only when it cannot guess wrong. If two real entries in
     one directory share an NFC identity, that identity maps to ``None`` in the
-    index and never matches — reporting the byte form as missing is a plain
+    index and never matches - reporting the byte form as missing is a plain
     fact, silently picking one of two equivalent entries is not. Callers pass
     ``allow_fallback=False`` when the *looked-up* side is equally ambiguous
     (two manifest records sharing one identity), which restricts resolution to
@@ -422,7 +436,7 @@ def normalization_variant_on_disk(path: str) -> str | None:
     Used purely to add a "did you mean" hint to not-found errors for paths a
     user types on the command line (e.g. the .mhl for verify, the root dir for
     seal, or the target for mhlver). It never changes what a command operates on
-    — unlike a manifest's internal <file> entries (a portable artifact authored
+    - unlike a manifest's internal <file> entries (a portable artifact authored
     elsewhere, which we actively reconcile), the typed path is a local,
     interactive reference, so we leave matching to the OS and only *suggest* the
     real spelling. This keeps behaviour aligned with cat/cp/ls instead of

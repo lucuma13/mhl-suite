@@ -4,7 +4,7 @@ Classic MHL verification: the manifest parser and the dialect policy.
 parse_classic_manifest() streams a classic manifest into the engine's
 FileRecords (one pass, also yielding the byte weight the progress bar uses);
 verify_classic() runs those records through the shared engine
-(mhl_suite.verify) and applies classic policy — exit-code derivation and the
+(mhl_suite.verify) and applies classic policy - exit-code derivation and the
 weak-check notices. Never prints and never exits: parse failures raise
 MalformedManifestError inside the parser only (an I/O error during hashing is
 a per-file outcome, not a malformed manifest), and the CLIs render the
@@ -73,11 +73,11 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     """
     Stream `mhl_file` (iterparse, one <hash> element in memory at a time) into
     FileRecords. Raises MalformedManifestError when the file cannot be read or
-    parsed as XML — the caller maps that to ExitCode.MALFORMED_XML.
+    parsed as XML - the caller maps that to ExitCode.MALFORMED_XML.
 
     Per entry: the <file> path as recorded (forward slashes), every recognised
     hash element as a HashCheck (unrecognised formats are skipped exactly as if
-    absent), the <null> marker, and the <size> — a non-decimal size becomes a
+    absent), the <null> marker, and the <size> - a non-decimal size becomes a
     per-file defect rather than failing the parse, because isdecimal() rejects
     the Unicode "digits" int() would silently convert to the wrong value
     (corruption or tampering). Entries without a <file> child are silently
@@ -203,7 +203,7 @@ def verify_classic(
 ) -> VerifyReport:
     """
     Verify each file listed in `mhl_file` against its stored hash and return a
-    structured VerifyReport. Never prints and never calls sys.exit — the caller
+    structured VerifyReport. Never prints and never calls sys.exit - the caller
     decides how to present the result (see the shared renderer (mhl_suite.verify)). `parsed` lets a
     caller that already parsed the manifest (mhl_suite.discovery, for progress
     weights) hand it over instead of parsing twice.
@@ -228,7 +228,7 @@ def verify_classic(
         return VerifyReport(code=ExitCode.MALFORMED_XML, malformed=True, size_only_mode=size_only)
 
     # All file references in the manifest are relative to the directory the
-    # manifest lives in — that directory is the engine's traversal jail.
+    # manifest lives in - that directory is the engine's traversal jail.
     entries = verify_core.verify_records(
         os.path.dirname(os.path.abspath(mhl_file)),
         parsed.records,
@@ -242,7 +242,7 @@ def verify_classic(
 
     n_missing = sum(1 for e in entries if e.status == Status.MISSING)
     n_fail = sum(1 for e in entries if e.status in (Status.MISMATCH, Status.ERROR))
-    # Mismatch wins over missing everywhere — a run with both reports the
+    # Mismatch wins over missing everywhere - a run with both reports the
     # mismatch code. size_only failures are size mismatches, never hash ones.
     if n_fail:
         code = ExitCode.SIZE_MISMATCH if size_only else ExitCode.HASH_MISMATCH

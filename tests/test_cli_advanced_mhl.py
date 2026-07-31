@@ -197,8 +197,8 @@ class TestSchemaCheck:
 
 class TestSealContextMetadata:
     """
-    Every generation records where its byte-verbatim paths came from — OS,
-    kernel, source volume filesystem — as a namespaced mhls:sealcontext
+    Every generation records where its byte-verbatim paths came from - OS,
+    kernel, source volume filesystem - as a namespaced mhls:sealcontext
     element inside the hashlist-level <metadata> slot (the schema's anyType
     wildcard, so the manifest stays valid against the official XSD and other
     readers skip it as unknown vendor metadata).
@@ -255,7 +255,7 @@ class TestUnicodeForms:
     normalization form drifted in a later round-trip (here simulated with an
     in-place rename to the equivalent byte form) via the gated NFC-equivalence
     fallback: check and diff stay clean, and a follow-up generate appends
-    `verified`, not a fresh original. Names are explicit escapes — a source
+    `verified`, not a fresh original. Names are explicit escapes - a source
     literal's byte form is host-dependent.
     """
 

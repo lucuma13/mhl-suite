@@ -2,23 +2,23 @@
 The shared verification core: what a verify run consumes, computes, and shows.
 
 Three layers that always change together, in one module (the exit-code
-vocabulary itself lives in mhl_suite._exit_codes — it is suite-wide, not
+vocabulary itself lives in mhl_suite._exit_codes - it is suite-wide, not
 verify-specific):
 
-  * The semantic result model — Status/ErrorKind, HashComparison, VerifyEntry,
+  * The semantic result model - Status/ErrorKind, HashComparison, VerifyEntry,
     VerifyReport. Entries record *what was checked and what was found*, never
     terminal text.
-  * verify_records() — the one engine both dialects drive. A dialect module
+  * verify_records() - the one engine both dialects drive. A dialect module
     (classic_verify's manifest parser, ascmhl_history's history loader) reduces
-    its manifest to FileRecords — path, recorded size, recorded hashes with
-    their matching rules — and the engine does everything the dialects have in
+    its manifest to FileRecords - path, recorded size, recorded hashes with
+    their matching rules - and the engine does everything the dialects have in
     common: resolve each path against the disk (traversal jail + Unicode-
     normalization reconciliation), pre-check sizes, hash through the adaptive
     parallel controller, compare, classify. The dialects differ in what a
     manifest *says* (generations, renames, ignore rules), not in what verifying
-    *means* — that policy stays in the dialect modules, which also derive their
+    *means* - that policy stays in the dialect modules, which also derive their
     own exit codes from the entries.
-  * The renderer — the only place [OK]/[ERROR] terminal lines are built.
+  * The renderer - the only place [OK]/[ERROR] terminal lines are built.
     mhl_suite.report reuses failure_label/failure_paren so the --report file
     and the terminal cannot drift. Line order (render_verify_lines): manifest-
     level notices first, then [OK] lines (verbose only, entry order), then all
@@ -26,7 +26,7 @@ verify-specific):
     indented detail continuation.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
-than tearing down the run, and nothing here maps to "malformed XML" — parse
+than tearing down the run, and nothing here maps to "malformed XML" - parse
 errors belong to the dialect parsers.
 """
 
@@ -126,7 +126,7 @@ class VerifyReport:
     """
     The full outcome of verifying one manifest (either dialect).
 
-    `code` is a value from _exit_codes.ExitCode — harmonised across both
+    `code` is a value from _exit_codes.ExitCode - harmonised across both
     dialects, so a given integer means one thing everywhere. It is derived in
     one place per dialect from the entries (plus manifest-level conditions such
     as a broken ASC-MHL chain) and mapped to a process exit only in cli/.
@@ -155,7 +155,7 @@ class VerifyReport:
 # -----------------------------------------------------------------------------
 
 # `-a all` sentinel: verify every recorded hash per entry rather than a single
-# fixed format. "all" is reserved — no manifest tag can collide with it.
+# fixed format. "all" is reserved - no manifest tag can collide with it.
 VERIFY_ALL = "all"
 
 
@@ -166,7 +166,7 @@ class FileRecord:
 
     `path` is the canonical forward-slash relative path as recorded. `checks`
     holds the recognised, computable stored hashes (built by the dialect's
-    algorithms.*_check helpers) — an unrecognised format never produces a
+    algorithms.*_check helpers) - an unrecognised format never produces a
     check, exactly as if it were absent. `has_null` marks a classic <null>
     element (no digest recorded: size/existence is the whole check).
 
@@ -192,11 +192,11 @@ def _select_checks(
 
     `selection` is None (the single fastest recorded hash), VERIFY_ALL (every
     recorded hash), or a list of canonical tags (exactly those formats). For a
-    list, requested order is irrelevant — matching checks keep manifest
+    list, requested order is irrelevant - matching checks keep manifest
     document order, so `-a md5,sha1` and `-a sha1,md5` verify identically.
 
     Returns (checks, entry): a non-empty check list to hash and None, or an
-    empty list with the settling entry — the hash-not-stored / no-supported-
+    empty list with the settling entry - the hash-not-stored / no-supported-
     hash error. A <null>-only record returns ([], None): the caller settles it
     by size/existence.
     """
@@ -271,7 +271,7 @@ def _hash_job(
     return job
 
 
-def verify_records(  # noqa: C901 — flat per-record classification ladder, not nested complexity
+def verify_records(  # noqa: C901 - flat per-record classification ladder, not nested complexity
     base_dir: "str | os.PathLike[str]",
     records: "list[FileRecord]",
     *,
@@ -288,7 +288,7 @@ def verify_records(  # noqa: C901 — flat per-record classification ladder, not
     `selection` picks which recorded hash(es) to check (see _select_checks);
     callers validate CLI names into canonical tags before reaching here.
     `size_only` skips hashing and checks recorded sizes with one stat() per
-    entry; `missing_size_is_error` is the one dialect policy knob — classic
+    entry; `missing_size_is_error` is the one dialect policy knob - classic
     MHL's schema makes <size> mandatory, so its absence in a size-only run is an
     error, while ASC-MHL's size attribute is optional and its absence means the
     file is existence-checked only.
@@ -299,7 +299,7 @@ def verify_records(  # noqa: C901 — flat per-record classification ladder, not
 
     `resolved`, if given, maps (record path, allow_fallback) to its
     already-known real on-disk path and size (a caller that walked the tree,
-    e.g. ASC-MHL's disk scan) — a hit skips this function's per-record resolve
+    e.g. ASC-MHL's disk scan) - a hit skips this function's per-record resolve
     and stat; a None falls back to them, so lookups the walk can't answer
     (case-insensitive spellings) still resolve.
 
@@ -332,7 +332,7 @@ def verify_records(  # noqa: C901 — flat per-record classification ladder, not
     dir_index: dict[str, dict[str, str | None]] = {}
 
     # Record-side ambiguity: identities carried by more than one record never
-    # use the equivalence fallback — literal bytes only.
+    # use the equivalence fallback - literal bytes only.
     identity_counts = Counter(unicodedata.normalize("NFC", record.path) for record in records)
 
     for record in records:
@@ -495,7 +495,7 @@ def failure_paren(entry: VerifyEntry) -> str:
 def _ok_line(entry: VerifyEntry, size_only_mode: bool) -> str:
     """The primary [OK] line for a verified entry."""
     if entry.existence_only:
-        return f"[OK] {entry.path}  (existence-only check — no hash or size stored)"
+        return f"[OK] {entry.path}  (existence-only check - no hash or size stored)"
     if entry.size_only:
         # actual_size is None when the record stored no size to compare (ASC-MHL's
         # size attribute is optional): the file's existence was the whole check.

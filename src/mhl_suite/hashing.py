@@ -1,7 +1,7 @@
 """
 Hashing engine: the read-once multi-hash loop and the adaptive
 parallel-hashing controller that both seal and verify drive. This is the leaf
-of the suite — it imports nothing else from mhl_suite (the algorithm registry
+of the suite - it imports nothing else from mhl_suite (the algorithm registry
 lives in mhl_suite.algorithms, one layer up).
 
 `get_hashes` (read-once multi-hash of one file), `hash_files`
@@ -76,7 +76,7 @@ def get_hashes(
     `factories` is a list of hasher constructors (see the Hasher protocol;
     e.g. an Algorithm.factory). Every chunk read from disk is fed to all
     hashers, so an
-    N-format seal costs one disk read instead of N — the read-once paradigm.
+    N-format seal costs one disk read instead of N - the read-once paradigm.
     Returns the hex digests as lowercase strings, aligned to `factories`.
 
     `on_progress`, if given, is called with the byte count of each chunk as it
@@ -93,7 +93,7 @@ def get_hashes(
     """
     hashers: list[Hasher] = [factory() for factory in factories]
     # readinto() reuses one buffer for the whole file instead of allocating a
-    # fresh bytes object per chunk, removing per-chunk allocation/GC churn —
+    # fresh bytes object per chunk, removing per-chunk allocation/GC churn -
     # measured a few percent faster than read() in a loop on the warm-cache path
     # (it's in the noise once the read is disk-bound, but never slower).
     buf = bytearray(HASH_CHUNK_SIZE)
@@ -114,7 +114,7 @@ def get_hashes(
 # -----------------------------------------------------------------------------
 # Adaptive parallel hashing
 # -----------------------------------------------------------------------------
-# Hashing across files can run concurrently — xxhash and hashlib both RELEASE
+# Hashing across files can run concurrently - xxhash and hashlib both RELEASE
 # the GIL inside update(), so threads overlap reads and use several cores.
 # Whether that helps depends entirely on the storage.
 #
@@ -122,12 +122,12 @@ def get_hashes(
 # thread mostly cannot overlap I/O with hashing. get_hashes reads a chunk (disk
 # busy, CPU idle) then hashes it (CPU busy, disk idle), and OS read-ahead only
 # partially hides the alternation, so sequential throughput lands well below
-# both the read and the hash rate — worst when the two are comparable. Parallel
+# both the read and the hash rate - worst when the two are comparable. Parallel
 #     workers overlap one thread's read with another's hash, so parallel
 # throughput is bounded instead by the aggregate the storage sustains under
 # concurrent reads and by the combined hash rate: par_bw(workers) =
 # min(read_aggregate, workers * hash_bw) Parallelism is worth it when par_bw
-# beats the sequential rate by a margin — UNLESS concurrent reads make the
+# beats the sequential rate by a margin - UNLESS concurrent reads make the
 # volume seek, which parallelism must never trigger. Measured on real media,
 # that covers every volume type with one rule:
 #
@@ -143,8 +143,8 @@ def get_hashes(
 #     hash (measured ~2x for md5 and ~1.5x for xxhash on an EditShare EFS).
 #
 # We measure three things, and none of the measured work is thrown away:
-#   1. hash_bw        — pure in-RAM hash speed (no disk, ~50 ms).
-#   2. read_aggregate — a timed concurrent read across a few streams over
+#   1. hash_bw        - pure in-RAM hash speed (no disk, ~50 ms).
+#   2. read_aggregate - a timed concurrent read across a few streams over
 #      DISTINCT cache-cold regions: tail files when the job has enough of them,
 #      evenly spaced offsets inside the biggest tail file when it doesn't (two
 #      distant offsets seek exactly like two files, so the seek-collapse signal
@@ -154,12 +154,12 @@ def get_hashes(
 #      hashed for real. Wall-time-capped: a seek-bound disk is fully
 #      characterised in ~2 s and must not be thrashed for half a minute just to
 #      learn "don't do that".
-#   3. seq_bw         — NOT modelled but measured on real work: hashing starts
+#   3. seq_bw         - NOT modelled but measured on real work: hashing starts
 #      sequentially (a warm-up worker runs the first job(s) exactly as a
 #      sequential pass would) and the first couple of seconds of per-chunk
 #      progress ARE the sequential baseline. Every warm-up byte is a finished
 #      digest byte, and the measurement bakes in whatever read-ahead overlap the
-#      volume really gives a single thread — a probe-based model (we tried the
+#      volume really gives a single thread - a probe-based model (we tried the
 #      harmonic mean of read and hash) misjudges exactly the storage this exists
 #      for: SMB read-ahead flatters short single-stream reads by ~40%, which
 #      made the NAS decision a coin flip.
@@ -178,7 +178,7 @@ def get_hashes(
 #                                                bus-capped USB SSD) → stay
 #                                                sequential.
 #   * otherwise parallelise with enough workers to soak read_aggregate (at least
-#     the probed stream count — on concurrency-tolerant storage idle-ish extra
+#     the probed stream count - on concurrency-tolerant storage idle-ish extra
 #     workers cost ~nothing, undershooting costs the win).
 #
 # Because the warm-up job keeps running while the pool starts, a 100 GB first
@@ -195,7 +195,7 @@ _AUTO_MIN_BYTES = 2 * 1024 * 1024 * 1024
 # A disk probe reads at least this many bytes AND runs at least this long (a
 # stable sample whether the volume does 70 MB/s or 7 GB/s; the 1 s floor also
 # outlasts the multi-second-scale TCP/SMB ramp a NAS shows on fresh streams) but
-# never longer than the cap — a slow volume is fully characterised in 2 s, and
+# never longer than the cap - a slow volume is fully characterised in 2 s, and
 # stretching a probe on a seek-bound disk only thrashes the head.
 _AUTO_PROBE_MIN_BYTES = 128 * 1024 * 1024
 _AUTO_PROBE_SECONDS = 1.0
@@ -226,7 +226,7 @@ _AUTO_SEEK_COLLAPSE = 0.9
 # before it's worth spinning up threads. Deliberately small: past the
 # seek-collapse gate the volume tolerates concurrency, so a false positive costs
 # ~nothing, while a bigger margin measurably forfeits real wins (md5 on a
-# bus-capped USB SSD models ~1.14x and delivers ~1.2-1.3x — the probe's min()
+# bus-capped USB SSD models ~1.14x and delivers ~1.2-1.3x - the probe's min()
 # bound is conservative).
 _AUTO_PARALLEL_MARGIN = 1.10
 # Re-measure throughput every this many bytes so a disk that goes cold mid-run
@@ -234,7 +234,7 @@ _AUTO_PARALLEL_MARGIN = 1.10
 _AUTO_RECHECK_BYTES = 8 * 1024 * 1024 * 1024
 # Never spin up more than this many workers regardless of core count.
 _AUTO_MAX_WORKERS = 16
-# Wall-time budget for the in-RAM hash-speed calibration — long enough to
+# Wall-time budget for the in-RAM hash-speed calibration - long enough to
 # average out jitter, short enough to vanish beside a multi-GB seal.
 _AUTO_CALIBRATION_SECONDS = 0.05
 
@@ -245,7 +245,7 @@ class _Progress:
     callback).
 
     The controller reads deltas off it to time the sequential warm-up and each
-    parallel window — measurement rides on the real hashing work instead of
+    parallel window - measurement rides on the real hashing work instead of
     separate throwaway reads.
     """
 
@@ -312,12 +312,12 @@ def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, on_progress: "Callable[
 
 def calibrate_hash_bandwidth(factories: "list[Callable[[], Hasher]]") -> float:
     """
-    Combined in-RAM throughput (bytes/sec) of updating every hasher per chunk —
+    Combined in-RAM throughput (bytes/sec) of updating every hasher per chunk -
     no disk involved. Lets the controller tell whether a measured read rate is
     limited by the hash (CPU) or by the disk.
 
     With read-once multi-hashing each chunk is fed to all hashers, so the
-    effective hash bandwidth is 1/Σ(1/bw_i) — slower than any single algorithm
+    effective hash bandwidth is 1/Σ(1/bw_i) - slower than any single algorithm
     alone. Running the real multi-update loop captures that directly, so the
     storage probe in run_hash_jobs compares against the true per-byte cost
     rather than one algo's. ~50 ms is long enough to average out scheduler
@@ -339,12 +339,12 @@ def _probe_read_bw(paths: list[str]) -> float:
     """
     Measure the volume's read bandwidth (bytes/sec) with a plain buffered read
     of the first files, stopping once we've read >=_AUTO_PROBE_MIN_BYTES AND
-    spent >=_AUTO_PROBE_SECONDS — the byte floor gives a meaningful sample on a
+    spent >=_AUTO_PROBE_SECONDS - the byte floor gives a meaningful sample on a
     slow disk, the time floor makes a very fast one read enough to get past its
-    ramp — or unconditionally at _AUTO_PROBE_MAX_SECONDS, so a 70 MB/s (or
+    ramp - or unconditionally at _AUTO_PROBE_MAX_SECONDS, so a 70 MB/s (or
     dying-USB 5 MB/s) volume spends 2 s probing, not half a minute.
 
-    Not hashed — just read and timed. The bytes are re-read when the files are
+    Not hashed - just read and timed. The bytes are re-read when the files are
     hashed for real, a negligible cost against a multi-GB seal.
     """
     buf = bytearray(HASH_CHUNK_SIZE)
@@ -371,7 +371,7 @@ def _probe_slots(paths: list[str], sizes: list[int], stream_count: int) -> "list
     Choose `stream_count` (path, byte-offset) starting points for the
     multi-stream probe.
 
-    Prefers DISTINCT tail files — the single-stream probe reads from the head of
+    Prefers DISTINCT tail files - the single-stream probe reads from the head of
     the list, so the tail is cache-cold and a warm page cache can't serve a
     second reader and fake scaling. When the job has fewer files than streams (a
     handful of huge OCF files is common), the spare streams slice the same tail
@@ -397,7 +397,7 @@ class _StabilityWatch:
     aggregate has stopped ramping.
 
     Samples are folded into consecutive sub-windows of
-    _AUTO_PROBE_WINDOW_SECONDS (anything arriving sooner is ignored — a shorter
+    _AUTO_PROBE_WINDOW_SECONDS (anything arriving sooner is ignored - a shorter
     window measures scheduling noise, not throughput). Two adjacent windows
     whose rates agree within _AUTO_PROBE_STABLE_TOLERANCE mean the streams have
     plateaued and the sample is already representative. A ramp (each window
@@ -426,21 +426,21 @@ class _StabilityWatch:
 
 def _probe_read_bw_multi(slots: "list[tuple[str, int]]", stream_count: int) -> float:
     """
-    Aggregate read bandwidth (bytes/sec) reading `stream_count` slots — (path,
+    Aggregate read bandwidth (bytes/sec) reading `stream_count` slots - (path,
     offset) starting points over distinct cache-cold regions, from _probe_slots
-    — concurrently.
+    - concurrently.
 
     Reveals whether the volume rewards concurrent reads (SSD / RAID /
     multi-stream NAS: aggregate >= single-stream) or is punished by them
     (seek-bound spinning disk: aggregate < single-stream). Every stream applies
     the same floors as the single-stream probe (its share of
     _AUTO_PROBE_MIN_BYTES, _AUTO_PROBE_SECONDS) and all of them stop at a shared
-    _AUTO_PROBE_MAX_SECONDS deadline — the deadline matters most on exactly the
+    _AUTO_PROBE_MAX_SECONDS deadline - the deadline matters most on exactly the
     volume this probe protects, a seek-bound disk, where the aggregate collapses
     and a byte budget alone would thrash the head for tens of seconds. Past the
     byte floor, a demonstrably stable aggregate (see the stability watch below)
     ends the probe before the wall floor, so a fast non-ramping volume pays
-    almost no decision overhead. Not hashed — the bytes are re-read when the
+    almost no decision overhead. Not hashed - the bytes are re-read when the
     files are hashed for real, a negligible cost against a multi-GB seal.
     """
     n = min(stream_count, len(slots))
@@ -500,7 +500,7 @@ def _warmup(jobs: "list[HashJob[_T]]", warm_ex: ThreadPoolExecutor, progress: _P
     met) or every job has finished first.
 
     Returns (futures, jobs submitted, measured sequential bytes/sec). The last
-    future may still be running — the caller overlaps it with the parallel pool
+    future may still be running - the caller overlaps it with the parallel pool
     rather than waiting, so a huge first file never serialises the rest.
     """
     futs: list = []
@@ -526,13 +526,13 @@ def run_hash_jobs(
     The adaptive controller itself, public API: yield each job's result in
     input order, auto-tuning concurrency to the storage (see section comment).
 
-    `paths[i]`/`sizes[i]` describe the file job `i` will read — they drive the
-    aggregate probe and carve the recheck windows — and `jobs[i]` does the
+    `paths[i]`/`sizes[i]` describe the file job `i` will read - they drive the
+    aggregate probe and carve the recheck windows - and `jobs[i]` does the
     hashing (typically via get_hashes), reporting per-chunk bytes to the
     progress callback it is handed (that feed is both the sequential warm-up
     measurement and each window's re-check). `calibrate` is a zero-arg callable
-    returning the in-RAM hash bandwidth (bytes/sec) the job loop sustains —
-    usually calibrate_hash_bandwidth(factories) — invoked lazily, only past the
+    returning the in-RAM hash bandwidth (bytes/sec) the job loop sustains -
+    usually calibrate_hash_bandwidth(factories) - invoked lazily, only past the
     small-job early-returns. Jobs may run on worker threads; a job that raises
     tears down the run, so per-file failures a caller wants to survive must be
     caught inside the job and returned as part of its result. Shared by seal
@@ -561,7 +561,7 @@ def run_hash_jobs(
 
     # Sequential warm-up: start hashing for real, one job at a time on a single
     # worker, and measure the baseline off the per-chunk progress feed. Nothing
-    # here is throwaway — every byte is a finished digest byte — and the rate is
+    # here is throwaway - every byte is a finished digest byte - and the rate is
     # the true sequential throughput (read-ahead overlap included), which no
     # read-probe model reproduces. The thread lets the controller act the moment
     # the window closes even when the first file is 100 GB; that job keeps
@@ -574,11 +574,11 @@ def run_hash_jobs(
         par_bw = min(read_multi, workers * hash_bw)
 
         # Stay sequential when concurrent reads collapse the aggregate below
-        # even the sequential hashing rate (a seek-bound spinning disk — the
+        # even the sequential hashing rate (a seek-bound spinning disk - the
         # case parallelism must never touch), and when parallelism can't clear
         # the measured baseline by a worthwhile margin (e.g. a fast hash on a
         # bus-capped volume). Draining warm_futs first keeps results in input
-        # order; the in-flight job just carries on — it IS the sequential pass.
+        # order; the in-flight job just carries on - it IS the sequential pass.
         if read_multi < _AUTO_SEEK_COLLAPSE * seq_bw or par_bw < _AUTO_PARALLEL_MARGIN * seq_bw:
             for fut in warm_futs:
                 yield fut.result()
@@ -588,7 +588,7 @@ def run_hash_jobs(
 
         # Hash in windows so we can re-measure: if a window's parallel
         # throughput can't even match the measured sequential baseline, the
-        # volume has gone cold/seek-bound — demote to sequential for the
+        # volume has gone cold/seek-bound - demote to sequential for the
         # remainder. Each window takes at least `workers` files so every worker
         # has something to do even when files are large. Window rates come off
         # the progress feed, so bytes the still-running warm-up job contributes
@@ -639,14 +639,14 @@ def hash_files(
 ) -> "Iterator[list[str]]":
     """
     Public adaptive-parallel hashing API: yield, per path in input order, the
-    file's digests — one per factory, aligned to `factories`, each file read
-    once — auto-tuning concurrency to the storage (see section comment).
+    file's digests - one per factory, aligned to `factories`, each file read
+    once - auto-tuning concurrency to the storage (see section comment).
 
     This is the entry point for external consumers (e.g. triplecheck) as well
     as any future in-suite caller that doesn't need seal's hashdates.
     `factories` are hasher constructors satisfying the Hasher protocol
-    (update/hexdigest) — hashlib constructors, xxhash constructors, or any
-    third-party hasher such as blake3.blake3 — so callers are NOT limited to
+    (update/hexdigest) - hashlib constructors, xxhash constructors, or any
+    third-party hasher such as blake3.blake3 - so callers are NOT limited to
     the suite's algorithm registry. `sizes[i]` is the byte size of
     `paths[i]` (callers usually already have it from their own walk); the
     sizes drive the storage probe and the recheck windows. `on_progress`, if
@@ -656,7 +656,7 @@ def hash_files(
     An OSError from an unreadable file propagates to whoever consumes the
     iterator; files after the failed one are not hashed. To hash the good files
     and collect the bad ones as errors instead of aborting, don't use this
-    wrapper — build your own jobs for run_hash_jobs that catch OSError inside
+    wrapper - build your own jobs for run_hash_jobs that catch OSError inside
     the job and return an error sentinel in place of digests (the verify engine
     does exactly this; seal deliberately does not, so an unreadable file aborts
     the whole seal rather than emitting a manifest that silently omits it).

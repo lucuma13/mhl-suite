@@ -219,7 +219,7 @@ def ascmhl_setup(tmp_path):
 
 
 class TestMhlver:
-    """Tests for mhlver — the orchestrator."""
+    """Tests for mhlver - the orchestrator."""
 
     def test_find_mhl_files(self, tmp_path):
         """find_mhl_files yields case-insensitively and skips ._ files."""
@@ -273,7 +273,7 @@ class TestMhlver:
         they exist on disk.
 
         find_mhl_files must have no special-case filtering that would silently
-        drop them — an operator copying media to a card with such a filename
+        drop them - an operator copying media to a card with such a filename
         (unlikely but possible) must not lose it from the verification pass.
         """
         created = []
@@ -324,7 +324,7 @@ class TestMhlver:
 
 
 class TestAscMhlTotalBytes:
-    """Unit tests for _ascmhl_total_bytes — byte-weight pre-read for ASC-MHL."""
+    """Unit tests for _ascmhl_total_bytes - byte-weight pre-read for ASC-MHL."""
 
     def test_single_generation_sums_all_sizes(self, tmp_path, write_mhl):
         """All path/@size values in a single generation file are summed."""
@@ -419,7 +419,7 @@ class TestAscMhlTotalBytes:
 
         ASC-MHL packages produced by transfer tools include <directoryhash>
         blocks alongside <hash> blocks. Their <path> elements have no size
-        attribute — only lastmodificationdate and creationdate — so the size
+        attribute - only lastmodificationdate and creationdate - so the size
         guard must skip them without raising and without affecting the total.
         """
         ascdir = tmp_path / "ascmhl"
@@ -537,7 +537,7 @@ class TestAscMhlTotalBytes:
                 },
             ],
         )
-        # 0002 re-records file.mov — must be ignored since 0001 wins.
+        # 0002 re-records file.mov - must be ignored since 0001 wins.
         write_mhl(
             ascdir,
             "0002.mhl",
@@ -584,7 +584,7 @@ class TestAscMhlTotalBytes:
 
     def test_all_common_superscript_digits_are_rejected_by_guard(self, tmp_path):
         """
-        The three common Unicode superscript digits — ¹ ² ³ — are all rejected
+        The three common Unicode superscript digits - ¹ ² ³ - are all rejected
         by isdecimal() and produce no contribution; only the plain decimal
         sibling entry is counted.
         """
@@ -633,7 +633,7 @@ class TestAscMhlSizeOnly:
     size_only=True): the loaded-history integrity gate, the byte-free size
     compare, and how each maps to an exit code + ManifestResult. The size engine
     itself (verify_ascmhl_sizes: matching/missing/mismatch, no-size, renames,
-    nested child histories) is unit-tested in test_ascmhl_history.py — here we
+    nested child histories) is unit-tested in test_ascmhl_history.py - here we
     drive real sealed packages end to end through _verify_ascmhl.
     """
 
@@ -672,7 +672,7 @@ class TestAscMhlSizeOnly:
     def test_tampered_manifest_gate_failure_is_manifest_error(self, tmp_path):
         """
         A corrupted generation manifest fails the history load (the gate), so
-        the result is a manifest integrity error, not a size verdict — the size
+        the result is a manifest integrity error, not a size verdict - the size
         phase never runs.
         """
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
@@ -715,7 +715,7 @@ class TestAscMhlDispatch:
     )
     def test_verify_exit_code_propagates(self, ascmhl_setup, monkeypatch, exit_code):
         """
-        verify_ascmhl's code is returned unchanged — documented failures and
+        verify_ascmhl's code is returned unchanged - documented failures and
         unknown codes alike (an unknown code must never be mapped to 0).
         """
         entries = (
@@ -933,7 +933,7 @@ class TestClassicMhlDispatch:
     """
     Classic MHL is verified in-process via the core engine. These pin exit-code
     propagation, manifest-status derivation, size-only flagging, and
-    schema-check dispatch — with verify_classic / schema_report stubbed so the
+    schema-check dispatch - with verify_classic / schema_report stubbed so the
     tests don't depend on real hashing or the filesystem.
     """
 
@@ -1017,7 +1017,7 @@ class TestClassicMhlDispatch:
 
     def test_schema_uses_classicmhl_schema_results_table(self, classic_mhl, monkeypatch, capsys):
         """Schema mode runs schema_report and maps the code via
-        _CLASSICMHL_SCHEMA_RESULTS — exit 41 has a specific 'schema' message."""
+        _CLASSICMHL_SCHEMA_RESULTS - exit 41 has a specific 'schema' message."""
         monkeypatch.setattr(xsd_check, "classic_schema_report", lambda mhl_file: (41, ["Error: XSD validation failed"]))
         rc, _mr = discovery.verify_item(
             discovery.classify(classic_mhl), verbose=False, schema=True, emit=mhlver._render_status
@@ -1048,7 +1048,7 @@ class TestLogHelpers:
         assert "hello" not in captured.err
 
     def test_log_colours_a_stream_that_supports_it(self, monkeypatch, capsys):
-        """Colour reaches a stream supports_color approves of — a TTY, or FORCE_COLOR."""
+        """Colour reaches a stream supports_color approves of - a TTY, or FORCE_COLOR."""
         monkeypatch.setattr(mhlver, "supports_color", lambda stream: True)
         mhlver.log_error("boom")
         assert f"{mhlver.RED}boom{mhlver.RESET}" in capsys.readouterr().err
@@ -1204,7 +1204,7 @@ class TestMhlTotalBytes:
 
     def test_null_entry_excluded(self, tmp_path):
         """A <null> (size-only) entry reads zero bytes at verify time, so its
-        <size> is excluded — only the hashed entry's size is counted."""
+        <size> is excluded - only the hashed entry's size is counted."""
         mhl = tmp_path / "mixed.mhl"
         mhl.write_text(
             '<?xml version="1.0"?>\n'
@@ -1392,7 +1392,7 @@ class TestRun:
 
         pipe = tmp_path / "fifo.mhl"
         os.mkfifo(pipe)
-        # verify_item is never called — exit_status stays 0.
+        # verify_item is never called - exit_status stays 0.
         rc, _, _ = mhlver._run(pipe, verbose=False, schema=False)
         assert rc == 0
 
@@ -1507,7 +1507,7 @@ class TestRunWithProgress:
     def test_build_live_returns_live_progress_label_console(self):
         """
         _build_live constructs the rich Live display: a Live, a Progress, a Text
-        label and a Console, all bound together (no stubbing — the real
+        label and a Console, all bound together (no stubbing - the real
         builder).
         """
         live, progress, label, console = mhlver._build_live()
@@ -1535,7 +1535,7 @@ class TestRunWithProgress:
 
 
 class TestMain:
-    """Integration tests for mhlver.main() — argument parsing and dispatch."""
+    """Integration tests for mhlver.main() - argument parsing and dispatch."""
 
     def test_nonexistent_path_exits_2(self, mhlver_cli):
         """
@@ -1548,7 +1548,7 @@ class TestMain:
     def test_nonexistent_path_suggests_normalization_variant(self, mhlver_cli, monkeypatch):
         """
         When the typed path is missing but a Unicode-normalization variant
-        exists, mhlver appends a 'did you mean' hint — parity with simple-mhl
+        exists, mhlver appends a 'did you mean' hint - parity with simple-mhl
         via the shared osutils helper. The helper is stubbed here; its own
         resolution logic is covered by the simple-mhl test suite.
         """
@@ -1759,7 +1759,7 @@ class TestSchemaShapedAscMhlFuzz:
     Schema-shaped value fuzzing of the byte-counting helpers that parse manifest
     XML directly (no external backend needed). For any well-formed, XSD-shaped
     manifest with adversarial typed values, the helpers must return a
-    non-negative int and never raise — they are called while building the
+    non-negative int and never raise - they are called while building the
     progress bar, so a crash there aborts an otherwise-fine verify run.
     """
 
@@ -1795,7 +1795,7 @@ class TestSchemaShapedAscMhlFuzz:
 
 
 # ---------------------------------------------------------------------------
-# TestSinglePassVerify — the non-verbose path must spawn each backend ONCE
+# TestSinglePassVerify - the non-verbose path must spawn each backend ONCE
 # ---------------------------------------------------------------------------
 
 
@@ -1803,8 +1803,8 @@ class TestSinglePassVerify:
     """
     Locks the single-pass property: a default (non-verbose) ASC-MHL verify
     hashes the package exactly once. verify_ascmhl is the sole hashing pass now
-    (the old code shelled out to ascmhl-debug twice — once -v for the report,
-    once plain for the terminal — re-hashing everything), so a regression that
+    (the old code shelled out to ascmhl-debug twice - once -v for the report,
+    once plain for the terminal - re-hashing everything), so a regression that
     reintroduced a second pass would call verify_ascmhl more than once. (Classic
     MHL is in-process too; see TestClassicMhlDispatch.)
     """

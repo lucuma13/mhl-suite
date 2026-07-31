@@ -3,9 +3,9 @@ ASC-MHL generation engine and manifest/chain writers.
 
 One operation serves both `generate` and `verify`: hash every file in scope
 (read-once across all requested formats, concurrency auto-tuned by
-mhl_suite.hashing), label each computed hash against the loaded history —
+mhl_suite.hashing), label each computed hash against the loaded history -
 `original` for unrecorded files, `verified`/`failed` against a recorded hash
-(spec 5.6.4) — and append a new generation manifest to the history (spec
+(spec 5.6.4) - and append a new generation manifest to the history (spec
 5.6.5), initiating the history (ascmhl/ folder, generation 0001, chain file)
 when there is none (spec 5.6.2).
 
@@ -13,12 +13,12 @@ Nested histories are generated bottom-up in the same operation: every manifest
 written shares the operation's UTC start timestamp (spec 6.3), each child's
 new manifest is referenced from its parent (hashlistreference, spec 6.5.5),
 and a nested root's directory hashes are taken from the child's fresh
-roothash (spec 6.5.2 Note 1). Updates never propagate upward from here —
+roothash (spec 6.5.2 Note 1). Updates never propagate upward from here -
 that rule belongs to the rename operation in mhl_suite.ascmhl_ops.
 
 The writer half is shared with ascmhl_ops (rename and flatten write
 manifests too): dataclasses describing one manifest's content and streaming
-writers that emit spec/XSD-conformant XML — element order per ASCMHL.xsd,
+writers that emit spec/XSD-conformant XML - element order per ASCMHL.xsd,
 UTF-8, NFC posix paths. Chain and collection files share one schema and one
 writer (spec 7/8).
 
@@ -27,7 +27,6 @@ history-integrity problems raise ascmhl_history.HistoryError with its pinned
 3x code. This module never prints and never exits.
 """
 
-import getpass
 import os
 import unicodedata
 from collections import Counter
@@ -57,6 +56,7 @@ from mhl_suite.ascmhl_history import (
 )
 from mhl_suite.osutils import (
     colliding_identity_groups,
+    current_username,
     friendly_hostname,
     normalization_variant_on_disk,
     seal_context,
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 # The hash-format element order inside HashType and the directory-hash
-# containers — both are XSD <sequence>s, so emission order is normative.
+# containers - both are XSD <sequence>s, so emission order is normative.
 FORMAT_ORDER = ("c4", "md5", "sha1", "xxh128", "xxh3", "xxh64")
 
 MANIFEST_NAMESPACE = "urn:ASC:MHL:v2.0"
@@ -131,7 +131,7 @@ class ManifestOut:
     files: "list[FileEntryOut]" = field(default_factory=list)
     directories: "list[DirEntryOut]" = field(default_factory=list)
     references: "list[tuple[str, str]]" = field(default_factory=list)  # (rel path, c4)
-    # osutils.seal_context of the source history's volume — recorded into the
+    # osutils.seal_context of the source history's volume - recorded into the
     # hashlist <metadata> slot so the manifest carries where its byte-verbatim
     # paths came from (empty → the element is omitted).
     seal_context: "dict[str, str]" = field(default_factory=dict)
@@ -195,12 +195,12 @@ def _creatorinfo_element(creation_date: str) -> "etree._Element":
     tool = etree.SubElement(info, "tool")
     tool.text = "advanced-mhl"
     tool.set("version", __version__)
-    etree.SubElement(info, "author").text = getpass.getuser()
+    etree.SubElement(info, "author").text = current_username()
     return info
 
 
 # Our namespace for the hashlist-level <metadata> slot (MetadataType is an
-# anyType wildcard — the schema's sanctioned extension point). Namespaced so it
+# anyType wildcard - the schema's sanctioned extension point). Namespaced so it
 # can never collide with another vendor's metadata, and validates where bare
 # foreign elements (e.g. ShotPut's preIngestPath inside <hash>) do not.
 _SEALCONTEXT_NS = "urn:mhl-suite:sealcontext:1"
@@ -256,7 +256,7 @@ def _dir_element(record: DirEntryOut) -> "etree._Element":
 
 def write_manifest(file_path: "str | Path", manifest: ManifestOut) -> None:
     """
-    Stream one generation manifest to `file_path` (opened exclusively — a
+    Stream one generation manifest to `file_path` (opened exclusively - a
     pre-existing file raises FileExistsError rather than being clobbered).
     Records are interleaved in path order inside <hashes>; hash-format
     children follow the XSD sequence order.
@@ -300,7 +300,7 @@ def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
 
 def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str, str]]") -> None:
     """
-    Write an ASC MHL directory document — the chain file (spec 7) and the
+    Write an ASC MHL directory document - the chain file (spec 7) and the
     collection file (spec 8) share this schema. `entries` are
     (manifest path, hash format, digest) triples in order; sequencenr runs
     from 1 (spec 7.4.1).
@@ -343,7 +343,7 @@ class GenerateResult:
     verify-semantics exit code (the pinned precedence, unknown files included);
     `generate_code` treats newly recorded files as the point of the operation
     rather than drift. `write_failures` lists manifests that could not be
-    written (e.g. a read-only volume) — the hashing results stay valid.
+    written (e.g. a read-only volume) - the hashing results stay valid.
     """
 
     report: VerifyReport
@@ -418,7 +418,7 @@ def _load_root_history(root: Path) -> History:
     """
     The history tree the operation appends to: the root's own history when one
     exists, else an uninitiated root level over any nested histories below
-    (spec 5.6.2 Note 3 — a new history references pre-existing nested ones).
+    (spec 5.6.2 Note 3 - a new history references pre-existing nested ones).
     """
     if (root / ASCMHL_FOLDER).is_dir():
         return load_history(root)
@@ -432,7 +432,7 @@ def _load_root_history(root: Path) -> History:
 
 def _level_view(history: History, merged_ignores: "list[str]") -> History:
     """
-    This level's records viewed in isolation (no children — nested histories
+    This level's records viewed in isolation (no children - nested histories
     are their own levels) with the operation's merged ignore patterns staged
     as a pending generation, so the loader's ignore matcher and record
     collector apply exactly what this operation will record.
@@ -448,8 +448,8 @@ def _level_view(history: History, merged_ignores: "list[str]") -> History:
 
 def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileItem]") -> None:
     """
-    Abort the generate (AscmhlGenerateError) if any walked names — file or
-    directory — share one NFC identity: such pairs cannot be told apart by
+    Abort the generate (AscmhlGenerateError) if any walked names - file or
+    directory - share one NFC identity: such pairs cannot be told apart by
     verify's equivalence fallback or by normalizing tools, and they merge on
     the first copy to APFS/HFS+ (see colliding_identity_groups). Runs before
     any hashing.
@@ -524,7 +524,7 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
     recorded_by_path = {r.path: r for r in recorded}
     # Equivalence fallback for records whose byte form differs from the walk
     # (another tool's form, or a name whose form drifted in a round-trip): match
-    # on NFC identity, but only while exactly one record carries that identity —
+    # on NFC identity, but only while exactly one record carries that identity -
     # two records sharing it map to None and the file gets a fresh original
     # instead of a guessed lineage. The walked side is collision-free per the
     # guard above.
@@ -581,7 +581,7 @@ def _hash_all(
     hashdate the moment its digests are computed.
 
     `on_total`, if given, is called once with the byte volume about to be hashed
-    (every file on disk, recorded or new) before hashing starts — the true
+    (every file on disk, recorded or new) before hashing starts - the true
     progress weight for the append path, which the recorded-bytes estimate can
     undercount when new files are present. Sizes come from the scan's cached
     stats, so this reads nothing extra.
@@ -881,7 +881,7 @@ def generate_ascmhl(
     `write_failures` while the verification outcome stands.
 
     `on_progress` receives per-chunk byte counts as files hash; `on_total`, if
-    given, receives the total byte volume to be hashed once, before hashing —
+    given, receives the total byte volume to be hashed once, before hashing -
     letting a caller correct a progress bar whose weight excluded new files.
     """
     options = options or GenerateOptions()
@@ -893,7 +893,7 @@ def generate_ascmhl(
         msg = f"Error: '{root}' is not a directory"
         variant = normalization_variant_on_disk(os.fspath(root))
         if variant is not None and os.path.isdir(variant):
-            msg += f"\n  A directory with a different Unicode normalization exists — did you mean:\n    {variant}"
+            msg += f"\n  A directory with a different Unicode normalization exists - did you mean:\n    {variant}"
         raise AscmhlGenerateError(msg)
 
     op_start = datetime.now(UTC)

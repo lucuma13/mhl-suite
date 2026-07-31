@@ -1,14 +1,14 @@
 """
 ASC-MHL history reading: the native loader, the history model, and read-only
-verification. Everything here only ever *reads* a History — the manifest
+verification. Everything here only ever *reads* a History - the manifest
 writers and the generation-appending engine live in mhl_suite.ascmhl_generate,
 the remaining operations in mhl_suite.ascmhl_ops.
 
 The suite owns the parsing end-to-end: load_history() reads a media
-directory's `ascmhl/` folder — validating the chain file (each generation
-manifest's recorded hash is recomputed — the history integrity gate of spec
+directory's `ascmhl/` folder - validating the chain file (each generation
+manifest's recorded hash is recomputed - the history integrity gate of spec
 5.4), parsing every generation manifest, and descending into nested child
-histories — and verify_ascmhl() reduces the loaded history to the shared
+histories - and verify_ascmhl() reduces the loaded history to the shared
 engine's FileRecords (original-generation hash and size per file,
 `previousPath` renames resolved, ignore patterns applied) plus the ASC-only
 policy the engine doesn't know about: new-file detection and the exit-code
@@ -16,7 +16,7 @@ precedence.
 
 The ASC MHL specification (v1.0) is the authority for what verifying means
 here, notably:
-  * previousPath chains are resolved across any number of generations —
+  * previousPath chains are resolved across any number of generations -
     files renamed "throughout the lifecycle" stay verifiable (5.3.3).
   * A hash entry labeled `original` or `verified` can vouch for a file;
     `failed` and unlabeled entries cannot (5.6.4).
@@ -27,7 +27,7 @@ here, notably:
 
 Where the spec is silent, behaviour stays interoperable with the reference
 `ascmhl` tool: generation-file discovery, traversal/report order, and the
-10/11/20/21/30-33 exit codes. The test suite pins both — spec conformance on
+10/11/20/21/30-33 exit codes. The test suite pins both - spec conformance on
 hand-written histories, interop on histories written by the reference library
 (a dev dependency only). Never prints, never exits.
 """
@@ -64,7 +64,7 @@ CHAIN_FILENAME = "ascmhl_chain.xml"
 GENERATION_RE = re.compile(r"^(\d{4,})(?:_(.+))?$")
 
 # The ASC-MHL default ignore set is mandated by the specification to always
-# apply — .DS_Store files and the ascmhl folders themselves mutate as a
+# apply - .DS_Store files and the ascmhl folders themselves mutate as a
 # history is appended, so no records for them can exist and they must never be
 # flagged as new.
 DEFAULT_IGNORE_PATTERNS = (".DS_Store", "ascmhl", "ascmhl/")
@@ -150,7 +150,7 @@ class Generation:
     file_path: Path
     records: list[MediaRecord]
     ignore_patterns: list[str]  # recorded <ignore> patterns (may be empty)
-    # Lookup by current name only, and by current-or-previous name — the two
+    # Lookup by current name only, and by current-or-previous name - the two
     # queries rename resolution needs (first record in document order wins).
     by_path: dict[str, MediaRecord] = field(default_factory=dict)
     by_any_path: dict[str, MediaRecord] = field(default_factory=dict)
@@ -217,7 +217,7 @@ def _hash_entries(container: "etree._Element") -> "list[HashEntry]":
 def _parse_media_element(element: "etree._Element", *, is_directory: bool) -> "MediaRecord | None":
     """
     Reduce one <hash> / <directoryhash> element to a MediaRecord (None without
-    a <path>). Only direct children are read — a <metadata> block may contain
+    a <path>). Only direct children are read - a <metadata> block may contain
     arbitrary XML, including elements that happen to share hash-format names.
     A <directoryhash>'s content/structure entries are not verifiable file
     content; they are kept for record copying (rename, roothash reuse).
@@ -249,7 +249,7 @@ def parse_generation_manifest(file_path: Path, number: int) -> Generation:
     Parse one generation manifest (streaming iterparse) into a Generation:
     file and directory records with sizes/renames/hash entries, plus the
     recorded ignore patterns. The <roothash> block inside <processinfo>
-    describes the root directory, not a file, and carries no <path> — it never
+    describes the root directory, not a file, and carries no <path> - it never
     becomes a record.
     """
     records: list[MediaRecord] = []
@@ -323,7 +323,7 @@ def load_history(root_path: "str | Path") -> History:
     Raises a HistoryError subclass for the history-integrity failures
     (missing history 30 / modified manifest 31 / missing chain 32 / missing
     manifest 33); malformed XML raises lxml's XMLSyntaxError for the caller to
-    map. No media files are read — only the chain gate re-hashes the (small)
+    map. No media files are read - only the chain gate re-hashes the (small)
     manifest files themselves.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
@@ -367,16 +367,16 @@ def resolve_hashes(
     Resolve a file's current path to its usable hash records within one history.
 
     The current name is hopped back through recorded previousPath elements
-    newest generation first — each generation records at most one rename per
+    newest generation first - each generation records at most one rename per
     file, so one hop per generation walks any A→B→C chain (and a back-and-
     forth rename) to the earliest name, as spec 5.3.3 requires ("renamed
     throughout the lifecycle"). The generations are then searched oldest-first
-    — tracking the name forward through recorded renames, so entries recorded
-    under a later name still count — gathering every usable hash entry: only
+    - tracking the name forward through recorded renames, so entries recorded
+    under a later name still count - gathering every usable hash entry: only
     action="original" or "verified" entries count (spec 5.6.4; `failed` and
     unlabeled entries may not vouch).
 
-    Returns (record, original, usable) — the record supplies the recorded size;
+    Returns (record, original, usable) - the record supplies the recorded size;
     `original` is the first action="original" entry (else the earliest
     "verified"), the single hash a default verify checks (interop with the
     reference tool); `usable` is one (format, digest) per distinct usable
@@ -427,7 +427,7 @@ class IgnoreMatcher:
     History-wide ignore matching for a verify run. The root history's latest
     recorded patterns apply to the whole tree, and each nested history's
     recorded patterns apply within its own subtree, matched against paths
-    relative to that history's root — spec 5.6.1.2: a manifest's patterns
+    relative to that history's root - spec 5.6.1.2: a manifest's patterns
     govern operations on the data set *it* manages. Paths are media-directory-
     relative posix; directories carry a trailing slash, as gitignore matching
     expects.
@@ -435,7 +435,7 @@ class IgnoreMatcher:
 
     def __init__(self, history: History) -> None:
         # (subtree prefix, spec); the root spec (prefix "") is always present,
-        # child specs only when that history recorded patterns of its own —
+        # child specs only when that history recorded patterns of its own -
         # the mandatory defaults (.DS_Store, ascmhl) already match at every
         # depth through the root spec.
         self._specs: list[tuple[str, pathspec.PathSpec]] = []
@@ -522,7 +522,7 @@ def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[Recorded]:
 def history_byte_total(history: History) -> int:
     """
     The recorded byte volume a full verify of `history` will hash-read (its
-    verifiable files' original-generation sizes) — the History's progress-bar
+    verifiable files' original-generation sizes) - the History's progress-bar
     weight. Reads no media bytes itself.
     """
     ignore = build_ignore_spec(history)
@@ -544,9 +544,9 @@ def scan_disk_files(
     on_unreadable: "Callable[[str, OSError], None] | None" = None,
 ) -> "Iterator[tuple[str, str, os.stat_result]]":
     """
-    Yield (rel, abs_path, lstat) for every non-ignored file under `root` — the
+    Yield (rel, abs_path, lstat) for every non-ignored file under `root` - the
     media-directory-relative posix path, the real on-disk absolute path, and the
-    entry's stat — post-order, each directory's subtree ahead of that
+    entry's stat - post-order, each directory's subtree ahead of that
     directory's own files, names ordered by mhl_suite.sorting. The stat comes
     from the scandir entry's cache (the type check already paid for it), so the
     scan costs no extra syscalls. Ignore patterns see directories with a
@@ -554,7 +554,7 @@ def scan_disk_files(
     followed.
 
     `on_unreadable`, if given, is called as on_unreadable(rel_dir, exc) for a
-    directory that cannot be scanned ('.' for the root itself) — a silently
+    directory that cannot be scanned ('.' for the root itself) - a silently
     dropped directory would leave any unknown files inside it undetected, so the
     caller must be able to surface it.
     """
@@ -600,7 +600,7 @@ class _DiskScan:
     """
     One scandir pass over the managed data set, shared by the hash and
     completeness phases so a verify walks (and stats) the tree exactly once.
-    Lookups mirror resolve_on_disk: literal bytes first, then the NFC form —
+    Lookups mirror resolve_on_disk: literal bytes first, then the NFC form -
     and a miss here is not final, callers fall back to resolve_on_disk (which
     also matches case-insensitive-filesystem spellings the walk can't know).
     Like resolve_on_disk, the NFC fallback refuses to guess: an identity
@@ -631,7 +631,7 @@ class _DiskScan:
     def resolve(self, rel: str, allow_fallback: bool = True) -> "tuple[str, int] | None":
         """
         The real path and size recorded for `rel`, or None on a walk miss.
-        `allow_fallback=False` restricts the lookup to literal bytes — callers
+        `allow_fallback=False` restricts the lookup to literal bytes - callers
         pass it when `rel`'s identity is ambiguous on the *record* side (two
         manifest records sharing one NFC identity), where any equivalence match
         would be a guess.
@@ -654,8 +654,8 @@ def _completeness_entries(
 
     Recorded paths outside the verifiable set must still exist (absent →
     missing); a recorded *file* among them has no usable hash entry (nothing
-    labeled original or verified — spec 5.6.4), which is an unsuccessful
-    verification, never an "unknown file" — spec 5.6.3 defines unknown files
+    labeled original or verified - spec 5.6.4), which is an unsuccessful
+    verification, never an "unknown file" - spec 5.6.3 defines unknown files
     as those *not* recorded in the history. The disk scan then reports
     everything the history has no record for as unknown; a directory it could
     not scan is surfaced as an error, because unknown files inside it would
@@ -675,7 +675,7 @@ def _completeness_entries(
             continue
         allow_fallback = recorded_identities[unicodedata.normalize("NFC", r.path)] == 1
         # Directories never appear in the file scan, and a differently-cased
-        # recorded spelling can miss it — resolve_on_disk settles both.
+        # recorded spelling can miss it - resolve_on_disk settles both.
         if (
             disk.resolve(r.path, allow_fallback) is None
             and resolve_on_disk(str(root), r.path.replace("/", os.sep), dir_index, allow_fallback) is None
@@ -702,13 +702,13 @@ def _completeness_entries(
 
 
 # -----------------------------------------------------------------------------
-# verify_ascmhl — the dialect entry point
+# verify_ascmhl - the dialect entry point
 # -----------------------------------------------------------------------------
 
 
 def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
-    The ASC-MHL verification exit code for a set of per-file entries — a fixed
+    The ASC-MHL verification exit code for a set of per-file entries - a fixed
     precedence, pinned for tool interop: hash mismatch / per-file failure 11
     beats unknown-files 21, which beats nothing-verifiable-found 20 (no record
     reached the hash comparison), which beats missing-files 10.
@@ -741,7 +741,7 @@ def verify_ascmhl(
     manifest surfaces as its pinned 3x code (with the reason as a notice) and
     unparsable XML as MALFORMED_XML, before any media is read. `selection`
     picks which recorded hash(es) to check: None checks a single hash per file
-    (the original entry, matching the reference tool — spec 5.6.4's "one of the
+    (the original entry, matching the reference tool - spec 5.6.4's "one of the
     algorithms recorded"), VERIFY_ALL checks every recorded format, and a list
     of format names checks exactly those (an unrecorded one is a hash-not-stored
     error). `size_only` compares recorded sizes without hashing (ASC-MHL's size
@@ -756,8 +756,8 @@ def verify_ascmhl(
     failures report 13.
 
     `history` lets a caller that already loaded the History (mhl_suite.
-    discovery, for progress weights) hand it over instead of paying the load —
-    and the chain gate — twice.
+    discovery, for progress weights) hand it over instead of paying the load -
+    and the chain gate - twice.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:

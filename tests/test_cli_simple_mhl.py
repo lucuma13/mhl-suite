@@ -47,7 +47,7 @@ class TestSmartDispatch:
         """
         make_tree(tmp_path, {"clip.bin": b"data"})
 
-        # Invoke with just the directory — no explicit 'seal' subcommand.
+        # Invoke with just the directory - no explicit 'seal' subcommand.
         rc, _, _ = mhl_cli([str(tmp_path)])
 
         assert rc == 0, f"Expected exit 0 from implicit seal, got {rc}"
@@ -78,7 +78,7 @@ class TestSmartDispatch:
         make_tree(tmp_path, {"a.bin": b"data"})
         mhl = seal_helper(mhl_cli, tmp_path)
 
-        # Invoke with just the .mhl path — no explicit 'verify' subcommand.
+        # Invoke with just the .mhl path - no explicit 'verify' subcommand.
         rc, _, _ = mhl_cli([str(mhl)])
 
         assert rc == 0, f"Expected exit 0 from implicit verify of clean manifest, got {rc}"
@@ -88,13 +88,13 @@ class TestSmartDispatch:
         Implicit verify must surface errors just as explicit verify does.
 
         Corrupting a file after sealing then invoking via bare .mhl path must
-        produce exit 40 and the expected ERROR line — confirming dispatch
+        produce exit 40 and the expected ERROR line - confirming dispatch
         reaches the real verify() code path, not a stub.
         """
         make_tree(tmp_path, {"a.bin": b"original"})
         mhl = seal_helper(mhl_cli, tmp_path)
         # Write same-length replacement so size pre-check passes and the hash
-        # check is what catches the corruption — confirming the full verify code
+        # check is what catches the corruption - confirming the full verify code
         # path is exercised by implicit dispatch.
         (tmp_path / "a.bin").write_bytes(b"ORIGINAL")  # 8 bytes == len("original")
 
@@ -170,7 +170,7 @@ class TestAlgorithmHelpHint:
         assert "Did you mean" not in err
 
     def test_bare_help_flag_still_shows_help_unchanged(self, mhl_cli):
-        # '-h' with no algorithm after it is ordinary help — no hint.
+        # '-h' with no algorithm after it is ordinary help - no hint.
         rc, out, err = mhl_cli(["seal", "-h"])
 
         assert rc == 0
@@ -179,7 +179,7 @@ class TestAlgorithmHelpHint:
 
     def test_help_before_any_subcommand_gets_no_hint(self, mhl_cli):
         # '-h' with no seal/verify subcommand preceding it (e.g. top-level help)
-        # is ordinary help — the hint only fires for a seal/verify slip.
+        # is ordinary help - the hint only fires for a seal/verify slip.
         rc, _, err = mhl_cli(["-h", "xxhash"])
 
         assert rc == 0
@@ -190,21 +190,21 @@ class TestUnicodeNormalization:
     """
     Unicode normalization of accented filenames at seal and verify time.
 
-    macOS HFS+ returns filenames in a frozen modified NFD form — e.g. the single
+    macOS HFS+ returns filenames in a frozen modified NFD form - e.g. the single
     codepoint é (U+00E9) is decomposed to e (U+0065) + combining acute (U+0301).
     Linux ext4 does byte-exact filename matching, so an NFD path from the
     manifest would silently fail os.path.exists() against an NFC file on disk.
 
     simple_mhl handles normalization forms at two points:
-      1. seal   — <file> records the walk's bytes verbatim. Byte-exact
+      1. seal   - <file> records the walk's bytes verbatim. Byte-exact
                   verifiers match manifest paths against readdir output
                   literally, so any rewriting at seal time breaks them;
                   normalizing verifiers accept either form.
-      2. verify — osutils.resolve_on_disk() matches the manifest path against
+      2. verify - osutils.resolve_on_disk() matches the manifest path against
                   real directory entries across normalization forms (literal
                   bytes first, NFC-keyed index as fallback) so it finds the file
                   whatever form it is stored in, without assuming the filesystem
-                  normalizes for us — refusing the fallback when several
+                  normalizes for us - refusing the fallback when several
                   coexisting entries share one NFC identity.
 
     These tests construct NFD filenames explicitly so the behaviour is
@@ -223,18 +223,18 @@ class TestUnicodeNormalization:
         filesystem lands in <file> as NFD.
 
         Byte-exact verifiers (ascmhl reference implementation, SealVerify,
-        MediaVerify) match manifest paths against readdir output literally —
+        MediaVerify) match manifest paths against readdir output literally -
         rewriting the form at seal time makes every accented name fail in those
         tools, while normalizing verifiers (ours, Offshoot, TrueCheck) accept
         either form.
 
         We write the file under its NFD name (so get_hash can open it on any OS,
         since the path we hand to seal must actually exist on disk) and patch
-        _iter_files_for_seal to yield that NFD path — simulating what macOS HFS+
+        _iter_files_for_seal to yield that NFD path - simulating what macOS HFS+
         returns.  The manifest must contain the NFD form, untouched.
         """
 
-        # Create the file with the NFD name — openable on all platforms.
+        # Create the file with the NFD name - openable on all platforms.
         nfd_path = tmp_path / self._NFD_NAME
         nfd_path.write_bytes(b"data")
 
@@ -262,12 +262,12 @@ class TestUnicodeNormalization:
         )
         # The NFC byte sequence must not appear in the raw manifest bytes.
         assert self._NFC_NAME.encode("utf-8") not in mhl.read_bytes(), (
-            "NFC byte sequence found in manifest — seal rewrote the walked form"
+            "NFC byte sequence found in manifest - seal rewrote the walked form"
         )
 
     def test_seal_writes_walked_nfc_path_verbatim(self, mhl_cli, tmp_path, monkeypatch):
         """
-        An NFC name walks through seal untouched — verbatim in both directions.
+        An NFC name walks through seal untouched - verbatim in both directions.
         """
         nfc_path = tmp_path / self._NFC_NAME
         nfc_path.write_bytes(b"data")
@@ -291,7 +291,7 @@ class TestUnicodeNormalization:
         """
         verify() must find a file when both the manifest and disk use NFC.
 
-        This is the baseline happy path for NFC filenames — seal then verify on
+        This is the baseline happy path for NFC filenames - seal then verify on
         the same OS must always work.
         """
         make_tree(tmp_path, {self._NFC_NAME: b"data"})
@@ -319,7 +319,7 @@ class TestUnicodeNormalization:
         # Write a manifest with the NFD form of the same name.
         root = etree.Element("hashlist", version="1.1")
         h = etree.SubElement(root, "hash")
-        etree.SubElement(h, "file").text = self._NFD_NAME  # NFD — simulates macOS seal
+        etree.SubElement(h, "file").text = self._NFD_NAME  # NFD - simulates macOS seal
         etree.SubElement(h, "size").text = str(len(b"data"))
         etree.SubElement(h, "lastmodificationdate").text = "2026-01-01T00:00:00Z"
         etree.SubElement(h, "md5").text = digest
@@ -387,9 +387,9 @@ class TestUnicodeNormalization:
         Scenario 3 (end-to-end): manifest path is NFC, the file on disk is NFD.
 
         Mirror of test_verify_normalizes_nfd_manifest_path_to_find_nfc_file. On
-        a normalization-*sensitive* filesystem (ext4/exFAT/NTFS — e.g. Linux CI)
+        a normalization-*sensitive* filesystem (ext4/exFAT/NTFS - e.g. Linux CI)
         the literal NFC lookup misses and resolution scans the directory and
-        matches on NFC; on an *insensitive* volume (APFS/HFS+ — e.g. macOS dev)
+        matches on NFC; on an *insensitive* volume (APFS/HFS+ - e.g. macOS dev)
         the literal lookup already succeeds. Either way verify must find and
         check the file, so this passes regardless of host filesystem.
         """
@@ -827,7 +827,7 @@ class TestVerifyAfterFormDrift:
     """
     A sealed name whose normalization form drifts on disk (HFS+ round-trip,
     normalizing copy tool) still verifies via the gated NFC-equivalence fallback
-    — simulated with an in-place rename to the equivalent byte form. Names are
+    - simulated with an in-place rename to the equivalent byte form. Names are
     explicit escapes: a source literal's byte form is host-dependent.
     """
 

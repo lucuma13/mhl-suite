@@ -14,7 +14,7 @@ The order we pick is:
 
 It falls out of a key on the path alone, so callers keep walking the tree
 however suits them (classic streams a flat file list, ASC MHL builds a tree for
-its directory hashes) and simply sort the materialised list before hashing —
+its directory hashes) and simply sort the materialised list before hashing -
 which keeps hashing order, <hashdate> order and manifest order identical.
 """
 
@@ -41,7 +41,7 @@ def _collation_key(text: str) -> tuple[int, ...]:
     """
     Unicode Collation Algorithm key.
 
-    Case is a tertiary weight in the UCA, so ordering is case-insensitive — with
+    Case is a tertiary weight in the UCA, so ordering is case-insensitive - with
     case only separating names that are otherwise identical.
     """
     return tuple(_collator().sort_key(text))
@@ -57,7 +57,7 @@ def _name_key(name: str) -> tuple[tuple[int, Any], ...]:
     compared against an int, and NFC-normalised so a name decomposed by macOS
     sorts identically to the same name composed elsewhere.
 
-    Which chunks are numbers is decided by the split itself — splitting on a
+    Which chunks are numbers is decided by the split itself - splitting on a
     capture group alternates text and captured digits, so the odd indices are
     the digit runs. Re-testing a chunk with str.isdigit() instead would not
     agree with the regex: it is true of characters \\d never captures ('²', for

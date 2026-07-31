@@ -43,7 +43,7 @@ class TestSeal:
         Entries follow mhl_suite.sorting: at each level a subdirectory's whole
         subtree precedes that level's own files, and digit runs sort
         numerically. The walk itself runs in filesystem order, so this also pins
-        that the sort is what decides the manifest — not the order readdir
+        that the sort is what decides the manifest - not the order readdir
         happened to return.
         """
         make_tree(
@@ -70,7 +70,7 @@ class TestSeal:
 
     def test_hashdates_ascend_down_the_manifest(self, mhl_cli, tmp_path):
         """
-        Files are hashed in the order they are written — the sort happens before
+        Files are hashed in the order they are written - the sort happens before
         hashing, not after it.
         """
         make_tree(tmp_path, {f"Alpha/take{n}.mov": b"x" * (n + 1) for n in range(6)} | {"z.mov": b"y"})
@@ -84,7 +84,7 @@ class TestSeal:
     def test_empty_file_abort_lists_files_in_manifest_order(self, mhl_cli, tmp_path):
         """
         The empty-file abort is raised after the sort, so its [ERROR] lines read
-        in the same order the manifest would have — not in the filesystem's.
+        in the same order the manifest would have - not in the filesystem's.
         """
         make_tree(tmp_path, {"zz.bin": b"", "Alpha/a.bin": b"", "ok.bin": b"data"})
         rc, _, err = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
@@ -96,7 +96,7 @@ class TestSeal:
         """Nested <file> entries are always forward-slash, never the native separator, so the manifest is portable
         regardless of the platform that sealed it. On Windows CI os.path.relpath yields backslashes, so this exercises
         the real backslash→'/' conversion; on POSIX it confirms we never emit native separators. Pairs with
-        TestToTerminalSep, which locks the inverse — the terminal is the one place the native separator appears."""
+        TestToTerminalSep, which locks the inverse - the terminal is the one place the native separator appears."""
         make_tree(tmp_path, {"sub/b.bin": b"world"})
         rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
 
@@ -167,7 +167,7 @@ class TestSeal:
         assert list(tmp_path.glob("*.mhl")) == []
 
     def test_seal_null_aborts_on_empty_file(self, mhl_cli, tmp_path):
-        """The empty-file refusal is universal — it applies to a null seal too."""
+        """The empty-file refusal is universal - it applies to a null seal too."""
         make_tree(tmp_path, {"empty.bin": b""})
         rc, _, err = mhl_cli(["seal", str(tmp_path), "-a", "null"])
 
@@ -314,7 +314,7 @@ class TestSealVerbose:
     """seal -v streams per-file hashes, skipped files, and a completion line."""
 
     def test_seal_verbose_success_output(self, mhl_cli, tmp_path):
-        """Umbrella for seal's verbose per-file success line — strengthen this
+        """Umbrella for seal's verbose per-file success line - strengthen this
         rather than adding a sibling per detail (skip / completion lines have their own scenario tests)."""
         make_tree(tmp_path, {"clip.mxf": b"data"})
         rc, out, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5", "-v"])
@@ -376,7 +376,7 @@ class TestSealMultiFormat:
         assert next(tmp_path.glob("*.mhl")).read_text().count("<xxhash64be>") == 1
 
     def test_default_is_single_xxhash(self, mhl_cli, tmp_path):
-        """No -a still produces exactly one xxhash64be — byte-compatible with before."""
+        """No -a still produces exactly one xxhash64be - byte-compatible with before."""
         make_tree(tmp_path, {"a.bin": b"hello"})
         rc, _, _ = mhl_cli(["seal", str(tmp_path)])
         assert rc == 0
@@ -447,7 +447,7 @@ class TestSealUnsupportedAlgorithm:
     def test_unsupported_algorithm_raises_seal_error(self, tmp_path):
         """Calling seal_classic directly with an unknown algorithm raises a
         SealError naming it (the internal guard, unreachable via the CLI
-        parser) — the library never exits the process itself."""
+        parser) - the library never exits the process itself."""
 
         (tmp_path / "a.bin").write_bytes(b"data")
         with pytest.raises(SealError, match="blake3"):
@@ -460,7 +460,7 @@ class TestSealAtomicCollision:
     # -------------------------------------------------------------------------
     # Class-scoped fixture: frozen datetime + patch
     # -------------------------------------------------------------------------
-    # Two tests need to deterministically control the timestamp that seal() uses for its filename — they freeze
+    # Two tests need to deterministically control the timestamp that seal() uses for its filename - they freeze
     # datetime.now() to a fixed value and pre-create collider files at the known path. Both tests share identical patch
     # boilerplate, so we factor it into a fixture that:
     #
@@ -533,7 +533,7 @@ class TestSealAtomicCollision:
 
 class TestSealConcurrency:
     """
-    Seal always self-tunes — there is no operator knob. The adaptive path must still produce correct digests, and the
+    Seal always self-tunes - there is no operator knob. The adaptive path must still produce correct digests, and the
     default must actually probe.
     """
 
@@ -571,8 +571,8 @@ class TestSealConcurrency:
 
 class TestSealContextLog:
     """
-    Each seal records where its byte-verbatim paths came from — OS, kernel, and
-    the source volume's filesystem — in creatorinfo's optional <log> element, as
+    Each seal records where its byte-verbatim paths came from - OS, kernel, and
+    the source volume's filesystem - in creatorinfo's optional <log> element, as
     `key=value;` pairs. The recorded byte form of a name is only as meaningful
     as the filesystem that reported it.
     """
@@ -610,7 +610,7 @@ class TestSealUnicodeCollisionGuard:
     manifest would hold entries no verifier can unambiguously match back to
     disk, and the pair merges on the first copy to APFS/HFS+. Such pairs coexist
     only on normalization-sensitive filesystems, so the walk is patched to
-    return both spellings of one real file (explicit escapes — a source
+    return both spellings of one real file (explicit escapes - a source
     literal's byte form is host-dependent, the very bug under test).
     """
 
@@ -638,7 +638,7 @@ class TestSealUnicodeCollisionGuard:
         rc, _, err = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 2
         assert "Unicode-equivalent" in err
-        # Both byte spellings are named — visually identical, so the message
+        # Both byte spellings are named - visually identical, so the message
         # carries their byte reprs to tell the operator which is which.
         assert self._NFC in err
         assert self._NFD in err

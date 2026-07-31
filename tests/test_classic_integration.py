@@ -50,7 +50,7 @@ class TestRoundTrip:
 
 
 class TestStressAndEdgeCases:
-    """Stress tests — adversarial and edge-case scenarios."""
+    """Stress tests - adversarial and edge-case scenarios."""
 
     def test_thousand_files(self, mhl_cli, tmp_path):
         """Seal and verify 1000 small files in under a few seconds."""
@@ -121,7 +121,7 @@ class TestStressAndEdgeCases:
         assert "<hash>" not in text
 
     def test_single_huge_file(self, mhl_cli, tmp_path):
-        """A 50 MB file — exercises the chunked-read path."""
+        """A 50 MB file - exercises the chunked-read path."""
         path = tmp_path / "huge.bin"
         with open(path, "wb") as f:
             chunk = os.urandom(1024 * 1024)
@@ -204,7 +204,7 @@ class TestWalkEdgeCases:
     def test_unreadable_subdir_is_skipped_with_warning(self, mhl_cli, tmp_path):
         """
         A subdirectory that cannot be scanned (mode 000) is skipped, but the
-        seal must surface a WARNING (always, not just under -v) — a dropped
+        seal must surface a WARNING (always, not just under -v) - a dropped
         directory means its files are absent from the manifest. The seal still
         succeeds and includes the files that ARE accessible.
         """
@@ -251,7 +251,7 @@ class TestSymlinks:
     def test_symlink_to_parent_is_excluded_from_seal(self, mhl_cli, tmp_path):
         """
         A symlink pointing back to its own parent directory must be silently
-        excluded from the manifest — not descended into, not hashed.
+        excluded from the manifest - not descended into, not hashed.
         """
         pkg = tmp_path / "pkg"
         pkg.mkdir()
@@ -272,7 +272,7 @@ class TestSymlinks:
 
     def test_mutual_symlinks_are_excluded_from_seal(self, mhl_cli, tmp_path):
         """
-        Two symlinks pointing at each other must both be silently excluded —
+        Two symlinks pointing at each other must both be silently excluded -
         neither causes infinite descent, neither appears in the manifest.
         """
         pkg = tmp_path / "pkg"
@@ -352,7 +352,7 @@ class TestSymlinks:
         """
         A manifest naming mutually-pointing symlinks (a → b, b → a) must not
         loop. os.path.exists() follows the chain and returns False when it
-        cannot resolve — the existence check fires before get_hash is ever
+        cannot resolve - the existence check fires before get_hash is ever
         called, so both entries are reported as missing files → exit 10.
         """
         pkg = tmp_path / "pkg"
@@ -397,7 +397,7 @@ class TestAdversarialXML:
 
         lxml's default parser does not resolve external entities; it raises
         XMLSyntaxError instead. simple_mhl.verify() already maps that to exit
-        40. This test pins that behaviour as a regression guard — if the parser
+        40. This test pins that behaviour as a regression guard - if the parser
         is ever reconfigured to resolve entities, this test will fail loudly.
         """
         xxe_payload = (
@@ -436,7 +436,7 @@ class TestAdversarialXML:
         # Inject adversarial non-element nodes directly inside the <hash> element.
         h.append(etree.Comment("Adversarial comment insertion"))
         h.append(etree.PI("xml-stylesheet", 'href="style.css"'))
-        # A real md5 tag follows — the tool must still find it.
+        # A real md5 tag follows - the tool must still find it.
 
         digest = hashlib.md5(b"data").hexdigest()
         etree.SubElement(h, "md5").text = digest
@@ -541,7 +541,7 @@ class TestTOCTOURaceCondition:
 
         monkeypatch.setattr(core_hashing, "get_hashes", _get_hashes_after_delete)
 
-        # No <size> element — size pre-check block is not entered.
+        # No <size> element - size pre-check block is not entered.
         root = etree.Element("hashlist", version="1.1")
         h = etree.SubElement(root, "hash")
         etree.SubElement(h, "file").text = "vanishing.bin"
@@ -580,7 +580,7 @@ class TestRobustness:
     def test_verify_mutation_fuzz_loop(self, mhl_cli, tmp_path):
         """
         Apply sequential random byte-level mutations to a valid manifest and
-        assert the tool always exits with a defined code — never crashes.
+        assert the tool always exits with a defined code - never crashes.
 
         20 iterations is enough to exercise truncation, bit-flip,
         null-injection, and garbage-insertion without making the test suite
@@ -622,7 +622,7 @@ class TestRobustness:
         """
         Confirm verify() calls etree.iterparse() rather than etree.parse().
 
-        etree.parse() loads the full XML DOM into memory — for a 100MB manifest
+        etree.parse() loads the full XML DOM into memory - for a 100MB manifest
         tracking hundreds of thousands of DPX/EXR frames that means 300-500MB of
         RAM. etree.iterparse() yields one <hash> at a time and frees it
         immediately, keeping peak memory proportional to one element, not the
@@ -640,7 +640,7 @@ class TestRobustness:
         def spy_parse(path, *args, **kwargs):
             parse_calls.append(str(path))
             raise AssertionError(
-                "verify() called etree.parse() — this loads the full DOM into "
+                "verify() called etree.parse() - this loads the full DOM into "
                 "memory. Use etree.iterparse() to keep memory bounded."
             )
 
@@ -653,7 +653,7 @@ class TestRobustness:
         monkeypatch.setattr(etree, "parse", spy_parse)
         monkeypatch.setattr(etree, "iterparse", spy_iterparse)
 
-        # Minimal manifest — just enough to exercise the parse path.
+        # Minimal manifest - just enough to exercise the parse path.
         root = etree.Element("hashlist", version="1.1")
         h = etree.SubElement(root, "hash")
         etree.SubElement(h, "file").text = "frame.dpx"
@@ -663,7 +663,7 @@ class TestRobustness:
 
         mhl_cli(["verify", str(mhl)])
 
-        assert not parse_calls, "etree.parse() was called — DOM loading detected"
+        assert not parse_calls, "etree.parse() was called - DOM loading detected"
         assert iterparse_calls, "etree.iterparse() was never called"
 
 
@@ -737,7 +737,7 @@ def _build_classic_fuzz_manifest(rng: random.Random) -> bytes:
     the adversarial pools above. Structure follows the XSD; only values vary.
 
     Built with lxml so the document is always well-formed and correctly escaped
-    — the fuzzing targets the tool's value handling, not the XML serializer.
+    - the fuzzing targets the tool's value handling, not the XML serializer.
     """
     root = etree.Element("hashlist", version=rng.choice(_FUZZ_VERSIONS))
     for _ in range(rng.randint(1, 4)):
@@ -756,7 +756,7 @@ def _build_classic_fuzz_manifest(rng: random.Random) -> bytes:
 class TestSchemaShapedClassicMhlFuzz:
     """
     Well-formed, XSD-shaped manifests with adversarial leaf values must always
-    yield a defined exit code — never an uncaught exception. A fixed seed keeps
+    yield a defined exit code - never an uncaught exception. A fixed seed keeps
     failures reproducible. Complements TestRobustness's byte-mutation fuzz.
     """
 
@@ -783,7 +783,7 @@ class TestSchemaShapedClassicMhlFuzz:
         actually runs the size pre-check. A malformed or mismatched size must be
         reported (40); a coincidentally-correct one falls through to the
         matching hash and passes (0). Never a crash, whatever odd characters or
-        magnitudes the size carries — so the outcome here is driven purely by
+        magnitudes the size carries - so the outcome here is driven purely by
         the size field.
         """
         rng = random.Random(24680)
@@ -811,7 +811,7 @@ class TestSchemaShapedClassicMhlFuzz:
         recorded size: verify gets *past* the existence and size pre-checks and
         actually reaches digest comparison. Whatever invalid characters or
         encoding the tampered digest carries, verify must report a clean result
-        (0 if it happens to match, 40 mismatch / cannot-verify) — never crash.
+        (0 if it happens to match, 40 mismatch / cannot-verify) - never crash.
         """
         rng = random.Random(31337)
         for i in range(80):
@@ -836,7 +836,7 @@ class TestSchemaShapedClassicMhlFuzz:
     def test_xsd_schema_check_on_schema_shaped_values(self, mhl_cli, tmp_path):
         """
         xsd-schema-check must return one of its documented codes (0 valid, 41
-        schema-invalid, 40 parse/file error, 1 error (xsd missing)) — never
+        schema-invalid, 40 parse/file error, 1 error (xsd missing)) - never
         crash.
         """
         rng = random.Random(5678)

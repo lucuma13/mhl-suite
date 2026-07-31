@@ -3,7 +3,7 @@ The hash-algorithm registry (mhl_suite.algorithms): single-format hashing and
 the classic xxHash matching rules (endianness and legacy-decimal shapes) that
 decide whether a stored value accepts a computed digest.
 
-These test algorithms in isolation — the endianness rules are also driven
+These test algorithms in isolation - the endianness rules are also driven
 end-to-end through verify_classic in test_classic_verify (TestVerifyXxhashVariants).
 """
 
@@ -15,7 +15,7 @@ from mhl_suite.algorithms import CLASSIC_KEYS, classic_seal_algorithm, classic_s
 
 
 def _le_hex(value: int, nbytes: int) -> str:
-    """Little-endian hex of an integer — the byte order some xxHash tags record."""
+    """Little-endian hex of an integer - the byte order some xxHash tags record."""
     return value.to_bytes(nbytes, "little").hex()
 
 
@@ -32,7 +32,7 @@ class TestGetHash:
 
 class TestClassicSealKeys:
     """Every accepted classic seal key resolves to both a manifest tag and an
-    algorithm — the two lookups share the alias keyset, so no spelling (e.g.
+    algorithm - the two lookups share the alias keyset, so no spelling (e.g.
     xxh64) can pass CLI validation and then fail at hash time."""
 
     @pytest.mark.parametrize("key", sorted(CLASSIC_KEYS))

@@ -50,7 +50,7 @@ class TestVerify:
 
     def test_verify_verbose_success_output(self, mhl_cli, tmp_path):
         """--verbose prints one '[OK] <path>  <algo>: <digest>' line per verified
-        file, naming the algorithm actually checked and its digest. Umbrella for verify's verbose *success* output —
+        file, naming the algorithm actually checked and its digest. Umbrella for verify's verbose *success* output -
         extend this rather than adding a sibling per detail (failure output lives in its own scenario tests)."""
         make_tree(tmp_path, {"a.bin": b"hello", "sub/b.bin": b"world"})
         mhl = seal_helper(mhl_cli, tmp_path, algo="md5")
@@ -196,7 +196,7 @@ class TestVerify:
     def test_verify_ascmhl_v2_manifest(self, mhl_cli):
         """An ASC-MHL v2 .mhl manifest must be rejected (exit 1, mhlver hint).
 
-        Its <hash> entries use <path> not <file>, so the v1 verify loop would skip them all and falsely exit 0 — this
+        Its <hash> entries use <path> not <file>, so the v1 verify loop would skip them all and falsely exit 0 - this
         guards that regression.
         """
         fixture = Path(__file__).parent / "fixtures" / "silverstack_ascmhl_example.mhl"
@@ -246,7 +246,7 @@ class TestVerify:
             outside.unlink(missing_ok=True)
 
     def test_verify_classicmhl_decimal_xxhash(self, mhl_cli, tmp_path):
-        """Old MHL files stored xxhash as a decimal int (a 32-bit XXH32) — must verify."""
+        """Old MHL files stored xxhash as a decimal int (a 32-bit XXH32) - must verify."""
         make_tree(tmp_path, {"a.bin": b"x"})
 
         decimal_digest = str(xxhash.xxh32(b"x").intdigest())
@@ -296,7 +296,7 @@ class TestVerifyClassicBadAlgorithm:
 
 
 def _le_hex(value: int, nbytes: int) -> str:
-    """Little-endian hex of an integer — the byte order some xxHash tags record."""
+    """Little-endian hex of an integer - the byte order some xxHash tags record."""
     return value.to_bytes(nbytes, "little").hex()
 
 
@@ -395,7 +395,7 @@ class TestSizePreCheck:
       * The check fires *before* get_hash() is called (get_hash is not invoked when the size already proves the file is
         wrong).
       * A malformed (non-decimal) <size> field is flagged as corruption rather than silently skipped.
-      * Even if a hash digest happens to match (forced via monkeypatch), a size discrepancy is still reported — size
+      * Even if a hash digest happens to match (forced via monkeypatch), a size discrepancy is still reported - size
         wins over hash agreement.
     """
 
@@ -411,7 +411,7 @@ class TestSizePreCheck:
 
         assert rc == 11, f"Expected exit 11 for size mismatch, got {rc}"
         assert "clip.bin" in out, "Affected filename must appear in output"
-        # Accept either 'size mismatch' or 'malformed size' phrasing — both indicate the size check fired before
+        # Accept either 'size mismatch' or 'malformed size' phrasing - both indicate the size check fired before
         # hashing.
         assert "size" in out.lower(), f"Expected a size-related error message, got: {out!r}"
 
@@ -437,7 +437,7 @@ class TestSizePreCheck:
 
         assert rc == 11, f"Expected exit 11, got {rc}"
         assert get_hashes_calls == [], (
-            f"get_hashes() was called {len(get_hashes_calls)} time(s) despite size mismatch — "
+            f"get_hashes() was called {len(get_hashes_calls)} time(s) despite size mismatch - "
             "the pre-check must short-circuit before hashing"
         )
 
@@ -447,7 +447,7 @@ class TestSizePreCheck:
         Non-decimal Unicode digits (e.g. superscript '2\xb246896176' as seen in real-world corrupted MHL files) are
         rejected by isdecimal().  The tool must report this as a manifest error, not silently skip the check.
         """
-        # Embed a superscript-two (U+00B2) mid-string — exactly the pattern seen in the BGR2_20260426 fixture that
+        # Embed a superscript-two (U+00B2) mid-string - exactly the pattern seen in the BGR2_20260426 fixture that
         # triggered this requirement.
         mhl = make_mhl_with_size(tmp_path, "clip.bin", b"hello", size_override="2\xb246896176")
 
@@ -506,7 +506,7 @@ class TestSizePreCheck:
 
 
 class TestVerifyConcurrency:
-    """Concurrency must never change verify's verdict, exit code, or output —
+    """Concurrency must never change verify's verdict, exit code, or output -
     only its speed. The deferred-hash restructure must also keep the size-precheck-before-hash contract (covered
     separately) intact."""
 
@@ -562,8 +562,8 @@ class TestVerifyConcurrency:
 
 
 class TestVerifyManifestOutcomes:
-    """verify_classic emits structured VerifyEntries — status, detail, and the
-    weak-check flags — that mhlver maps straight onto its report (no text parse). These pin that contract directly,
+    """verify_classic emits structured VerifyEntries - status, detail, and the
+    weak-check flags - that mhlver maps straight onto its report (no text parse). These pin that contract directly,
     replacing the old mhlver output-parser tests."""
 
     @staticmethod
@@ -644,7 +644,7 @@ class TestVerifyManifestOutcomes:
 class TestVerifyNullAndHashEdgeCases:
     """Null-tag, hash-element, and uncomputable-hash edge cases for classic_verify.
 
-    Relocated from a misnamed grab-bag (TestGetXsdPathFallbackPaths) in the old schema test file — these exercise
+    Relocated from a misnamed grab-bag (TestGetXsdPathFallbackPaths) in the old schema test file - these exercise
     verify, not XSD path resolution."""
 
     def test_verify_file_not_found_exits_1(self, mhl_cli, tmp_path):
@@ -698,7 +698,7 @@ class TestVerifyNullAndHashEdgeCases:
 
     def test_null_tag_present_file_passes_with_size_only_notice(self, mhl_cli, tmp_path):
         """A <null> entry for a file that exists passes (exit 0) and, even without
-        -v, prints the size-only notice — there are no per-file [OK] lines."""
+        -v, prints the size-only notice - there are no per-file [OK] lines."""
         (tmp_path / "x.bin").write_bytes(b"x")
         root = etree.Element("hashlist", version="1.1")
         h = etree.SubElement(root, "hash")
@@ -734,7 +734,7 @@ class TestVerifyNullAndHashEdgeCases:
         assert "Verified with size-only checks (hashes missing from the manifest)." in out
 
     def test_null_tag_without_size_reports_existence_only(self, mhl_cli, tmp_path):
-        """A <null> entry that records no <size> passed on existence alone — nothing
+        """A <null> entry that records no <size> passed on existence alone - nothing
         about its size was checked, so the report line must not quote one."""
         (tmp_path / "x.bin").write_bytes(b"xxxx")
         root = etree.Element("hashlist", version="1.1")
@@ -747,7 +747,7 @@ class TestVerifyNullAndHashEdgeCases:
 
         rc, out, _ = mhl_cli(["verify", "-v", str(mhl)])
         assert rc == 0
-        assert "[OK] x.bin  (existence-only check — no hash or size stored)" in out
+        assert "[OK] x.bin  (existence-only check - no hash or size stored)" in out
         assert "size:" not in out
         assert "Verified with existence-only checks (hashes and sizes missing from the manifest)." in out
         assert "size-only" not in out

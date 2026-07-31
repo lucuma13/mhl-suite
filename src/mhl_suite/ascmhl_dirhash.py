@@ -6,8 +6,8 @@ A directory's `content` hash digests *what* is stored beneath it and its
 `structure` hash additionally digests *how it is named*: content is a
 hash-of-hashes over the immediate children's digests (file hashes, and
 subdirectories' content hashes), while structure first collapses each child
-to hash(child-name-bytes + child-digest-bytes) — files contribute their file
-hash, subdirectories their structure hash — and then takes the hash-of-hashes
+to hash(child-name-bytes + child-digest-bytes) - files contribute their file
+hash, subdirectories their structure hash - and then takes the hash-of-hashes
 of those. Renaming a child therefore changes only the structure hash;
 changing bytes anywhere below changes both.
 
@@ -65,7 +65,7 @@ def hash_of_hashes(fmt: str, digests: "Iterable[str]") -> str:
 def content_hash(fmt: str, child_digests: "Iterable[str]") -> str:
     """
     A directory's content hash (spec 6.5.2): the hash-of-hashes of its
-    immediate children's digests — file hashes for files, content hashes for
+    immediate children's digests - file hashes for files, content hashes for
     subdirectories.
     """
     return hash_of_hashes(fmt, child_digests)
@@ -74,8 +74,8 @@ def content_hash(fmt: str, child_digests: "Iterable[str]") -> str:
 def structure_hash(fmt: str, children: "Iterable[tuple[str, str]]") -> str:
     """
     A directory's structure hash (spec 6.5.2): each immediate child collapses
-    to hash(name-bytes + digest-bytes) — `children` pairs the child's name
-    with its file hash (files) or structure hash (subdirectories) — and the
+    to hash(name-bytes + digest-bytes) - `children` pairs the child's name
+    with its file hash (files) or structure hash (subdirectories) - and the
     hash-of-hashes of those item hashes is the result.
     """
     items = [hash_data(fmt, name.encode("utf-8") + decode_digest(fmt, digest)) for name, digest in children]

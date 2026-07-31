@@ -31,7 +31,7 @@ class TestAdaptiveHashing:
     seal's _hash_files job shape.
 
     The disk/hash measurements are mocked so the tests are deterministic on any
-    machine — including the all-important guarantee that concurrency never
+    machine - including the all-important guarantee that concurrency never
     changes the manifest.
     """
 
@@ -97,7 +97,7 @@ class TestAdaptiveHashing:
     def test_seek_bound_disk_never_parallelises(self, tmp_path, monkeypatch):
         """
         A seek-bound spinning disk (aggregate COLLAPSES under concurrent reads:
-        read_multi < seq_bw) must stay sequential — the branch that protects the
+        read_multi < seq_bw) must stay sequential - the branch that protects the
         head from seek-thrash.
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
@@ -109,7 +109,7 @@ class TestAdaptiveHashing:
     def test_two_large_files_on_seek_bound_disk_stay_sequential(self, tmp_path, monkeypatch):
         """
         The few-huge-files case (n=2, common with OCF) must still consult the
-        multi-stream probe — via offset slices — and stay sequential when it
+        multi-stream probe - via offset slices - and stay sequential when it
         collapses. There's no demotion rescue here (the first window swallows
         both files), so the up-front decision has to be right.
         """
@@ -123,7 +123,7 @@ class TestAdaptiveHashing:
         """
         When the sequential baseline already sits at the aggregate ceiling (e.g.
         xxhash on a bus-capped volume: seq 99 ~ aggregate 100), parallelism
-        can't clear the margin — stay sequential.
+        can't clear the margin - stay sequential.
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=99, hash_bw=13_000, read_bw_multi=100)
@@ -148,7 +148,7 @@ class TestAdaptiveHashing:
         """
         Even when concurrency does NOT raise aggregate bandwidth beyond one
         stream's rate (read_multi 950 vs a sequential baseline of 535), overlap
-        alone recovers the read/hash alternation loss — parallelise, and use the
+        alone recovers the read/hash alternation loss - parallelise, and use the
         probed stream count so the measured aggregate is actually realised.
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
@@ -211,7 +211,7 @@ class TestAdaptiveHashing:
 
     def test_hash_batch_runs_jobs_concurrently_in_order(self, tmp_path):
         """
-        _hash_batch runs each job callable — whatever it is, hashing or not —
+        _hash_batch runs each job callable - whatever it is, hashing or not -
         and returns results in input order.
         """
         paths, _, _ = self._make_files(tmp_path, 6)
@@ -314,8 +314,8 @@ class TestAdaptiveHashing:
 
     def test_stability_watch_reports_plateau_after_two_agreeing_windows(self):
         """
-        A steady aggregate is decided on the first pair of adjacent windows —
-        one to establish the rate, one to agree with it — so a quiet SSD is
+        A steady aggregate is decided on the first pair of adjacent windows -
+        one to establish the rate, one to agree with it - so a quiet SSD is
         characterised in ~2 windows instead of padding to the wall floor.
         """
         verdicts = self._watch_verdicts(self._ramp_samples(lambda i: 500 * 1024**2))
@@ -327,7 +327,7 @@ class TestAdaptiveHashing:
         the NAS signature the wall floor exists for) never agrees, so the probe
         falls through to the floors untouched.
         """
-        # Each window 20% faster than the last — twice the tolerance, sustained.
+        # Each window 20% faster than the last - twice the tolerance, sustained.
         verdicts = self._watch_verdicts(self._ramp_samples(lambda i: 50 * 1024**2 * 1.2**i))
         assert not any(verdicts)
 
@@ -406,8 +406,8 @@ class TestAdaptiveHashing:
 
     def test_probe_multi_stops_streams_on_plateau(self, monkeypatch):
         """
-        A plateau ends the probe at the byte floor rather than the wall floor —
-        the early exit the watch exists for — and the bytes read up to the stop
+        A plateau ends the probe at the byte floor rather than the wall floor -
+        the early exit the watch exists for - and the bytes read up to the stop
         still count, so the rate stays honest.
         """
         bw, elapsed = self._probe_with_watch(monkeypatch, True, floor_s=2.0)
@@ -462,7 +462,7 @@ class TestAdaptiveHashing:
     def test_chain_progress_feeds_both_consumers(self):
         """
         A job's single progress callable must reach the caller's bar AND the
-        controller's counter — and collapse to just the counter when the caller
+        controller's counter - and collapse to just the counter when the caller
         didn't ask for progress.
         """
         seen: list[int] = []
@@ -494,7 +494,7 @@ class TestAdaptiveHashing:
     def test_calibrate_hash_bandwidth_is_positive_and_finite(self):
         """
         The real in-RAM calibration (mocked everywhere else) returns a usable
-        bytes/sec figure — for a single format and for seal's combined
+        bytes/sec figure - for a single format and for seal's combined
         read-once multi-hash.
         """
         for names in (["md5"], ["md5", "xxh64"]):
@@ -510,7 +510,7 @@ class TestAdaptiveHashing:
         small = tmp_path / "s.bin"
         small.write_bytes(b"x" * 4096)
         # The default byte floor is 128 MiB, so a 4 KiB file never trips the
-        # early return — the loop exhausts the file list and returns
+        # early return - the loop exhausts the file list and returns
         # read/elapsed.
         bw = core_hashing._probe_read_bw([str(small)])
         assert bw > 0
@@ -554,8 +554,8 @@ class TestHashFilesPublicAPI:
     hash_files is the public, factories-based entry point external consumers
     (e.g. triplecheck) build on. These tests lock in that contract:
 
-      * factories are arbitrary Hasher constructors — hashlib, xxhash, blake3
-        or home-grown — NOT registry names, so a consumer's algorithms need no
+      * factories are arbitrary Hasher constructors - hashlib, xxhash, blake3
+        or home-grown - NOT registry names, so a consumer's algorithms need no
         registration in this suite;
       * digests come back aligned to `factories`, one list per path, in input
         order, whether the controller runs sequentially or in parallel;

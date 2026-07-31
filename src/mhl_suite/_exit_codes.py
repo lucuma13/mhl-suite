@@ -1,6 +1,6 @@
 """
 One IntEnum that the verify engines, the discovery dispatch tables, and the
-CLIs share — kept as its own module so the whole exit-code vocabulary is
+CLIs share - kept as its own module so the whole exit-code vocabulary is
 readable in one place, and because it belongs to the suite as a whole (seal's
 usage errors exit in the same numbering space), not to verify alone.
 

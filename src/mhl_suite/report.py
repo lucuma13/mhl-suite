@@ -3,13 +3,12 @@ The per-manifest aggregation model (ManifestResult) and the writer for
 mhlver's `--report` log.
 
 Kept separate from the terminal-output path so the streaming log behaviour isn't
-affected. Per-file outcomes are the engines' own semantic VerifyEntries —
-there is no parallel FileResult type to copy them into — and the failure
+affected. Per-file outcomes are the engines' own semantic VerifyEntries -
+there is no parallel FileResult type to copy them into - and the failure
 labels/parentheticals come from the shared renderer (mhl_suite.verify), so the report file and the
 terminal cannot drift.
 """
 
-import getpass
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,13 +17,13 @@ from pathlib import Path
 from typing import TextIO
 
 from mhl_suite import __version__
-from mhl_suite.osutils import friendly_hostname
+from mhl_suite.osutils import current_username, friendly_hostname
 from mhl_suite.verify import ErrorKind, Status, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
-#   * "ok"        — all files verified
-#   * "failed"    — one or more per-file failures
-#   * "error"     — manifest-level failure (malformed XML, etc.)
+#   * "ok"        - all files verified
+#   * "failed"    - one or more per-file failures
+#   * "error"     - manifest-level failure (malformed XML, etc.)
 
 
 @dataclass
@@ -36,7 +35,7 @@ class ManifestResult:
     manifest_error: str = ""  # set when manifest_status == "error"
     file_results: list[VerifyEntry] = field(default_factory=list)
 
-    # Convenience counts — computed once after collection is complete.
+    # Convenience counts - computed once after collection is complete.
     @property
     def n_ok(self) -> int:
         return sum(1 for r in self.file_results if r.status == Status.OK)
@@ -119,8 +118,8 @@ def _summary_line(
     per-manifest sub-summary. Pass n_manifests=None to omit the manifest count
     (per-manifest lines don't repeat it).
 
-    When the run passed but relied on weak (non-hash) checks — size-only or
-    existence-only <null> entries — the verdict names which kinds were used and,
+    When the run passed but relied on weak (non-hash) checks - size-only or
+    existence-only <null> entries - the verdict names which kinds were used and,
     when warn_weak is set, is downgraded to ⚠️ VERIFIED WITH WARNINGS. The two
     kinds are labelled distinctly: an existence-only entry checked neither hash
     nor size, so it must not read as a SIZE-ONLY check."""
@@ -176,10 +175,7 @@ def _render_report(
     line()
 
     host = friendly_hostname()
-    try:
-        operator = getpass.getuser()
-    except (OSError, KeyError, ImportError):
-        operator = "unknown"
+    operator = current_username()
 
     fmt = "%Y-%m-%d %H:%M:%S %Z"
     line(f"Source:     {src}")
@@ -244,7 +240,7 @@ def _render_report(
         line(_SEP_LIGHT)
 
     for mr in manifest_results:
-        # Manifest header line — show the .mhl path (for classic MHL) or the
+        # Manifest header line - show the .mhl path (for classic MHL) or the
         # asc-mhl directory (for ASC-MHL)
         line(f"📄 {mr.manifest_path}")
 
@@ -252,7 +248,7 @@ def _render_report(
             line(f"    ✗ {mr.manifest_error or 'manifest-level error'}")
             continue
 
-        # Per-manifest sub-summary — same fields as the global verdict minus the
+        # Per-manifest sub-summary - same fields as the global verdict minus the
         # manifest count. An unknown file (spec 5.6.3) is a warning, not a verification
         # failure, so it doesn't flip the manifest's PASSED/FAILED state.
         line(
@@ -307,7 +303,7 @@ def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> str:
         return f"{indent}❌ {failure_label(fr)}: {fr.path}"
     if fr.status == Status.NEW:
         return f"{indent}⚠️ unknown (not recorded): {fr.path}"
-    # Status.ERROR — the label carries the category; IO errors add the OS text.
+    # Status.ERROR - the label carries the category; IO errors add the OS text.
     reason = failure_label(fr)
     if fr.error == ErrorKind.IO and fr.detail:
         reason = f"{reason}: {fr.detail}"

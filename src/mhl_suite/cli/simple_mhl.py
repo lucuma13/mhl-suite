@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-simple-mhl — modern verification and sealing tool for classic MHL files.
+simple-mhl - modern verification and sealing tool for classic MHL files.
 
 This module is the command-line interface, and the only place in the classic
 path that writes to the terminal or exits the process: the engines
@@ -10,9 +10,9 @@ exit codes.
 
 Three subcommands are exposed via argparse:
 
-    simple-mhl seal <directory>          — walk a directory and write an MHL
-    simple-mhl verify <file.mhl>         — re-hash files listed in a manifest
-    simple-mhl xsd-schema-check <file>   — validate XML structure against XSD
+    simple-mhl seal <directory>          - walk a directory and write an MHL
+    simple-mhl verify <file.mhl>         - re-hash files listed in a manifest
+    simple-mhl xsd-schema-check <file>   - validate XML structure against XSD
 """
 
 import argparse
@@ -53,7 +53,7 @@ def _validate_mhl_path(mhl_file: str) -> None:
         variant = normalization_variant_on_disk(mhl_file)
         if variant is not None:
             shown = variant if os.path.isabs(mhl_file) else os.path.relpath(variant)
-            msg += f"  A path with a different Unicode normalization exists — did you mean:\n    {shown}\n"
+            msg += f"  A path with a different Unicode normalization exists - did you mean:\n    {shown}\n"
         sys.stderr.write(msg)
         sys.exit(ExitCode.ERROR)
     if os.path.isdir(mhl_file):

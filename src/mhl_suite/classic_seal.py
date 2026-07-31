@@ -3,7 +3,7 @@ Classic MHL seal engine.
 
 Walks a directory, hashes every non-excluded file (read-once across all
 requested formats, concurrency auto-tuned by mhl_suite.hashing), and streams a
-classic MHL manifest to disk as digests arrive — the manifest is never built
+classic MHL manifest to disk as digests arrive - the manifest is never built
 as an in-memory DOM, so a 100k-file shoot costs one <hash> element of memory.
 
 Argument and filesystem problems raise SealError for the CLI to render and map
@@ -12,7 +12,6 @@ lines are still printed here (seal is the interactive command's body), but all
 failures travel as exceptions.
 """
 
-import getpass
 import os
 import sys
 from collections.abc import Callable, Iterator
@@ -26,6 +25,7 @@ from mhl_suite.algorithms import NULL_TAG, classic_seal_algorithm, classic_seal_
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
     colliding_identity_groups,
+    current_username,
     friendly_hostname,
     normalization_variant_on_disk,
     seal_context,
@@ -72,7 +72,7 @@ def _iter_files_for_seal(
 
     `on_skip`, if given, is called as on_skip(path, reason, is_warning) for each
     skipped entry (except the manifest itself). is_warning is True for an
-    unreadable directory — a silently-dropped directory means media missing from
+    unreadable directory - a silently-dropped directory means media missing from
     the manifest, so the caller surfaces it regardless of verbosity.
 
     Implementation note: os.scandir rather than os.walk because DirEntry caches
@@ -113,7 +113,7 @@ def _iter_files_for_seal(
                     continue
                 yield entry.path, entry.stat(follow_symlinks=False)
             except OSError:
-                # File vanished between scandir and stat — skip it.
+                # File vanished between scandir and stat - skip it.
                 if on_skip is not None:
                     on_skip(entry.path, "vanished", False)
                 continue
@@ -181,7 +181,7 @@ def _reject_empty_files(entries: "list[tuple[str, os.stat_result]]", root: str, 
     """
     Abort the seal (SealError) if any walked entry is a zero-byte file.
 
-    The XSD makes <size> mandatory and xs:positiveInteger (>= 1) — so an empty
+    The XSD makes <size> mandatory and xs:positiveInteger (>= 1) - so an empty
     file must not be represented in any seal mode. The scan is a pure
     in-memory pass over the stat info the walk already collected, running
     before any hashing so no compute is wasted. On abort it closes + unlinks
@@ -226,8 +226,8 @@ def _reject_name_collisions(entries: "list[tuple[str, os.stat_result]]", root: s
 
 def _hash_files(paths: list[str], sizes: list[int], algorithms: "list[str]") -> "Iterator[tuple[list[str], str]]":
     """
-    Yield (digests, hashdate) per path — one digest per algorithm in order,
-    plus the ISO-8601 UTC instant hashing finished — through the adaptive
+    Yield (digests, hashdate) per path - one digest per algorithm in order,
+    plus the ISO-8601 UTC instant hashing finished - through the adaptive
     controller (concurrency auto-tuned to the storage).
 
     The hashdate is captured inside the worker the moment get_hashes returns,
@@ -254,7 +254,7 @@ def _hash_files(paths: list[str], sizes: list[int], algorithms: "list[str]") -> 
 # -----------------------------------------------------------------------------
 
 # finishdate is written into the header before hashing starts, then patched in
-# place once the walk completes — the placeholder is the same byte length as
+# place once the walk completes - the placeholder is the same byte length as
 # every real ISO-8601 stamp, so the patch never shifts the file.
 _FINISHDATE_PLACEHOLDER = "0000-00-00T00:00:00+00:00"
 
@@ -274,11 +274,11 @@ def _creatorinfo_element(tool: str, iso_now: str, log: str = "") -> "etree._Elem
     """
     The <creatorinfo> block; finishdate carries the fixed-width placeholder.
     `log` fills the schema's optional free-string <log> element (last in the
-    sequence) — the classic dialect's only sanctioned slot for seal context.
+    sequence) - the classic dialect's only sanctioned slot for seal context.
     """
     info = etree.Element("creatorinfo")
     for tag, value in [
-        ("username", getpass.getuser()),
+        ("username", current_username()),
         ("hostname", friendly_hostname()),
         ("tool", tool),
         ("startdate", iso_now),
@@ -336,7 +336,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
     `output_dir` chooses where the manifest is written. It defaults to the
     sealed directory root. When given, it must be `root` itself or an ancestor
-    — verify resolves each <file> entry relative to the manifest's own
+    - verify resolves each <file> entry relative to the manifest's own
     directory and rejects any entry that escapes it via '..', so only an
     ancestor keeps every recorded path traversal-free. The <file> paths are
     therefore written relative to `output_dir`.
@@ -350,7 +350,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
         walk are skipped without aborting.
       * The manifest is streamed: each <hash> element is written as its
         file's digests arrive, and the header's finishdate placeholder is
-        patched in place at the end — peak memory holds one element, not the
+        patched in place at the end - peak memory holds one element, not the
         tree.
       * Concurrency is fully automatic (mhl_suite.hashing measures the storage
         and parallelises only when that's faster).
@@ -368,7 +368,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
         msg = f"Error: '{root}' is not a directory"
         variant = normalization_variant_on_disk(root)
         if variant is not None and os.path.isdir(variant):
-            msg += f"\n  A directory with a different Unicode normalization exists — did you mean:\n    {variant}"
+            msg += f"\n  A directory with a different Unicode normalization exists - did you mean:\n    {variant}"
         raise SealError(msg)
 
     output_dir = _resolve_output_dir(root, output_dir)
@@ -434,7 +434,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
     xml_tags = [classic_seal_tag(a) for a in algorithms]
     paths = [fp for fp, _ in entries]
-    # `null` records no digest, so a null seal reads no bytes — each entry
+    # `null` records no digest, so a null seal reads no bytes - each entry
     # just gets an empty <null> and the run timestamp.
     is_null = algorithms == [NULL_TAG]
     if is_null:
@@ -472,7 +472,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
         fh.write(b"</hashlist>\n")
 
-        # Patch the real completion instant over the fixed-width placeholder —
+        # Patch the real completion instant over the fixed-width placeholder -
         # useful for auditing how long the seal took.
         fh.seek(finishdate_at)
         fh.write(_iso(datetime.now(UTC)).encode("ascii"))

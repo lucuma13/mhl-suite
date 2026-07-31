@@ -46,9 +46,9 @@ class TestIsOsJunk:
             ("._", True),  # bare '._' still matches the fork prefix
             (".disk_label", True),
             (".disk_label_2x", True),
-            # NOT junk — hidden user content is sealed
+            # NOT junk - hidden user content is sealed
             (".hidden.bin", False),
-            (".git", False),  # hidden user dir — descended
+            (".git", False),  # hidden user dir - descended
             (".env", False),
             ("clip.mxf", False),
             ("Icon", False),  # plain 'Icon' (no CR) is a real file, not the marker

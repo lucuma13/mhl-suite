@@ -109,7 +109,7 @@ class TestWriters:
         """
         <directoryhash> records merge into the file order (mhl_suite.sorting): a
         directory sits immediately ahead of its own subtree and ahead of its
-        siblings' files, which a plain path sort would not give — 'Alpha/a1.mov'
+        siblings' files, which a plain path sort would not give - 'Alpha/a1.mov'
         sorts before 'Alpha/sub'.
         """
         manifest = ManifestOut(creation_date="2026-01-01T00:00:00Z", process="in-place")
@@ -265,7 +265,7 @@ class TestSealAppend:
     def test_append_reports_true_byte_total_including_new_files(self, tmp_path):
         # The progress weight is recorded bytes only; the append path also
         # hashes new files, so on_total must report the real hashed volume
-        # (recorded + new) — the number a bar needs to pace to 100%, not past.
+        # (recorded + new) - the number a bar needs to pace to 100%, not past.
         root = tmp_path / "card"
         make_tree(root, {"a.bin": b"x" * 1000})
         generate(root)
@@ -296,7 +296,7 @@ class TestSealAppend:
 
     def test_verification_format_is_computed_alongside_requested_ones(self, tmp_path):
         # gen 1 in xxh64; a md5 generate must verify via xxh64 (the recorded
-        # format, spec 5.6.4) and record BOTH digests as verified — the
+        # format, spec 5.6.4) and record BOTH digests as verified - the
         # single-read multi-format flow of Implementation Guidelines 2.3.
         root = tmp_path / "card"
         make_tree(root, {"a.txt": b"x"})

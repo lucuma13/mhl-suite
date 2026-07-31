@@ -4,8 +4,8 @@ ASC-MHL operations beyond generation: diff, rename, flatten.
 Diff (spec 5.6.3) compares a history's recorded set against the file system
 without hashing anything: files on disk but never recorded are unknown, files
 recorded but absent are missing. Rename (spec 5.6.6) renames a file or
-directory on disk and appends one generation — to the *closest* enclosing
-history only (spec 5.3.2; nested updates never propagate upward) — recording
+directory on disk and appends one generation - to the *closest* enclosing
+history only (spec 5.3.2; nested updates never propagate upward) - recording
 the former name in previousPath. Flatten (spec 5.6.7) consolidates a history,
 nested histories included, into one standalone "packing list" manifest plus
 an ascmhl_collection.xml entry (spec 5.5), copying the earliest usable hash
@@ -184,7 +184,7 @@ def _rehashed_file_entry(
 ) -> "FileEntryOut | None":
     """
     Rehash one renamed file against its recorded hash (looked up under its
-    former name) and build the record carrying previousPath — the spec 6.5
+    former name) and build the record carrying previousPath - the spec 6.5
     rename shape: the digest re-verified, labeled verified or failed. An
     unrecorded file yields None (there is no record to carry forward).
     """
@@ -222,7 +222,7 @@ def _rehashed_file_entry(
 def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "DirEntryOut | None":
     """
     The directoryhash record for a renamed directory: content/structure
-    copied from the latest recorded values, labeled verified — a pure rename
+    copied from the latest recorded values, labeled verified - a pure rename
     cannot change either, since a directory's own name is not part of its own
     hashes (spec 6.5.2, whose example does exactly this). None when the
     history never recorded hashes for the directory.
@@ -250,7 +250,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     recorded file beneath it is rehashed and recorded under its new path
     with previousPath, so rename resolution (spec 5.3.3) keeps working for
     the directory's contents. Only files the history itself records are
-    touched — a nested history inside the renamed directory needs no update,
+    touched - a nested history inside the renamed directory needs no update,
     since its records are relative to its own root.
     """
     old = Path(os.path.abspath(os.fspath(old_path)))
@@ -342,8 +342,8 @@ def _final_names(sub: History) -> "Iterator[str]":
 
 def _flatten_file(sub: History, final_name: str) -> "tuple[dict[str, HashEntry], MediaRecord, str | None] | None":
     """
-    Walk one file's records oldest generation first — tracking its name
-    forward through recorded renames — and gather what the flattened record
+    Walk one file's records oldest generation first - tracking its name
+    forward through recorded renames - and gather what the flattened record
     keeps (spec 5.6.7): the earliest usable entry per format with its action
     preserved (`failed` and unlabeled entries never transfer), the latest
     record (whose path attributes win), and the most recent previousPath.
@@ -438,7 +438,7 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
         process="flatten",
         ignore_patterns=list(dict.fromkeys([*history.latest_ignore_patterns(), *DEFAULT_IGNORE_PATTERNS])),
         files=sorted(files, key=lambda f: f.path),
-        # Context of the *source* history's volume — the packing list's paths
+        # Context of the *source* history's volume - the packing list's paths
         # were read there, not at the destination it is written to.
         seal_context=seal_context(os.fspath(history.root)),
     )

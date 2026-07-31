@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-advanced-mhl — native tool for generating and verifying ASC MHL histories.
+advanced-mhl - native tool for generating and verifying ASC MHL histories.
 
 This module is the command-line interface, and the only place in the ASC-MHL
 path that writes to the terminal or exits the process: the engines
@@ -10,12 +10,12 @@ mhl_suite.verify) and maps them to exit codes.
 
 Subcommands (ASC MHL Specification v1.0 operations):
 
-    advanced-mhl generate <directory>   — create/verify and append a generation (5.6.2/5.6.4/5.6.5)
-    advanced-mhl check <directory>      — verify read-only, writes nothing
-    advanced-mhl diff <directory>       — unknown/missing files, no hashing (5.6.3)
-    advanced-mhl rename <old> <new>     — rename and record previousPath (5.6.6)
-    advanced-mhl flatten <dir> <dest>   — packing list + collection (5.6.7)
-    advanced-mhl xsd-schema-check <f>   — validate against the bundled XSD
+    advanced-mhl generate <directory>   - create/verify and append a generation (5.6.2/5.6.4/5.6.5)
+    advanced-mhl check <directory>      - verify read-only, writes nothing
+    advanced-mhl diff <directory>       - unknown/missing files, no hashing (5.6.3)
+    advanced-mhl rename <old> <new>     - rename and record previousPath (5.6.6)
+    advanced-mhl flatten <dir> <dest>   - packing list + collection (5.6.7)
+    advanced-mhl xsd-schema-check <f>   - validate against the bundled XSD
 """
 
 import argparse
@@ -205,7 +205,7 @@ def main() -> None:
 
 def _dispatch_bare_argument() -> None:
     """
-    Smart dispatch: `advanced-mhl <dir>` generates a new generation — creating
+    Smart dispatch: `advanced-mhl <dir>` generates a new generation - creating
     the history when there is none and verifying-and-appending when one already
     exists (spec 5.6.4); a bare .mhl/.xml file goes to the schema check. Use
     `check` for a read-only verification. sys.argv is rewritten before argparse
