@@ -43,12 +43,12 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-  "lxml>=6.1.1",
-  "packaging>=26.2",
-  "pathspec>=0.12",
+  "lxml>=6.1.2",
+  "packaging>=26.3",
+  "pathspec>=1.1.1",
   "pyuca>=1.2",
   "rich>=15",
-  "xxhash>=3.8.1",
+  "xxhash>=4.0.1",
 ]
 urls.Homepage = "https://github.com/lucuma13/mhl-suite"
 scripts.advanced-mhl = "mhl_suite.cli.advanced_mhl:main"
