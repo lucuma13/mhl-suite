@@ -105,7 +105,7 @@ jobs:
         run: uvx validate-pyproject==0.25 pyproject.toml
       # CI workflow security audit
       - name: Audit CI workflows (zizmor)
-        uses: zizmorcore/zizmor-action@192e21d79ab29983730a13d1382995c2307fbcaa # v0.5.7
+        uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
         with:
           advanced-security: false
   # JOB 3: Test matrix (stable Python versions on Linux/macOS/Windows)
@@ -139,7 +139,7 @@ jobs:
         run: uv run pytest
       - name: Upload coverage to Codecov
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == needs.prepare-matrix.outputs.latest-python
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage.xml
           fail_ci_if_error: false
