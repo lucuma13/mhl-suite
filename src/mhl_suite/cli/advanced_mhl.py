@@ -15,6 +15,7 @@ Subcommands (ASC MHL Specification v1.0 operations):
     advanced-mhl diff <directory>       - unknown/missing files, no hashing (5.6.3)
     advanced-mhl rename <old> <new>     - rename and record previousPath (5.6.6)
     advanced-mhl flatten <dir> <dest>   - packing list + collection (5.6.7)
+    advanced-mhl refactor <report>      - initiate a history from a transfer report
     advanced-mhl xsd-schema-check <f>   - validate against the bundled XSD
 """
 
@@ -25,10 +26,19 @@ import sys
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS
-from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, GenerateResult, generate_ascmhl
+from mhl_suite.ascmhl_generate import (
+    AscmhlGenerateError,
+    GenerateOptions,
+    GenerateResult,
+    RecordIn,
+    generate_ascmhl,
+    initiate_from_records,
+)
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER, HistoryError, NoHistoryError, verify_ascmhl
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
+from mhl_suite.cli._common import provenance, run_refactor
 from mhl_suite.osutils import to_terminal_sep
+from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import Status, VerifyReport, render_verify_lines, status_line
 from mhl_suite.xsd_check import ascmhl_schema_report
@@ -181,6 +191,47 @@ def flatten(path: str, destination: str, verbose: bool) -> None:
         print(f"Updated collection: {collection}")
 
 
+def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -> None:
+    """
+    Initiate an ASC MHL history from an offload tool's transfer report: digests
+    and dates are refactored from the report, the exact size comes from a stat
+    of each file (and the dates too where the report has none), directory hashes
+    are derived from the refactored digests - all of it disclosed in
+    creatorinfo's <comment>. One history per destination the report names; an
+    existing history is exit 2.
+    """
+
+    def write(report: TransferReport, resolved: ResolvedRoot) -> int:
+        if not resolved.formats:
+            sys.stderr.write(
+                f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))}).\n"
+            )
+            sys.exit(2)  # the same report for every destination: no point going on
+        records = [
+            RecordIn(f.rel_path, f.stat, f.digests, report.hashdate, created=f.created, modified=f.modified)
+            for f in resolved.files
+        ]
+        derived = {"directory hashes": "derived from the report's digests"} if directory_hashes else {}
+        try:
+            manifest = initiate_from_records(
+                resolved.root,
+                records,
+                algorithms=resolved.formats,
+                directories=resolved.directories,
+                directory_hashes=directory_hashes,
+                comment=provenance(report, resolved, creation_date=True, **derived),
+            )
+        except AscmhlGenerateError as e:
+            return _fail(e)
+        if verbose:
+            for f in resolved.files:
+                print(to_terminal_sep(f"[NEW] {f.rel_path}"))
+            print(f"Created new generation: {manifest}")
+        return 0
+
+    run_refactor(report_paths, verbose, write)
+
+
 def validate_schema(file_path: str) -> None:
     """Validate a manifest (.mhl) or chain/collection (.xml) file against the bundled XSD."""
     directory_file = file_path.lower().endswith(".xml")
@@ -195,7 +246,7 @@ def validate_schema(file_path: str) -> None:
 # CLI entry point
 # -----------------------------------------------------------------------------
 
-_SUBCOMMANDS = {"generate", "check", "diff", "rename", "flatten", "xsd-schema-check"}
+_SUBCOMMANDS = {"generate", "check", "diff", "rename", "flatten", "refactor", "xsd-schema-check"}
 
 
 def main() -> None:
@@ -207,8 +258,9 @@ def _dispatch_bare_argument() -> None:
     """
     Smart dispatch: `advanced-mhl <dir>` generates a new generation - creating
     the history when there is none and verifying-and-appending when one already
-    exists (spec 5.6.4); a bare .mhl/.xml file goes to the schema check. Use
-    `check` for a read-only verification. sys.argv is rewritten before argparse
+    exists (spec 5.6.4); a bare .mhl/.xml file goes to the schema check, a
+    bare .txt/.csv (a transfer report) to refactor. Use `check` for a
+    read-only verification. sys.argv is rewritten before argparse
     sees it, so all normal validation still applies.
     """
     raw = sys.argv[1:]
@@ -219,6 +271,8 @@ def _dispatch_bare_argument() -> None:
         sys.argv = [sys.argv[0], "generate", *raw]
     elif candidate.lower().endswith((".mhl", ".xml")):
         sys.argv = [sys.argv[0], "xsd-schema-check", *raw]
+    elif candidate.lower().endswith((".csv", ".txt")):
+        sys.argv = [sys.argv[0], "refactor", *raw]
     # Anything else falls through to argparse's normal "invalid choice".
 
 
@@ -336,6 +390,25 @@ def _main() -> None:
     flatten_p.add_argument("path", help="directory carrying an ascmhl history")
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
     flatten_p.set_defaults(func=lambda a: flatten(a.path, a.destination, a.verbose))
+
+    refactor_p = subparsers.add_parser(
+        "refactor",
+        help="initiate a history from a transfer report",
+        parents=[global_opts],
+    )
+    refactor_p.add_argument(
+        "report",
+        nargs="+",
+        help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
+    )
+    refactor_p.add_argument(
+        "-n",
+        "--no-directory-hashes",
+        dest="directory_hashes",
+        action="store_false",
+        help="skip directory (content/structure) hashes",
+    )
+    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.directory_hashes, a.verbose))
 
     xsd_p = subparsers.add_parser(
         "xsd-schema-check", help="validate against the ASC MHL XML Schema", parents=[global_opts]

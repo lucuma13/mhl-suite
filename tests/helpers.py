@@ -6,13 +6,20 @@ and filesystem models pulled out of the old monolithic CLI test files so the
 test modules can share them without importing each other.
 """
 
+import hashlib
 import os
+import re
+import zlib
+from datetime import datetime
 from pathlib import Path
 
 import xxhash
 from ascmhl import commands
 from click.testing import CliRunner
 from lxml import etree
+
+from mhl_suite.algorithms import ALGORITHMS
+from mhl_suite.refactor import checksum_algorithm
 
 
 def make_package(root, files, hash_format="xxh64"):
@@ -213,3 +220,180 @@ def _sensitive_fs(existing: set[str]):
         return [_FakeEntry(n) for n in names]
 
     return lexists, scandir
+
+
+# -----------------------------------------------------------------------------
+# Transfer reports (ShotPut Pro, OffShoot)
+# -----------------------------------------------------------------------------
+
+# The digests MHL cannot record, for the unsupported-label cases; every
+# representable label resolves through the suite's own mapping and registry.
+_UNREPRESENTABLE_HASHERS = {
+    "sha256": lambda data: hashlib.sha256(data).hexdigest(),
+    "sha2256": lambda data: hashlib.sha256(data).hexdigest(),
+    "sha512": lambda data: hashlib.sha512(data).hexdigest(),
+    "sha2512": lambda data: hashlib.sha512(data).hexdigest(),
+    "crc32": lambda data: f"{zlib.crc32(data):08x}",
+}
+
+
+def _digest(label: str, data: bytes) -> str:
+    """The digest a tool would print under `label` (any spelling: "xxHash64", "XXH64BE", "SHA-2 256"...)."""
+    name = checksum_algorithm(label)
+    if name is None:
+        return _UNREPRESENTABLE_HASHERS[re.sub(r"[^a-z0-9]", "", label.lower())](data)
+    hasher = ALGORITHMS[name].factory()
+    hasher.update(data)
+    return hasher.hexdigest()
+
+
+# The dates every rendered ShotPut report gives its files.
+REPORT_CREATED = "2026-09-15T14:29:22+01:00"
+REPORT_MODIFIED = "2026-09-15T19:33:34+01:00"
+
+
+def _local_date(iso: str, day_first: bool) -> str:
+    """An ISO-8601 instant as ShotPut's .txt prints it"""
+    moment = datetime.fromisoformat(iso)
+    if day_first:
+        return moment.strftime("%d/%m/%Y, %H:%M")
+    return f"{moment.month}/{moment.day}/{moment.year}, {moment.hour % 12 or 12}:{moment:%M} {moment:%p}"
+
+
+def make_shotput_report(
+    report_path: Path,
+    source_root: Path,
+    destination_roots: list[Path],
+    rel_paths: list[str],
+    labels: tuple[str, ...] = ("MD5",),
+    digests: dict[str, dict[str, str]] | None = None,
+    folder_rows: bool = True,
+    day_first: bool = True,
+    header_dates: bool = True,
+) -> Path:
+    """
+    Render a ShotPut Pro report (.txt or .csv by `report_path`'s suffix) for a
+    job that copied `source_root` to `destination_roots`, listing the root
+    itself, every directory implied by `rel_paths`, and `rel_paths`. Digests
+    are computed from the first root where the path exists on disk (a
+    directory row gets the label's digest of nothing, as ShotPut's folder
+    hash of an empty folder), unless `digests` overrides {rel: {label: value}}.
+    `folder_rows=False` leaves out ShotPut's opt-in root and folder rows.
+
+    Dates: the .csv gets ISO-8601 with an offset (REPORT_MODIFIED/CREATED);
+    the .txt prints them in the reporting machine's locale - day-first
+    (`15/09/2026, 19:33`) or, with `day_first=False`, US-style
+    (`9/15/2026, 7:33 PM`). Its header's Replication Start/Finish Date is
+    the transfer date, which for a report rendered now is today (omitted
+    with `header_dates=False`); ShotPut writes the report as the transfer
+    ends, so that date matching the report file's own is one of the ways
+    the reader settles the day/month order.
+    """
+    layout = []  # (name, rel) in report order: root first, then a dir ahead of its subtree
+    seen = set()
+    for rel in rel_paths:
+        parts = rel.split("/")
+        for depth in range(1, len(parts) + 1):
+            sub = "/".join(parts[:depth])
+            if sub not in seen:
+                seen.add(sub)
+                layout.append(sub)
+    layout = ["", *sorted(layout, key=lambda r: (r.count("/"), r))]
+    if not folder_rows:
+        layout = [rel for rel in rel_paths if any((root / rel).is_file() for root in (*destination_roots, source_root))]
+
+    def digest_of(rel: str) -> dict[str, str]:
+        if digests and rel in digests:
+            return digests[rel]
+        for root in (*destination_roots, source_root):
+            candidate = root / rel if rel else root
+            if candidate.is_file():
+                return {label: _digest(label, candidate.read_bytes()) for label in labels}
+        return {label: _digest(label, b"") for label in labels}
+
+    def side_path(root: Path, rel: str) -> str:
+        return str(root / rel) if rel else str(root)
+
+    if report_path.suffix == ".csv":
+        lines = [
+            ",".join(
+                ["Group", "Name", "Path", "Size", "Date Created", "Date Modified", "Status", *labels, "Reference File"]
+            )
+        ]
+        for group, rel in enumerate(layout):
+            name = rel.rsplit("/", 1)[-1] if rel else source_root.name
+            values = digest_of(rel)
+            for root, status in [(source_root, "Offloaded"), *((d, "Verified") for d in destination_roots)]:
+                row = [
+                    str(group),
+                    name,
+                    side_path(root, rel),
+                    "2 MB",
+                    REPORT_CREATED,
+                    REPORT_MODIFIED,
+                    status,
+                    *(values[label] for label in labels),
+                    "N/A",
+                ]
+                lines.append(",".join(f'"{v}"' if "," in v else v for v in row))
+        report_path.write_text("\n".join(lines) + "\n")
+        return report_path
+
+    created, modified = (_local_date(d, day_first) for d in (REPORT_CREATED, REPORT_MODIFIED))
+    facts = f"\tSize: 2 MB\n\tCreated: {created}\n\tModified: {modified}\n"
+    today = _local_date(datetime.now().astimezone().isoformat(), day_first).split(",")[0]
+    dates = f"\tReplication Start Date: {today}\n\tReplication Finish Date: {today}\n" if header_dates else ""
+    blocks = []
+    for rel in layout:
+        values = digest_of(rel)
+        digest_lines = "".join(f"\t{label}: {values[label]}\n" for label in labels)
+        block = f"{side_path(source_root, rel)}\n{facts}\tStatus: Offloaded\n{digest_lines}"
+        for number, dest in enumerate(destination_roots, start=1):
+            block += f"\tDestination {number}: {side_path(dest, rel)}\n"
+            block += facts.replace("\t", "\t\t") + "\t\tStatus: Verified\n"
+            block += "".join(f"\t\t{label}: {values[label]}\n" for label in labels)
+        blocks.append(block)
+    root_digests = "".join(f"\t\t{label}: {v}\n" for label, v in digest_of("").items()) if folder_rows else ""
+    header = (
+        "ShotPutPro by Imagine Products\nReplication Summary\n\nReplication Details\n"
+        f"\tReplication: {source_root.name}\n\tFinal Status: Verified\n\tFull Checksum\n{dates}\n"
+        "System Details:\n\tmacOS: 26.6.2\n\tApp Version: 2026.3.1\n\n"
+        f"Details for root source: {source_root.name}\n\tSource path: {source_root}\n{root_digests}"
+        + "".join(f"\t\tDestination {n}: {d}\n" for n, d in enumerate(destination_roots, start=1))
+        + "\n"
+    )
+    report_path.write_text(header + "".join(blocks))
+    return report_path
+
+
+def make_offshoot_report(
+    report_path: Path,
+    source_root: Path,
+    destination_root: Path,
+    rel_paths: list[str],
+    hash_type: str = "XXH64BE",
+    extra_labels: tuple[str, ...] = (),
+) -> Path:
+    """
+    Render an OffShoot transfer log for a job that copied `source_root` to
+    `destination_root`: files only, destination-relative paths, exact sizes,
+    the primary digest labelled by the header's `Hash type` plus one line per
+    extra label.
+    """
+    blocks = []
+    for number, rel in enumerate(rel_paths, start=1):
+        data = (destination_root / rel).read_bytes()
+        block = (
+            f"#{number}: {rel.rsplit('/', 1)[-1]}\nPath: {rel}\nSize: {len(data)} bytes\n"
+            f"Hash: {_digest(hash_type, data)}\n"
+        )
+        block += "".join(f"{label.lower()}: {_digest(label, data)}\n" for label in extra_labels)
+        blocks.append(block + "Status: verified\n")
+    report_path.write_text(
+        "OffShoot 26.2.2 (2045) - macOS 26.6.2\n\n\n"
+        f"Source: {source_root}\nDestination: {destination_root}\n\nPreset: \n\n"
+        "Started: 18/09/2026, 00:10:16\nFinished: 18/09/2026, 00:10:16\nDuration: 0.1 seconds\n\n"
+        f"Total Files Transferred: {len(rel_paths)}\nHash type: {hash_type}\nVerification mode: Transfer\n\n\n"
+        "Status: Success\n\n-- Transferred files --\n" + "\n".join(blocks)
+    )
+    return report_path

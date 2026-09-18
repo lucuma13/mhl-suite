@@ -1,0 +1,192 @@
+ShotPutPro by Imagine Products
+Replication Summary
+
+Replication Details
+	Replication: Transfer
+	Final Status: Verified
+	Size of replication: 4.1 MB (4,083,392 bytes)
+	Full Checksum
+	Replication Start Date: 18/09/2026
+	Replication Finish Date: 18/09/2026
+	Replication Elapsed Time: 0:00:00
+
+System Details:
+	macOS: 26.6.2
+	Processors: 8
+	System Ram: 16 GB
+	App Version: 2026.3.1
+
+Details for root source: Transfer
+	Source path: /Volumes/CARD_A001/Transfer
+		Destination 1: /Volumes/RAID/Transfer
+	
+	Destination 2: /Volumes/SHUTTLE/Transfer
+
+/Volumes/CARD_A001/Transfer/subfolder/Clip 2.mov
+	Size: 2 MB
+	Created: 15/09/2026, 19:33
+	Modified: 15/09/2026, 19:33
+	Status: Offloaded
+	xxHash64: 2ca6c1a89b2fba1a
+	xxHash3-64: 616f141eeaa25890
+	xxHash-128: 76829e3126bffb90616f141eeaa25890
+	MD5: 231fac30f3857071ae4e3f2b00fff7f7
+	SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+	SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+	SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+	C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+	CRC-32: 1a960ca5
+	Destination 1: /Volumes/RAID/Transfer/subfolder/Clip 2.mov
+		Size: 2 MB
+		Created: 15/09/2026, 19:33
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 2ca6c1a89b2fba1a
+		xxHash3-64: 616f141eeaa25890
+		xxHash-128: 76829e3126bffb90616f141eeaa25890
+		MD5: 231fac30f3857071ae4e3f2b00fff7f7
+		SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+		SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+		SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+		C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+		CRC-32: 1a960ca5
+	Destination 2: /Volumes/SHUTTLE/Transfer/subfolder/Clip 2.mov
+		Size: 2 MB
+		Created: 15/09/2026, 19:33
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 2ca6c1a89b2fba1a
+		xxHash3-64: 616f141eeaa25890
+		xxHash-128: 76829e3126bffb90616f141eeaa25890
+		MD5: 231fac30f3857071ae4e3f2b00fff7f7
+		SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+		SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+		SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+		C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+		CRC-32: 1a960ca5
+/Volumes/CARD_A001/Transfer/subfolder/Clip 2.xml
+	Size: 8 KB
+	Created: 15/09/2026, 14:29
+	Modified: 15/09/2026, 19:33
+	Status: Offloaded
+	xxHash64: 258f79145e04b771
+	xxHash3-64: d301f8f6ba639ee0
+	xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+	MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+	SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+	SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+	SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+	C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+	CRC-32: d13698e1
+	Destination 1: /Volumes/RAID/Transfer/subfolder/Clip 2.xml
+		Size: 8 KB
+		Created: 15/09/2026, 14:29
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 258f79145e04b771
+		xxHash3-64: d301f8f6ba639ee0
+		xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+		MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+		SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+		SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+		SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+		C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+		CRC-32: d13698e1
+	Destination 2: /Volumes/SHUTTLE/Transfer/subfolder/Clip 2.xml
+		Size: 8 KB
+		Created: 15/09/2026, 14:29
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 258f79145e04b771
+		xxHash3-64: d301f8f6ba639ee0
+		xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+		MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+		SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+		SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+		SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+		C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+		CRC-32: d13698e1
+/Volumes/CARD_A001/Transfer/Clip 1.mov
+	Size: 2 MB
+	Created: 15/09/2026, 19:33
+	Modified: 15/09/2026, 19:33
+	Status: Offloaded
+	xxHash64: 2ca6c1a89b2fba1a
+	xxHash3-64: 616f141eeaa25890
+	xxHash-128: 76829e3126bffb90616f141eeaa25890
+	MD5: 231fac30f3857071ae4e3f2b00fff7f7
+	SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+	SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+	SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+	C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+	CRC-32: 1a960ca5
+	Destination 1: /Volumes/RAID/Transfer/Clip 1.mov
+		Size: 2 MB
+		Created: 15/09/2026, 19:33
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 2ca6c1a89b2fba1a
+		xxHash3-64: 616f141eeaa25890
+		xxHash-128: 76829e3126bffb90616f141eeaa25890
+		MD5: 231fac30f3857071ae4e3f2b00fff7f7
+		SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+		SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+		SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+		C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+		CRC-32: 1a960ca5
+	Destination 2: /Volumes/SHUTTLE/Transfer/Clip 1.mov
+		Size: 2 MB
+		Created: 15/09/2026, 19:33
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 2ca6c1a89b2fba1a
+		xxHash3-64: 616f141eeaa25890
+		xxHash-128: 76829e3126bffb90616f141eeaa25890
+		MD5: 231fac30f3857071ae4e3f2b00fff7f7
+		SHA-1: f48a5e8458ebd2221fd5f0f1e909aa2c40a1e574
+		SHA-2 256: 1efce1ea74faa2295832c30b2db6509ee33a60dff5cfb26a677b7bcea5f1e45b
+		SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
+		C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
+		CRC-32: 1a960ca5
+/Volumes/CARD_A001/Transfer/Clip 1.xml
+	Size: 8 KB
+	Created: 15/09/2026, 14:29
+	Modified: 15/09/2026, 19:33
+	Status: Offloaded
+	xxHash64: 258f79145e04b771
+	xxHash3-64: d301f8f6ba639ee0
+	xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+	MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+	SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+	SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+	SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+	C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+	CRC-32: d13698e1
+	Destination 1: /Volumes/RAID/Transfer/Clip 1.xml
+		Size: 8 KB
+		Created: 15/09/2026, 14:29
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 258f79145e04b771
+		xxHash3-64: d301f8f6ba639ee0
+		xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+		MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+		SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+		SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+		SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+		C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+		CRC-32: d13698e1
+	Destination 2: /Volumes/SHUTTLE/Transfer/Clip 1.xml
+		Size: 8 KB
+		Created: 15/09/2026, 14:29
+		Modified: 15/09/2026, 19:33
+		Status: Verified
+		xxHash64: 258f79145e04b771
+		xxHash3-64: d301f8f6ba639ee0
+		xxHash-128: 12b580eda0ee4da0d301f8f6ba639ee0
+		MD5: 6d45e23ef0dec3a2fed19a83db3a3705
+		SHA-1: 3d49fe770a46172a1df90307b340eca2abb32463
+		SHA-2 256: ebeca77683ac8e05091d22de14a48ef54493444d26f208fa84f09cbe14858f84
+		SHA-2 512: c475109e3cd5bd8283290dc501596905b5124d8fae121f2aef4763c7560e93dbc157e604d9a7062bb00a53c1a1882bc7ae678653b953a0b3d91bbae7048e7b43
+		C4: c44vp9wKPSEpW2dikvCBCckgncGMwmCha8bzbe3euj4DG1w4VW4DLS8CaGiJ35qiYh7i9SKBaspZvaZ99qPHvvLiTt
+		CRC-32: d13698e1

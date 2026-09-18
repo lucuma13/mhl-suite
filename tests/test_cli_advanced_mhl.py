@@ -7,10 +7,13 @@ import os
 import unicodedata
 
 import pytest
+import xxhash
+from lxml import etree
 
 from mhl_suite.ascmhl_history import load_history
 
-from .helpers import make_tree
+from .helpers import REPORT_CREATED, REPORT_MODIFIED, make_tree
+from .test_cli_common import REPORT_FORMATS, report_job
 
 
 def generated_tree(ascmhl_cli, tmp_path, spec):
@@ -387,3 +390,83 @@ class TestGenerateUnicodeCollisionGuard:
         assert rc == 2
         assert "Unicode-equivalent" in err
         assert not (root / "ascmhl").exists(), "aborted generate must write no history"
+
+
+def _find(parent, path) -> etree._Element:
+    element = parent.find(path)
+    assert element is not None, path
+    return element
+
+
+class TestRefactor:
+    """What `refactor` writes: generation 0001 from the report's digests (the shared contract: test_cli_common)."""
+
+    NS = "{urn:ASC:MHL:v2.0}"
+
+    @pytest.mark.parametrize("fmt", REPORT_FORMATS)
+    def test_generation_checks_out_by_real_hashing(self, ascmhl_cli, tmp_path, fmt):
+        rel_paths = ("Clips/a.mov", "Clips/empty/", "b.txt") if fmt[0] == "shotput" else ("Clips/a.mov", "b.txt")
+        dest, report = _job(tmp_path, rel_paths=rel_paths, fmt=fmt, labels=("MD5", "xxHash64"))
+        assert ascmhl_cli(["refactor", report])[0] == 0
+        assert ascmhl_cli(["xsd-schema-check", next((dest / "ascmhl").glob("*.mhl"))])[0] == 0
+        rc, out, _ = ascmhl_cli(["generate", "-v", "-a", "md5", dest])
+        assert rc == 0, out
+        assert "directory hash mismatch" not in out
+        assert ascmhl_cli(["check", "-a", "xxh64", dest])[0] == 0
+
+    def test_manifest_content(self, ascmhl_cli, tmp_path):
+        dest, report = _job(tmp_path)
+        assert ascmhl_cli(["refactor", report])[0] == 0
+        tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
+        assert tree.findtext(f".//{self.NS}process") == "transfer"
+        assert "; directory hashes derived from the report's digests; " in (tree.findtext(f".//{self.NS}comment") or "")
+        hashes = tree.findall(f".//{self.NS}hash")
+        assert [h.findtext(f"{self.NS}path") for h in hashes] == ["Clips/a.mov", "b.txt"]
+        path = _find(hashes[0], f"{self.NS}path")
+        assert path.get("size") == str(len(b"data of Clips/a.mov"))
+        assert (path.get("lastmodificationdate"), path.get("creationdate")) == (REPORT_MODIFIED, REPORT_CREATED)
+        digest = _find(hashes[0], f"{self.NS}xxh64")
+        assert (digest.text, digest.get("action")) == (xxhash.xxh64(b"data of Clips/a.mov").hexdigest(), "original")
+        assert digest.get("hashdate") is not None
+        assert tree.find(f".//{self.NS}roothash") is not None
+
+    @pytest.mark.parametrize(
+        ("fmt", "directories"), [(("shotput", "csv"), ["Clips", "Clips/empty"]), (("offshoot", "txt"), ["Clips"])]
+    )
+    def test_only_what_the_report_lists_is_recorded(self, ascmhl_cli, tmp_path, fmt, directories):
+        """
+        The generation attests to the report. ShotPut's optional folder rows get
+        the empty one recorded; an OffShoot log names directories only inside
+        file paths, so the empty folder is absent - and a later real-hashing
+        generation then reports its parent's structure hash.
+        """
+        dest, report = _job(tmp_path, fmt=fmt)
+        (dest / "added-later.txt").write_bytes(b"x")
+        assert ascmhl_cli(["refactor", report])[0] == 0
+        tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
+        assert [h.findtext(f"{self.NS}path") for h in tree.findall(f".//{self.NS}hash")] == ["Clips/a.mov", "b.txt"]
+        assert [d.findtext(f"{self.NS}path") for d in tree.findall(f".//{self.NS}directoryhash")] == directories
+        (dest / "added-later.txt").unlink()
+        _rc, out, _ = ascmhl_cli(["generate", "-a", "xxh64", dest])
+        assert ("directory hash mismatch: Clips (xxh64 structure)" in out) == (fmt[0] == "offshoot")
+
+    def test_no_directory_hashes(self, ascmhl_cli, tmp_path):
+        dest, report = _job(tmp_path)
+        assert ascmhl_cli(["refactor", "-n", report])[0] == 0
+        tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
+        assert tree.find(f".//{self.NS}roothash") is None
+        assert tree.findall(f".//{self.NS}directoryhash") == []
+
+    def test_existing_history_is_refused(self, ascmhl_cli, tmp_path):
+        dest, report = _job(tmp_path)
+        assert ascmhl_cli(["refactor", report])[0] == 0
+        rc, _, err = ascmhl_cli(["refactor", report])
+        assert rc == 2
+        assert "already has an ASC MHL history" in err
+        assert generation_count(dest) == 1
+
+
+def _job(tmp_path, **kwargs):
+    """report_job with xxHash64 digests (advanced-mhl's default format), for a single destination."""
+    (dest,), report = report_job(tmp_path, labels=kwargs.pop("labels", ("xxHash64",)), **kwargs)
+    return dest, report

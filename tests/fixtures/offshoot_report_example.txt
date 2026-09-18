@@ -1,0 +1,50 @@
+OffShoot 26.2.2 (2045) - macOS 26.6.2
+
+
+Source: /Volumes/CARD_A001/Transfer
+Destination: /Volumes/RAID/Transfer
+
+Preset: 
+
+Started: 18/09/2026, 00:10:16
+Finished: 18/09/2026, 00:10:16
+Duration: 0.1 seconds
+
+Total Files Transferred: 4
+Total Size: 4.1 MB (4083392 Bytes)
+Hash type: XXH64BE
+Verification mode: Transfer
+
+
+Status: Success
+
+-- Transferred files --
+#1: Clip 2.mov
+Path: subfolder/Clip 2.mov
+Size: 2033250 bytes
+Hash: 2ca6c1a89b2fba1a
+md5: 231fac30f3857071ae4e3f2b00fff7f7
+Status: verified
+
+#2: Clip 2.xml
+Path: subfolder/Clip 2.xml
+Size: 8446 bytes
+Hash: 258f79145e04b771
+md5: 6d45e23ef0dec3a2fed19a83db3a3705
+Status: verified
+
+#3: Clip 1.mov
+Path: Clip 1.mov
+Size: 2033250 bytes
+Hash: 2ca6c1a89b2fba1a
+md5: 231fac30f3857071ae4e3f2b00fff7f7
+Status: verified
+
+#4: Clip 1.xml
+Path: Clip 1.xml
+Size: 8446 bytes
+Hash: 258f79145e04b771
+md5: 6d45e23ef0dec3a2fed19a83db3a3705
+Status: verified
+
+

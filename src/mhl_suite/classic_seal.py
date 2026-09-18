@@ -14,7 +14,8 @@ failures travel as exceptions.
 
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import BinaryIO
 
@@ -303,19 +304,76 @@ def _write_header(fh: BinaryIO, iso_now: str, log: str = "") -> int:
     return placeholder_at
 
 
-def _hash_element(
-    rel_path_posix: str, stat_result: os.stat_result, xml_tags: list[str], digests: list[str], hashdate: str
-) -> "etree._Element":
-    """Build one <hash> element (one hash child per sealed format, then <hashdate>)."""
+@dataclass(frozen=True)
+class SealRecord:
+    """
+    One file as the manifest records it: `rel_path` posix, relative to the
+    manifest's directory; `digests` maps classic manifest tags to their values;
+    `stat` supplies the size, and the modification date unless `last_modified`
+    carries another tool's (a refactored transfer report's).
+    """
+
+    rel_path: str
+    stat: os.stat_result
+    digests: "dict[str, str]"
+    hashdate: str
+    last_modified: "str | None" = None
+
+
+def _hash_element(record: SealRecord) -> "etree._Element":
+    """One <hash> element (a hash child per sealed format, then <hashdate>)."""
     h = etree.Element("hash")
-    etree.SubElement(h, "file").text = rel_path_posix
-    etree.SubElement(h, "size").text = str(stat_result.st_size)
-    mtime = datetime.fromtimestamp(stat_result.st_mtime, UTC)
-    etree.SubElement(h, "lastmodificationdate").text = _iso(mtime)
-    for xml_tag, digest in zip(xml_tags, digests, strict=True):
+    etree.SubElement(h, "file").text = record.rel_path
+    etree.SubElement(h, "size").text = str(record.stat.st_size)
+    last_modified = record.last_modified or _iso(datetime.fromtimestamp(record.stat.st_mtime, UTC))
+    etree.SubElement(h, "lastmodificationdate").text = last_modified
+    for xml_tag, digest in record.digests.items():
         etree.SubElement(h, xml_tag).text = digest
-    etree.SubElement(h, "hashdate").text = hashdate
+    etree.SubElement(h, "hashdate").text = record.hashdate
     return h
+
+
+def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[int, str]:
+    """
+    Claim `<base_name>_<UTC-timestamp>.mhl` in `output_dir` atomically and
+    return (fd, path).
+
+    O_CREAT | O_EXCL makes the existence check and creation a single syscall,
+    eliminating the TOCTOU race of exists()-then-open; the second of two
+    concurrent seals gets FileExistsError and moves to the next numeric suffix.
+    """
+    timestamp = moment.strftime("%Y-%m-%d_%H%M%S")
+    mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}.mhl")
+    suffix = 0
+    while True:
+        try:
+            return os.open(mhl_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666), mhl_path
+        except FileExistsError:
+            suffix += 1
+            mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}_{suffix}.mhl")
+
+
+def _write_manifest(fd: int, iso_now: str, log: str, records: "Iterable[SealRecord]", verbose: bool) -> None:
+    """
+    Stream the manifest through the fd already held from the O_EXCL claim
+    (never re-opening by path, which would be another race window): header,
+    one <hash> element per record as it arrives, closing tag, then the real
+    completion instant patched over the header's fixed-width finishdate
+    placeholder.
+    """
+    with os.fdopen(fd, "r+b") as fh:
+        finishdate_at = _write_header(fh, iso_now, log)
+        for record in records:
+            fh.write(_serialize(_hash_element(record)))
+            if verbose:
+                if list(record.digests) == [NULL_TAG]:
+                    print(f"[OK] {record.rel_path}  size: {record.stat.st_size}")
+                else:
+                    shown = "  ".join(f"{tag}: {digest}" for tag, digest in record.digests.items())
+                    print(f"[OK] {record.rel_path}  {shown}")
+        fh.write(b"</hashlist>\n")
+        fh.seek(finishdate_at)
+        fh.write(_iso(datetime.now(UTC)).encode("ascii"))
 
 
 # -----------------------------------------------------------------------------
@@ -378,23 +436,9 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
     # iso_now stamps the <creatorinfo> start date.
     # Each file's <hashdate> is captured separately as that file is hashed.
     now_dt = datetime.now(UTC)
-    timestamp_for_filename = now_dt.strftime("%Y-%m-%d_%H%M%S")
     iso_now = _iso(now_dt)
 
-    # Find a non-colliding manifest filename and claim it atomically.
-    # O_CREAT | O_EXCL makes the existence check and creation a single syscall,
-    # eliminating the TOCTOU race of exists()-then-open; the second of two
-    # concurrent seals gets FileExistsError and moves to the next suffix.
-    mhl_name = f"{base_name}_{timestamp_for_filename}.mhl"
-    mhl_path = os.path.join(output_dir, mhl_name)
-    suffix = 0
-    fd: int | None = None
-    while fd is None:
-        try:
-            fd = os.open(mhl_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666)
-        except FileExistsError:
-            suffix += 1
-            mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp_for_filename}_{suffix}.mhl")
+    fd, mhl_path = _claim_manifest(output_dir, base_name, now_dt)
 
     # Buffered rather than printed as the walk hits them: the walk runs in
     # filesystem order, so streaming these would report the same tree in a
@@ -436,46 +480,81 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
     paths = [fp for fp, _ in entries]
     # `null` records no digest, so a null seal reads no bytes - each entry
     # just gets an empty <null> and the run timestamp.
-    is_null = algorithms == [NULL_TAG]
-    if is_null:
+    if algorithms == [NULL_TAG]:
         digests: Iterator[tuple[list[str], str]] = (([""], iso_now) for _ in entries)
     else:
         digests = _hash_files(paths, [st.st_size for _, st in entries], algorithms)
 
-    # Seal context (OS, kernel, source filesystem/driver) into the schema's
-    # free-string <log>: the recorded byte form of a name is only as
-    # meaningful as the filesystem that reported it.
-    context_log = "; ".join(f"{key}={value}" for key, value in seal_context(root).items())
+    # Paths are relative to the manifest's own directory (output_dir) so
+    # verify resolves them correctly; forward slashes per the MHL spec.
+    # The bytes are the walk's, verbatim: byte-exact verifiers match
+    # manifest paths against readdir output literally, so any rewriting
+    # here breaks them, while normalising verifiers accept either form.
+    # Our own verify falls back to NFC-equivalent matching, so a name
+    # whose form drifts in a later round-trip still resolves.
+    records = (
+        SealRecord(
+            _relative_posix(filepath, output_dir), stat_result, dict(zip(xml_tags, file_digests, strict=True)), hashdate
+        )
+        for (filepath, stat_result), (file_digests, hashdate) in zip(entries, digests, strict=True)
+    )
+    _write_manifest(fd, iso_now, _context_log(root), records, verbose)
 
-    # Stream the manifest through the fd we already hold from the O_EXCL open
-    # (never re-opening by path, which would be another race window).
-    with os.fdopen(fd, "r+b") as fh:
-        finishdate_at = _write_header(fh, iso_now, context_log)
+    if verbose:
+        print(f"Created MHL: {mhl_path}")
+    return mhl_path
 
-        for (filepath, stat_result), (file_digests, hashdate) in zip(entries, digests, strict=True):
-            # Paths are relative to the manifest's own directory (output_dir) so
-            # verify resolves them correctly; forward slashes per the MHL spec.
-            # The bytes are the walk's, verbatim: byte-exact verifiers match
-            # manifest paths against readdir output literally, so any rewriting
-            # here breaks them, while normalising verifiers accept either form.
-            # Our own verify falls back to NFC-equivalent matching, so a name
-            # whose form drifts in a later round-trip still resolves.
-            rel_path_posix = _relative_posix(filepath, output_dir)
 
-            fh.write(_serialize(_hash_element(rel_path_posix, stat_result, xml_tags, file_digests, hashdate)))
-            if verbose:
-                if is_null:
-                    print(f"[OK] {rel_path_posix}  size: {stat_result.st_size}")
-                else:
-                    shown = "  ".join(f"{t}: {d}" for t, d in zip(xml_tags, file_digests, strict=True))
-                    print(f"[OK] {rel_path_posix}  {shown}")
+def _context_log(root: str, extra: str = "") -> str:
+    """
+    The <log> text: seal context (OS, kernel, source filesystem/driver) - the
+    recorded byte form of a name is only as meaningful as the filesystem that
+    reported it - followed by any caller provenance.
+    """
+    context = "; ".join(f"{key}={value}" for key, value in seal_context(root).items())
+    return f"{context}; {extra}" if extra else context
 
-        fh.write(b"</hashlist>\n")
 
-        # Patch the real completion instant over the fixed-width placeholder -
-        # useful for auditing how long the seal took.
-        fh.seek(finishdate_at)
-        fh.write(_iso(datetime.now(UTC)).encode("ascii"))
+# -----------------------------------------------------------------------------
+# Seal from digests obtained elsewhere
+# -----------------------------------------------------------------------------
+
+
+def seal_classic_records(
+    root: str,
+    records: "list[SealRecord]",
+    *,
+    log: str = "",
+    verbose: bool = False,
+    output_dir: "str | None" = None,
+) -> str:
+    """
+    Write an MHL manifest for `root` from pre-computed records. Everything else
+    matches seal_classic. Returns the manifest path; raises SealError when the
+    seal cannot proceed.
+    """
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        raise SealError(f"Error: '{root}' is not a directory")
+    if not records:
+        raise SealError("Error: nothing to record")
+    output_dir = _resolve_output_dir(root, output_dir)
+
+    now_dt = datetime.now(UTC)
+    fd, mhl_path = _claim_manifest(output_dir, os.path.basename(root), now_dt)
+
+    records = sorted(records, key=lambda r: sort_key(r.rel_path))
+    entries = [(os.path.join(root, r.rel_path), r.stat) for r in records]
+    _reject_name_collisions(entries, root, fd, mhl_path)
+    _reject_empty_files(entries, root, fd, mhl_path)
+
+    # The manifest's paths are relative to its own directory, which may be an
+    # ancestor of `root`.
+    placed = (
+        replace(r, rel_path=_relative_posix(abs_path, output_dir))
+        for (abs_path, _), r in zip(entries, records, strict=True)
+    )
+    _write_manifest(fd, _iso(now_dt), _context_log(root, log), placed, verbose)
 
     if verbose:
         print(f"Created MHL: {mhl_path}")

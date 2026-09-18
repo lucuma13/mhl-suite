@@ -22,11 +22,13 @@ from mhl_suite.cli import simple_mhl
 from mhl_suite.verify import VERIFY_ALL
 
 from .helpers import (
+    REPORT_MODIFIED,
     _sensitive_fs,
     make_multi_hash_mhl,
     make_tree,
     seal_helper,
 )
+from .test_cli_common import REPORT_FORMATS, report_job
 
 
 class TestSmartDispatch:
@@ -847,3 +849,61 @@ class TestVerifyAfterFormDrift:
         mhl = next(tmp_path.glob("*.mhl"))
         rc, _, err = mhl_cli(["verify", str(mhl)])
         assert (rc, err) == (0, "")
+
+
+class TestRefactor:
+    """What `refactor` writes: a classic manifest from the report's digests."""
+
+    @pytest.mark.parametrize("fmt", REPORT_FORMATS)
+    def test_manifest_verifies_and_validates(self, mhl_cli, tmp_path, fmt):
+        (dest,), report = report_job(tmp_path, fmt=fmt, labels=("MD5", "xxHash64"))
+        assert mhl_cli(["refactor", report])[0] == 0
+        manifest = next(dest.glob("*.mhl"))
+        tree = etree.parse(str(manifest))
+        assert [e.text for e in tree.iter("file")] == ["Clips/a.mov", "b.txt"]
+        assert [e.text for e in tree.iter("size")] == [str(len(b"data of Clips/a.mov")), str(len(b"data of b.txt"))]
+        assert tree.findtext(".//hash/md5") == hashlib.md5(b"data of Clips/a.mov").hexdigest()
+        assert tree.findtext(".//hash/xxhash64be") == xxhash.xxh64(b"data of Clips/a.mov").hexdigest()
+        expected_dates = {
+            ("shotput", "csv"): REPORT_MODIFIED,
+            ("shotput", "txt"): REPORT_MODIFIED[:17] + "00",
+            ("shotput-files", "csv"): REPORT_MODIFIED,
+            ("shotput-files", "txt"): REPORT_MODIFIED[:17] + "00",
+        }
+        if fmt in expected_dates:
+            assert tree.findtext(".//hash/lastmodificationdate") == expected_dates[fmt]
+        assert mhl_cli(["verify", "-a", "all", manifest])[0] == 0
+        assert mhl_cli(["xsd-schema-check", manifest])[0] == 0
+
+    def test_asc_only_checksum_is_warned_and_the_rest_used(self, mhl_cli, tmp_path):
+        (dest,), report = report_job(tmp_path, labels=("xxHash128", "MD5"))
+        rc, _, err = mhl_cli(["refactor", report])
+        assert rc == 0
+        assert err == "[WARNING] xxh128 digests cannot be recorded in a classic MHL; ignored\n"
+        assert etree.parse(str(next(dest.glob("*.mhl")))).find(".//hash/xxh128") is None
+
+    def test_no_classic_checksum_points_to_advanced_mhl(self, mhl_cli, tmp_path):
+        (dest,), report = report_job(tmp_path, labels=("xxHash128",))
+        rc, _, err = mhl_cli(["refactor", report])
+        assert rc == 2
+        assert "advanced-mhl refactor" in err
+        assert list(dest.glob("*.mhl")) == []
+
+    def test_output_dir_must_be_an_ancestor(self, mhl_cli, tmp_path):
+        (_dest,), report = report_job(tmp_path)
+        rc, _, err = mhl_cli(["refactor", "-o", tmp_path, report])
+        assert (rc, err) == (0, "")
+        manifest = next(tmp_path.glob("*.mhl"))
+        assert [e.text for e in etree.parse(str(manifest)).iter("file")] == ["copy/Clips/a.mov", "copy/b.txt"]
+        assert mhl_cli(["verify", manifest])[0] == 0
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        assert mhl_cli(["refactor", "-o", elsewhere, report])[0] == 2
+
+    def test_empty_file_is_refused(self, mhl_cli, tmp_path):
+        (dest,), report = report_job(tmp_path)
+        (dest / "b.txt").write_bytes(b"")
+        rc, _, err = mhl_cli(["refactor", report])
+        assert rc == 2
+        assert "cannot seal empty file: b.txt" in err
+        assert list(dest.glob("*.mhl")) == []

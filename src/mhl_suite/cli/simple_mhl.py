@@ -12,6 +12,7 @@ Three subcommands are exposed via argparse:
 
     simple-mhl seal <directory>          - walk a directory and write an MHL
     simple-mhl verify <file.mhl>         - re-hash files listed in a manifest
+    simple-mhl refactor <report>         - write an MHL from a transfer report
     simple-mhl xsd-schema-check <file>   - validate XML structure against XSD
 """
 
@@ -22,16 +23,19 @@ import sys
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import (
+    ALGORITHMS,
     CLASSIC_CANONICAL_KEYS,
     CLASSIC_KEYS,
     NULL_TAG,
     classic_canonical_tag,
     classic_seal_tag,
 )
-from mhl_suite.classic_seal import SealError, seal_classic
+from mhl_suite.classic_seal import SealError, SealRecord, seal_classic, seal_classic_records
 from mhl_suite.classic_verify import verify_classic
+from mhl_suite.cli._common import provenance, run_refactor
 from mhl_suite.discovery import is_ascmhl_v2
 from mhl_suite.osutils import normalization_variant_on_disk, to_terminal_sep
+from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, render_verify_lines
 from mhl_suite.xsd_check import classic_schema_report
@@ -138,6 +142,53 @@ def seal(path: str, algorithms: "list[str]", verbose: bool, output_dir: "str | N
     except SealError as e:
         sys.stderr.write(f"{e}\n")
         sys.exit(2)
+
+
+# -----------------------------------------------------------------------------
+# Refactor command
+# -----------------------------------------------------------------------------
+
+
+def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None") -> None:
+    """
+    Write a classic MHL from an offload tool's transfer report: digests and
+    dates are refactored from the report, the exact size comes from a stat of
+    each file (and the dates too where the report has none), all of it disclosed
+    in <log>. One manifest per destination the report names, written as `seal`
+    would; an unusable checksum set or a seal error is exit 2.
+    """
+
+    def write(report: TransferReport, resolved: ResolvedRoot) -> int:
+        tags = {fmt: ALGORITHMS[fmt].classic_tag for fmt in resolved.formats}
+        for fmt, tag in tags.items():
+            if tag is None:
+                sys.stderr.write(f"[WARNING] {fmt} digests cannot be recorded in a classic MHL; ignored\n")
+        tags = {fmt: tag for fmt, tag in tags.items() if tag is not None}
+        if not tags:
+            sys.stderr.write(
+                "Error: the report carries no checksum a classic MHL can record (md5, sha1, xxh64).\n"
+                "  advanced-mhl refactor can record xxh3, xxh128 and c4 in an ASC MHL.\n"
+            )
+            sys.exit(2)  # the same report for every destination: no point going on
+        records = [
+            SealRecord(
+                f.rel_path,
+                f.stat,
+                {tag: f.digests[fmt] for fmt, tag in tags.items()},
+                report.hashdate,
+                last_modified=f.modified,
+            )
+            for f in resolved.files
+        ]
+        log = provenance(report, resolved)  # disclosed in <log>, next to the seal context
+        try:
+            seal_classic_records(resolved.root, records, log=log, verbose=verbose, output_dir=output_dir)
+        except SealError as e:
+            sys.stderr.write(f"{e}\n")
+            return 2
+        return 0
+
+    run_refactor(report_paths, verbose, write)
 
 
 # -----------------------------------------------------------------------------
@@ -282,12 +333,13 @@ def _main() -> None:
     #
     #   simple-mhl <directory>   →  simple-mhl seal <directory>
     #   simple-mhl <file>.mhl    →  simple-mhl verify <file>.mhl
+    #   simple-mhl <report>      →  simple-mhl refactor <report>
     #
     # This is done by rewriting sys.argv before argparse sees it, so all
     # normal validation (choices=, required=, etc.) still applies. We only
     # rewrite when the first token after the program name is not already a
     # recognised subcommand or flag, keeping full backwards-compatibility.
-    _SUBCOMMANDS = {"seal", "verify", "xsd-schema-check"}
+    _SUBCOMMANDS = {"seal", "verify", "refactor", "xsd-schema-check"}
     _raw = sys.argv[1:]
     if _raw and _raw[0] not in _SUBCOMMANDS and not _raw[0].startswith("-"):
         _candidate = _raw[0]
@@ -295,6 +347,8 @@ def _main() -> None:
             sys.argv = [sys.argv[0], "seal", *_raw]
         elif _candidate.lower().endswith(".mhl"):
             sys.argv = [sys.argv[0], "verify", *_raw]
+        elif _candidate.lower().endswith((".csv", ".txt")):
+            sys.argv = [sys.argv[0], "refactor", *_raw]
         # Anything else falls through to argparse's normal "invalid choice".
 
     # -v / --verbose is a global flag: sharing it through a parent parser lets
@@ -375,6 +429,26 @@ def _main() -> None:
         help="check file sizes only (skip hashing)",
     )
     verify_p.set_defaults(func=lambda a: verify(a.path, a.verbose, combine_verify_algorithms(a.algorithm), a.size_only))
+
+    refactor_p = subparsers.add_parser(
+        "refactor",
+        help="write an MHL from a transfer report",
+        parents=[global_opts],
+    )
+    refactor_p.add_argument(
+        "report",
+        nargs="+",
+        help="the offload tool's transfer report(s)",
+    )
+    refactor_p.add_argument(
+        "-o",
+        "--output-dir",
+        dest="output_dir",
+        default=None,
+        metavar="DIR",
+        help="directory to write the MHL into (default: directory root)",
+    )
+    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.output_dir))
 
     xsd_p = subparsers.add_parser(
         "xsd-schema-check",

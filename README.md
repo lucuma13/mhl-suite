@@ -11,7 +11,9 @@
 
 * `mhlver`: one tool to verify them all. Recursively verifies every MHL file under a path (both classic flat MHL and ASC-MHL), with a per-file progress bar, reports and optional XSD schema validation. Verifying an ASC MHL history appends a new generation recording the results by default, `-R/--read-only` verifies without writing anything – useful for locked, WORM or archived media (it flattens the history and verifies the in-memory manifest).
 * `simple-mhl`: a modern sealing and verification tool, for classic flat MHL files. A successor of the discontinued [mhl-tool](https://github.com/pomfort/mhl-tool) and backwards compatible with legacy manifests - twice as fast (smart parallel hashing), real support for `xxh64`, NFC/NFD handling, XSD schema validation features, cleaner output and structured exit codes.
-* `advanced-mhl`: a chain-of-custody tool, for ASC MHL histories. An actively maintained implementation of the [ASC MHL Specification](https://theasc.com/society/ancillary-committees/asc-mhl), fast by design: size pre-checks before hashing, smart parallel hashing, NFC/NFD handling, interoperable with the [reference implementation](https://github.com/ascmitc/mhl) — tested against it, and with several of its known verification issues fixed.
+* `advanced-mhl`: a chain-of-custody tool, for ASC MHL histories. An actively maintained implementation of the [ASC MHL Specification](https://theasc.com/society/ancillary-committees/asc-mhl), fast by design: size pre-checks before hashing, smart parallel hashing, NFC/NFD handling, interoperable with the [reference implementation](https://github.com/ascmitc/mhl) – tested against it, and with several of its known verification issues fixed.
+
+Additionally, both `simple-mhl` and `advanced-mhl` can refactor a transfer report (from ShotPut Pro or Hedge Offshoot) into a compliant mhl without re-hashing.
 
 ### 🚀 Installation
 
@@ -74,6 +76,13 @@ Create a new verification generation on the ASC MHL history:
 
 ```bash
 advanced-mhl generate path/to/directory/
+```
+
+Build an MHL from a ShotPutPro or OffShoot transfer report(s):
+
+```bash
+simple-mhl refactor path/to/report.txt path/to/report.csv   # two complementary reports
+advanced-mhl refactor path/to/report.txt
 ```
 
 Validate XML Schema Definition of a file:
