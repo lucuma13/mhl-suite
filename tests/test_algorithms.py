@@ -11,7 +11,7 @@ import pytest
 import xxhash
 
 from mhl_suite import algorithms
-from mhl_suite.algorithms import CLASSIC_KEYS, classic_seal_algorithm, classic_seal_tag, get_hash
+from mhl_suite.algorithms import CLASSIC_KEYS, asc_canonical_name, classic_seal_algorithm, classic_seal_tag, get_hash
 
 
 def _le_hex(value: int, nbytes: int) -> str:
@@ -39,6 +39,41 @@ class TestClassicSealKeys:
     def test_key_resolves_to_tag_and_algorithm(self, key):
         assert classic_seal_tag(key) in algorithms.CLASSIC_TAGS
         assert classic_seal_algorithm(key).name in algorithms.ALGORITHMS
+
+
+class TestAscCanonicalName:
+    """
+    asc_canonical_name maps CLI spellings onto the closed XSD set: canonical
+    names pass through, unambiguous aliases (classic tags, xxHash library names)
+    collapse, anything else - including the ambiguous bare "xxhash" and the
+    ASC-unrepresentable xxh32 - is None.
+    """
+
+    @pytest.mark.parametrize("name", sorted(algorithms.ASC_FORMATS))
+    def test_canonical_passes_through(self, name):
+        assert asc_canonical_name(name) == name
+        assert asc_canonical_name(name.upper()) == name
+
+    @pytest.mark.parametrize(
+        ("alias", "canonical"),
+        [
+            ("xxhash64", "xxh64"),
+            ("xxhash64be", "xxh64"),
+            ("XXHash64", "xxh64"),
+            ("xxhash3", "xxh3"),
+            ("xxh3_64", "xxh3"),
+            ("xxhash128", "xxh128"),
+            ("xxh3_128", "xxh128"),
+            ("sha-1", "sha1"),
+            ("c4id", "c4"),
+        ],
+    )
+    def test_alias_resolves(self, alias, canonical):
+        assert asc_canonical_name(alias) == canonical
+
+    @pytest.mark.parametrize("name", ["xxhash", "xxh32", "sha256", ""])
+    def test_unknown_or_ambiguous_is_none(self, name):
+        assert asc_canonical_name(name) is None
 
 
 class TestClassicXxhashEndianness:

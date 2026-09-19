@@ -341,6 +341,33 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
 # is not accepted here.
 ASC_FORMATS: dict[str, Algorithm] = {a.name: a for a in ALGORITHMS.values() if a.asc_representable}
 
+# CLI input spellings accepted for an ASC MHL format besides its own name.
+_ASC_INPUT_ALIASES: dict[str, str] = {
+    "xxhash64": "xxh64",
+    "xxhash64be": "xxh64",
+    "xxh64be": "xxh64",
+    "xxhash3": "xxh3",
+    "xxh3_64": "xxh3",
+    "xxh3-64": "xxh3",
+    "xxhash128": "xxh128",
+    "xxh3_128": "xxh128",
+    "xxh3-128": "xxh128",
+    "xxhash3_128": "xxh128",
+    "sha-1": "sha1",
+    "c4id": "c4",
+}
+
+
+def asc_canonical_name(name: str) -> "str | None":
+    """
+    The ASC MHL format name for a CLI spelling or None when it names nothing an
+    ASC MHL can record.
+    """
+    lowered = name.lower()
+    if lowered in ASC_FORMATS:
+        return lowered
+    return _ASC_INPUT_ALIASES.get(lowered)
+
 
 def asc_check(hash_format: str, expected: str) -> "HashCheck | None":
     """

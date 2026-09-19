@@ -25,7 +25,7 @@ import sys
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import ASC_FORMATS
+from mhl_suite.algorithms import ASC_FORMATS, asc_canonical_name
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
     GenerateOptions,
@@ -53,17 +53,20 @@ DEFAULT_ALGORITHM = "xxh128"
 
 def parse_asc_algorithms(value: str) -> list[str]:
     """
-    argparse type= for `-a`: a comma-separated list of ASC hash format names,
-    validated against the closed XSD set and de-duplicated in order.
+    argparse type= for `-a`: a comma-separated list of hash format names,
+    canonicalised to the closed XSD set and de-duplicated in order.
     """
-    names = [raw.strip().lower() for raw in value.split(",") if raw.strip()]
-    if not names:
+    raw_names = [raw.strip() for raw in value.split(",") if raw.strip()]
+    if not raw_names:
         raise argparse.ArgumentTypeError("no algorithm given")
-    for name in names:
-        if name not in ASC_FORMATS:
+    names = []
+    for raw in raw_names:
+        name = asc_canonical_name(raw)
+        if name is None:
             raise argparse.ArgumentTypeError(
-                f"unsupported algorithm '{name}' (choose from {', '.join(sorted(ASC_FORMATS))})"
+                f"unsupported algorithm '{raw.lower()}' (choose from {', '.join(sorted(ASC_FORMATS))})"
             )
+        names.append(name)
     return list(dict.fromkeys(names))
 
 
