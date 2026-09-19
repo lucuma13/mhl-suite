@@ -194,7 +194,7 @@ class TestVerify:
         assert "mhlver" in err.lower()
 
     def test_verify_ascmhl_v2_manifest(self, mhl_cli):
-        """An ASC-MHL v2 .mhl manifest must be rejected (exit 1, mhlver hint).
+        """An ASC MHL v2 .mhl manifest must be rejected (exit 1, mhlver hint).
 
         Its <hash> entries use <path> not <file>, so the v1 verify loop would skip them all and falsely exit 0 - this
         guards that regression.

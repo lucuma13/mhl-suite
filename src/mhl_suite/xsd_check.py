@@ -82,7 +82,7 @@ def classic_schema_report(mhl_file: "str | Path") -> "tuple[int, list[str]]":
 
 def ascmhl_schema_report(file_path: "str | Path", *, directory_file: bool = False) -> "tuple[int, list[str]]":
     """
-    Validate an ASC-MHL file against its bundled XSD: a generation manifest
+    Validate an ASC MHL file against its bundled XSD: a generation manifest
     against ASCMHL.xsd, or (`directory_file=True`) an ascmhl_chain.xml against
     the directory schema. Schema non-compliance keeps its own code (41),
     deliberately distinct from the 11 the reference tool reuses for

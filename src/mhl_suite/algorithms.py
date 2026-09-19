@@ -4,12 +4,12 @@ Hash-algorithm registry shared by both MHL dialects.
 An Algorithm pairs a hasher constructor with a suite-wide canonical name and a
 verify preference rank. Everything the suite knows about a hash format lives
 here: how to compute it (factory), how each dialect spells it (classic manifest
-tags with their aliases, ASC-MHL format names), and how a stored value is
+tags with their aliases, ASC MHL format names), and how a stored value is
 matched against a computed digest (HashCheck) - including classic MHL's xxHash
 endianness and legacy-decimal quirks, which previously lived in the verify
 engine.
 
-The C4 ID format (ASC-MHL's reference format) is implemented natively:
+The C4 ID format (ASC MHL's reference format) is implemented natively:
 SHA-512 re-encoded in the 58-character C4 alphabet, 90 characters with a "c4"
 prefix - byte-for-byte the encoding of the reference `ascmhl` implementation.
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 # -----------------------------------------------------------------------------
-# C4 ID (ASC-MHL reference format)
+# C4 ID (ASC MHL reference format)
 # -----------------------------------------------------------------------------
 
 
@@ -68,7 +68,7 @@ class C4Hasher:
     def decode(cls, c4_id: str) -> bytes:
         """
         The 64 raw SHA-512 digest bytes a C4 ID encodes - the byte
-        representation ASC-MHL's hash-of-hashes feeds to a parent hasher
+        representation ASC MHL's hash-of-hashes feeds to a parent hasher
         (spec Appendix D/G). Raises ValueError on a malformed C4 ID.
         """
         if len(c4_id) != cls._LENGTH or not c4_id.startswith("c4"):
@@ -99,7 +99,7 @@ class Algorithm:
     classic MHL can serialise (the rest are ASC-only); `_classic_tag` overrides
     the on-disk element name in the sole case where it differs from the
     canonical name (xxh64 → <xxhash64be>) - classic spells md5/sha1 as themselves.
-    `asc_representable` marks the ASC-MHL hashFormat elements (ASCMHL.xsd's closed
+    `asc_representable` marks the ASC MHL hashFormat elements (ASCMHL.xsd's closed
     set c4/md5/sha1/xxh128/xxh3/xxh64) - true for all but the legacy xxh32, which
     exists only to service classic MHL's <xxhash> decimal read path.
     """
@@ -164,7 +164,7 @@ class HashCheck:
     One recorded hash value and the rule that accepts it.
 
     `tag` is the name as recorded in the manifest (classic element name or
-    ASC-MHL format name); `canonical` is the dialect-normalised form used to
+    ASC MHL format name); `canonical` is the dialect-normalised form used to
     match a CLI `-a` selection (classic aliases collapse, e.g. <xxhash> and
     <xxhash64> both canonicalise to "xxhash64be"). `matches` receives the
     computed digest string (hex, or a C4 ID) and decides acceptance - this is
@@ -333,9 +333,9 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
 
 
 # -----------------------------------------------------------------------------
-# ASC-MHL dialect
+# ASC MHL dialect
 # -----------------------------------------------------------------------------
-# The valid ASC-MHL hashFormat element names (ASCMHL.xsd's closed set), derived
+# The valid ASC MHL hashFormat element names (ASCMHL.xsd's closed set), derived
 # from the registry: an ASC format name is exactly the canonical name, so this
 # is every algorithm bar legacy xxh32. A <xxh32> element is not schema-valid and
 # is not accepted here.
@@ -344,8 +344,8 @@ ASC_FORMATS: dict[str, Algorithm] = {a.name: a for a in ALGORITHMS.values() if a
 
 def asc_check(hash_format: str, expected: str) -> "HashCheck | None":
     """
-    Build the HashCheck for an ASC-MHL hash entry, or None for an unknown
-    format. ASC-MHL digests are plain hex (case-insensitive) except C4, whose
+    Build the HashCheck for an ASC MHL hash entry, or None for an unknown
+    format. ASC MHL digests are plain hex (case-insensitive) except C4, whose
     mixed-case alphabet is compared exactly.
     """
     algo = ASC_FORMATS.get(hash_format)

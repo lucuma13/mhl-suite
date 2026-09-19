@@ -12,11 +12,11 @@ Each item lazily parses/loads its manifest exactly once and caches the result,
 so the dialect sniff happens once per file and the progress weights come from
 the same parse verification consumes. Dialect rule: the manifest header is
 authoritative (is_ascmhl_v2 reads only the root start-tag), so a classic v1
-file is never treated as ASC-MHL even inside a folder named `ascmhl`; the
+file is never treated as ASC MHL even inside a folder named `ascmhl`; the
 folder-name check is a pure performance gate.
 
 verify_item() then runs the right dialect verify for each item - classic via
-classic_verify, ASC-MHL via ascmhl_history, both in-process through the shared
+classic_verify, ASC MHL via ascmhl_history, both in-process through the shared
 engine. It is print-free: it returns structured ManifestResults and emits
 per-manifest StatusLine render data through an injected `emit` callback, so the
 CLI (mhl_suite.cli.mhlver) owns all terminal I/O and this stays a testable
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 def _is_newer_than_classic(version: str) -> bool:
     """
     True if a `version` attribute's major component is newer than classic MHL:
-    classic manifests are 1.x, ASC-MHL is 2.0+. Comparing only the major part
+    classic manifests are 1.x, ASC MHL is 2.0+. Comparing only the major part
     means minor differences within v1 don't matter and multi-part future
     versions like 2.1.1 are handled. An empty or unparsable value is treated as
     not-newer.
@@ -66,11 +66,11 @@ def _is_newer_than_classic(version: str) -> bool:
 
 def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
     """
-    True if `mhl_file`'s root element declares ASC-MHL v2 rather than classic
+    True if `mhl_file`'s root element declares ASC MHL v2 rather than classic
     MHL.
 
     Reads only the root start-tag (iterparse, stopping at the first element)
-    and checks for the ASC-MHL v2 namespace (urn:ASC:MHL:v2.0) or a `version`
+    and checks for the ASC MHL v2 namespace (urn:ASC:MHL:v2.0) or a `version`
     whose major component is > 1 - so a future 2.x/3.x is recognised even
     without the namespace. Any parse/read error yields False (treat as
     not-v2); the malformedness surfaces later where the file is actually
@@ -300,33 +300,33 @@ _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
 }
 
 _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
-    ExitCode.OK: ("✅ ASC-MHL verified: {target}", "success"),
+    ExitCode.OK: ("✅ ASC MHL verified: {target}", "success"),
     # The append the spec mandates could not happen (or the engine balked at
     # the target) - the notice lines above the status carry the specifics.
-    ExitCode.ERROR: ("🚨 ASC-MHL verification error: {target}", "warning"),
-    ExitCode.MISSING: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.HASH_MISMATCH: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.DIRECTORY_HASH_MISMATCH: ("❌ ASC-MHL verification failed: {target}", "error"),
+    ExitCode.ERROR: ("🚨 ASC MHL verification error: {target}", "warning"),
+    ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.DIRECTORY_HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
     # SIZE_MISMATCH (13) is a suite extension (the reference tool has no size
     # check), kept distinct from HASH_MISMATCH so size failures don't look like
     # hash failures.
-    ExitCode.SIZE_MISMATCH: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC-MHL verification failed: {target}", "error"),
+    ExitCode.SIZE_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NEW_FILES: (
-        "⚠️ ASC-MHL: unknown files found in {target} that are not recorded in history.",
+        "⚠️ ASC MHL: unknown files found in {target} that are not recorded in history.",
         "error",
     ),
-    ExitCode.NO_HISTORY: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.MODIFIED_MANIFEST: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.NO_CHAIN: ("❌ ASC-MHL verification failed: {target}", "error"),
-    ExitCode.MISSING_MANIFEST: ("❌ ASC-MHL verification failed: {target}", "error"),
+    ExitCode.NO_HISTORY: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.MODIFIED_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.NO_CHAIN: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.MISSING_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
 }
 
 _ASCMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
-    ExitCode.OK: ("📝 ASC-MHL schema valid: {target}", "success"),
+    ExitCode.OK: ("📝 ASC MHL schema valid: {target}", "success"),
     ExitCode.SCHEMA_NONCOMPLIANT: (
-        "⚠️ ASC-MHL schema non-compliant: {target} does not match the ASC-MHL schema.",
+        "⚠️ ASC MHL schema non-compliant: {target} does not match the ASC MHL schema.",
         "error",
     ),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
@@ -381,7 +381,7 @@ def verify_item(
     to render; `on_bytes` advances a progress bar as each file is hashed (per
     chunk, possibly from worker threads). `on_total`, if given, receives the
     append path's true byte total before hashing, so a caller can correct a
-    bar whose weight excluded new files (ASC-MHL append only; never fired for
+    bar whose weight excluded new files (ASC MHL append only; never fired for
     classic, schema, size-only, or read-only checks, which hash nothing new).
 
     Returns (exit_code, ManifestResult | None). ManifestResult is None in

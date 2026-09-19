@@ -1,5 +1,5 @@
 """
-ASC-MHL history reading: the native loader, the history model, and read-only
+ASC MHL history reading: the native loader, the history model, and read-only
 verification. Everything here only ever *reads* a History - the manifest
 writers and the generation-appending engine live in mhl_suite.ascmhl_generate,
 the remaining operations in mhl_suite.ascmhl_ops.
@@ -63,7 +63,7 @@ CHAIN_FILENAME = "ascmhl_chain.xml"
 # discovery applies the same rule when collecting a History's generations.
 GENERATION_RE = re.compile(r"^(\d{4,})(?:_(.+))?$")
 
-# The ASC-MHL default ignore set is mandated by the specification to always
+# The ASC MHL default ignore set is mandated by the specification to always
 # apply - .DS_Store files and the ascmhl folders themselves mutate as a
 # history is appended, so no records for them can exist and they must never be
 # flagged as new.
@@ -76,7 +76,7 @@ DEFAULT_IGNORE_PATTERNS = (".DS_Store", "ascmhl", "ascmhl/")
 
 
 class HistoryError(Exception):
-    """A structural problem with the ASC-MHL history itself; `code` is the pinned 3x exit code."""
+    """A structural problem with the ASC MHL history itself; `code` is the pinned 3x exit code."""
 
     code: ExitCode = ExitCode.ERROR
 
@@ -317,7 +317,7 @@ def _validate_chain(ascmhl_dir: Path) -> None:
 
 def load_history(root_path: "str | Path") -> History:
     """
-    Load the ASC-MHL history rooted at `root_path` (the folder the manifests
+    Load the ASC MHL history rooted at `root_path` (the folder the manifests
     describe, parent of `ascmhl/`), including nested child histories.
 
     Raises a HistoryError subclass for the history-integrity failures
@@ -708,7 +708,7 @@ def _completeness_entries(
 
 def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
-    The ASC-MHL verification exit code for a set of per-file entries - a fixed
+    The ASC MHL verification exit code for a set of per-file entries - a fixed
     precedence, pinned for tool interop: hash mismatch / per-file failure 11
     beats unknown-files 21, which beats nothing-verifiable-found 20 (no record
     reached the hash comparison), which beats missing-files 10.
@@ -744,7 +744,7 @@ def verify_ascmhl(
     (the original entry, matching the reference tool - spec 5.6.4's "one of the
     algorithms recorded"), VERIFY_ALL checks every recorded format, and a list
     of format names checks exactly those (an unrecorded one is a hash-not-stored
-    error). `size_only` compares recorded sizes without hashing (ASC-MHL's size
+    error). `size_only` compares recorded sizes without hashing (ASC MHL's size
     attribute is optional, so a record without one is existence-checked, never
     failed); it ignores `selection`.
     `on_progress` receives per-chunk byte counts from the engine's adaptive

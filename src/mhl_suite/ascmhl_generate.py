@@ -1,5 +1,5 @@
 """
-ASC-MHL generation engine and manifest/chain writers.
+ASC MHL generation engine and manifest/chain writers.
 
 One operation serves both `generate` and `verify`: hash every file in scope
 (read-once across all requested formats, concurrency auto-tuned by
@@ -877,7 +877,7 @@ def generate_ascmhl(
     on_total: "Callable[[int], None] | None" = None,
 ) -> GenerateResult:
     """
-    Generate a new generation for (or verify-append) the directory `root` as an ASC-MHL managed data
+    Generate a new generation for (or verify-append) the directory `root` as an ASC MHL managed data
     set: initiate or append one generation per history level, bottom-up, all
     sharing this operation's UTC start timestamp. Never prints, never exits.
 
@@ -972,7 +972,7 @@ def initiate_from_records(
     process: str = "transfer",
 ) -> Path:
     """
-    Initiate an ASC-MHL history for `root` from pre-computed records, reading no
+    Initiate an ASC MHL history for `root` from pre-computed records, reading no
     media: generation 0001 records every file's digests as `original`, and -
     unless `directory_hashes` is off - the directory hashes derived from them,
     with `directories` naming the directories of the scope so empty ones take

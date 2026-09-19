@@ -57,7 +57,7 @@ class Status(StrEnum):
     MISSING = "missing"  # file not found on disk
     MISMATCH = "mismatch"  # a hash or size differs from the manifest
     ERROR = "error"  # any other per-file failure (see ErrorKind)
-    NEW = "new"  # on disk but not recorded (ASC-MHL only)
+    NEW = "new"  # on disk but not recorded (ASC MHL only)
 
 
 class ErrorKind(StrEnum):
@@ -69,7 +69,7 @@ class ErrorKind(StrEnum):
     NO_SIZE = "no-size"  # size-only check requested but no size recorded
     HASH_NOT_STORED = "hash-not-stored"  # requested format(s) absent; detail lists them
     NO_SUPPORTED_HASH = "no-supported-hash"  # nothing recognised recorded at all
-    UNUSABLE_HASH = "unusable-hash"  # entries exist but none may be used (ASC-MHL: not original/verified)
+    UNUSABLE_HASH = "unusable-hash"  # entries exist but none may be used (ASC MHL: not original/verified)
 
 
 @dataclass
@@ -92,7 +92,7 @@ class VerifyEntry:
     the manifest stored a size and the file was stat-able; a difference between
     them is a size mismatch. `size_only`/`existence_only` flag entries whose OK
     was established without any hash (a classic <null> entry, a size-only run,
-    or an ASC-MHL record without the optional size attribute).
+    or an ASC MHL record without the optional size attribute).
 
     For Status.ERROR, `error` categorises the failure and `detail` carries the
     kind-specific text (OS error message, the missing format names, …).
@@ -129,10 +129,10 @@ class VerifyReport:
     `code` is a value from _exit_codes.ExitCode - harmonised across both
     dialects, so a given integer means one thing everywhere. It is derived in
     one place per dialect from the entries (plus manifest-level conditions such
-    as a broken ASC-MHL chain) and mapped to a process exit only in cli/.
+    as a broken ASC MHL chain) and mapped to a process exit only in cli/.
 
     `notices` are manifest-level lines shown regardless of verbosity (e.g.
-    "Verified with size-only checks …", or an ASC-MHL history-integrity
+    "Verified with size-only checks …", or an ASC MHL history-integrity
     message). `size_only_mode` records that the run checked sizes rather than
     hashes, so renderers can distinguish a size-only *run* from a size-only
     *entry* (a classic <null> record inside a hash run).
@@ -290,7 +290,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     `size_only` skips hashing and checks recorded sizes with one stat() per
     entry; `missing_size_is_error` is the one dialect policy knob - classic
     MHL's schema makes <size> mandatory, so its absence in a size-only run is an
-    error, while ASC-MHL's size attribute is optional and its absence means the
+    error, while ASC MHL's size attribute is optional and its absence means the
     file is existence-checked only.
 
     `on_progress`, if given, is called with each chunk's byte count as files are
@@ -299,7 +299,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 
     `resolved`, if given, maps (record path, allow_fallback) to its
     already-known real on-disk path and size (a caller that walked the tree,
-    e.g. ASC-MHL's disk scan) - a hit skips this function's per-record resolve
+    e.g. ASC MHL's disk scan) - a hit skips this function's per-record resolve
     and stat; a None falls back to them, so lookups the walk can't answer
     (case-insensitive spellings) still resolve.
 
@@ -497,7 +497,7 @@ def _ok_line(entry: VerifyEntry, size_only_mode: bool) -> str:
     if entry.existence_only:
         return f"[OK] {entry.path}  (existence-only check - no hash or size stored)"
     if entry.size_only:
-        # actual_size is None when the record stored no size to compare (ASC-MHL's
+        # actual_size is None when the record stored no size to compare (ASC MHL's
         # size attribute is optional): the file's existence was the whole check.
         size = str(entry.actual_size) if entry.actual_size is not None else "not recorded"
         suffix = "" if size_only_mode else " (size-only check - no hash stored)"

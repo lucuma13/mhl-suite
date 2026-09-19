@@ -1,5 +1,5 @@
 """
-ASC-MHL generating: the XML writers and the generate/verify-append engine.
+ASC MHL generating: the XML writers and the generate/verify-append engine.
 
 Spec conformance is asserted structurally (XSD validation of every emitted
 file, element order, action labels per 5.6.4, generation naming per 6.3,

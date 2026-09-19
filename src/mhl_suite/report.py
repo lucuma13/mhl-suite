@@ -241,7 +241,7 @@ def _render_report(
 
     for mr in manifest_results:
         # Manifest header line - show the .mhl path (for classic MHL) or the
-        # asc-mhl directory (for ASC-MHL)
+        # ascmhl directory (for ASC MHL)
         line(f"📄 {mr.manifest_path}")
 
         if mr.manifest_status == "error":

@@ -187,7 +187,7 @@ def seal_context(path: str) -> dict[str, str]:
     the driver generation is part of name provenance, since each ships its
     own Unicode handling).
 
-    Classic seals flatten this into the creatorinfo <log> line; ASC-MHL seals
+    Classic seals flatten this into the creatorinfo <log> line; ASC MHL seals
     record it as a namespaced element in the hashlist <metadata> slot.
     """
     context: dict[str, str] = {}

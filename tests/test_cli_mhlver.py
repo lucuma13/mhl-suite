@@ -40,7 +40,7 @@ _ASCMHL_NAMESPACE = "urn:ASC:MHL:v2.0"
 # e.g. CON.mhl on Windows raises PermissionError / FileNotFoundError.
 _WINDOWS_RESERVED_NAMES = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "LPT1", "LPT2"]
 
-# All vendor example fixtures (classic + ASC-MHL) are deliberately aligned to
+# All vendor example fixtures (classic + ASC MHL) are deliberately aligned to
 # this total so each parser can be checked against the same known value.
 _ALIGNED_FIXTURE_TOTAL_BYTES = 18_004_919_466
 
@@ -49,7 +49,7 @@ _ALIGNED_FIXTURE_TOTAL_BYTES = 18_004_919_466
 # <tool>_<format>.mhl (e.g. shotputpro_ascmhl.mhl).
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
-# Templates for the write_mhl fixture's minimal ASC-MHL 2.0 generation files.
+# Templates for the write_mhl fixture's minimal ASC MHL 2.0 generation files.
 _MHL_TMPL = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">
@@ -66,7 +66,7 @@ _HASH_ENTRY = """\
 
 
 def _write_ascmhl(path: Path, entries: list[dict]) -> None:
-    """Write a minimal ASC-MHL 2.0 generation file to *path*.
+    """Write a minimal ASC MHL 2.0 generation file to *path*.
 
     Each entry dict must have "path", "size", "action", and "digest" keys. Used
     by the Unicode-guard tests that need to craft specific size attributes
@@ -102,7 +102,7 @@ def _pkg_item(manifest):
 
 
 def call_verify(manifest):
-    """Read-only-verify one ASC-MHL history item (the verify_ascmhl path the
+    """Read-only-verify one ASC MHL history item (the verify_ascmhl path the
     wiring tests stub); return its exit code."""
     rc, _mr = discovery.verify_item(_pkg_item(manifest), verbose=False, schema=False, read_only=True)
     return rc
@@ -155,7 +155,7 @@ class FakeConsole:
 @pytest.fixture
 def write_mhl():
     """
-    Factory fixture that writes a minimal ASC-MHL 2.0 generation file.
+    Factory fixture that writes a minimal ASC MHL 2.0 generation file.
 
     Usage::
 
@@ -233,12 +233,12 @@ class TestMhlver:
         assert found == ["a.mhl", "b.MHL", "c.MhL"]
 
     def test_select_mhl_files_dedups_ascmhl(self, tmp_path):
-        """ASC-MHL packages should yield only one manifest per package."""
+        """ASC MHL packages should yield only one manifest per package."""
         # Two packages, each with two ascmhl manifests.
         for pkg in ["pkg1", "pkg2"]:
             ascdir = tmp_path / pkg / "ascmhl"
             ascdir.mkdir(parents=True)
-            # Real v2 header so is_ascmhl_v2() classifies these as ASC-MHL
+            # Real v2 header so is_ascmhl_v2() classifies these as ASC MHL
             # generations to dedup.
             (ascdir / "0001.mhl").write_text('<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"/>')
             (ascdir / "0002.mhl").write_text('<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"/>')
@@ -324,7 +324,7 @@ class TestMhlver:
 
 
 class TestAscMhlTotalBytes:
-    """Unit tests for _ascmhl_total_bytes - byte-weight pre-read for ASC-MHL."""
+    """Unit tests for _ascmhl_total_bytes - byte-weight pre-read for ASC MHL."""
 
     def test_single_generation_sums_all_sizes(self, tmp_path, write_mhl):
         """All path/@size values in a single generation file are summed."""
@@ -417,7 +417,7 @@ class TestAscMhlTotalBytes:
         <directoryhash><path> elements carry no size attribute and must be
         silently ignored.
 
-        ASC-MHL packages produced by transfer tools include <directoryhash>
+        ASC MHL packages produced by transfer tools include <directoryhash>
         blocks alongside <hash> blocks. Their <path> elements have no size
         attribute - only lastmodificationdate and creationdate - so the size
         guard must skip them without raising and without affecting the total.
@@ -484,7 +484,7 @@ class TestAscMhlTotalBytes:
     )
     def test_ascmhl_real_world_single_generation_total(self, tmp_path, load_fixture_mhl, fixture_name):
         """
-        Real-world single-generation ASC-MHL exports (with directory hashes)
+        Real-world single-generation ASC MHL exports (with directory hashes)
         from each vendor sum to the same aligned total.
         """
         ascdir = tmp_path / "ascmhl"
@@ -629,7 +629,7 @@ class TestAscMhlTotalBytes:
 
 class TestAscMhlSizeOnly:
     """
-    The mhlver wiring for size-only ASC-MHL verify (_verify_ascmhl
+    The mhlver wiring for size-only ASC MHL verify (_verify_ascmhl
     size_only=True): the loaded-history integrity gate, the byte-free size
     compare, and how each maps to an exit code + ManifestResult. The size engine
     itself (verify_ascmhl_sizes: matching/missing/mismatch, no-size, renames,
@@ -705,7 +705,7 @@ class TestAscMhlSizeOnly:
 
 class TestAscMhlDispatch:
     """
-    ASC-MHL exit-code translation, schema dispatch, and schema=False routing,
+    ASC MHL exit-code translation, schema dispatch, and schema=False routing,
     all verified in-process via mhl_suite.ascmhl_history.
     """
 
@@ -752,7 +752,7 @@ class TestAscMhlDispatch:
 
     def test_dispatch_table_covers_all_known_codes(self):
         """
-        The ASC-MHL verify dispatch table must cover every verify exit code
+        The ASC MHL verify dispatch table must cover every verify exit code
         ascmhl/errors.py defines, so we never fall through to the 'unexpected
         exit' branch for a documented failure. (127 was the subprocess
         command-not-found code and no longer applies now that verify is
@@ -1709,7 +1709,7 @@ class TestMain:
 # TestSchemaShapedAscMhlFuzz
 # ---------------------------------------------------------------------------
 
-# Adversarial leaf values for the typed fields the ASC-MHL 2.0 schema defines.
+# Adversarial leaf values for the typed fields the ASC MHL 2.0 schema defines.
 # The <path size="…"> attribute is xs:integer (so negatives are schema-legal),
 # and the byte-counting helpers must treat anything non-decimal as "no size".
 _fuzz_text = strategies.text(
@@ -1730,7 +1730,7 @@ _asc_entry = strategies.tuples(_fuzz_text, _fuzz_size_attr, _fuzz_action, _fuzz_
 
 def _build_ascmhl_fuzz(entries) -> bytes:
     """
-    Build a well-formed ASC-MHL 2.0 manifest (correct namespace + structure)
+    Build a well-formed ASC MHL 2.0 manifest (correct namespace + structure)
     with fuzzed <path> text/size and hash action/digest. lxml guarantees
     well-formedness so the fuzzing targets size parsing, not the serializer.
 
@@ -1801,7 +1801,7 @@ class TestSchemaShapedAscMhlFuzz:
 
 class TestSinglePassVerify:
     """
-    Locks the single-pass property: a default (non-verbose) ASC-MHL verify
+    Locks the single-pass property: a default (non-verbose) ASC MHL verify
     hashes the package exactly once. verify_ascmhl is the sole hashing pass now
     (the old code shelled out to ascmhl-debug twice - once -v for the report,
     once plain for the terminal - re-hashing everything), so a regression that

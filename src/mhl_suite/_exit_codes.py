@@ -26,11 +26,11 @@ class ExitCode(IntEnum):
     DIRECTORY_HASH_MISMATCH = 12  # PINNED (ascmhl VerificationDirectoriesFailedException)
     SIZE_MISMATCH = 13  # size differs (size-only mode), distinct from a hash failure
 
-    # --- 2x: file-presence anomalies (ASC-MHL) -------------------------------
+    # --- 2x: file-presence anomalies (ASC MHL) -------------------------------
     SINGLE_FILE_NOT_FOUND = 20  # PINNED (ascmhl SingleFileNotFoundException)
     NEW_FILES = 21  # PINNED (ascmhl NewFilesFoundException): files on disk not in the history
 
-    # --- 3x: history & chain integrity (ASC-MHL) -----------------------------
+    # --- 3x: history & chain integrity (ASC MHL) -----------------------------
     NO_HISTORY = 30  # PINNED (ascmhl NoMHLHistoryException)
     MODIFIED_MANIFEST = 31  # PINNED (ascmhl ModifiedMHLManifestFileException)
     NO_CHAIN = 32  # PINNED (ascmhl NoMHLChainException)

@@ -1,5 +1,5 @@
 """
-ASC-MHL directory hashes: the hash-of-hashes process of spec Appendix G and
+ASC MHL directory hashes: the hash-of-hashes process of spec Appendix G and
 the content/structure hash pair of DirectoryHashType (spec 6.5.2).
 
 A directory's `content` hash digests *what* is stored beneath it and its
@@ -31,20 +31,20 @@ if TYPE_CHECKING:
 
 def decode_digest(fmt: str, digest: str) -> bytes:
     """
-    The byte representation of an ASC-MHL digest string per Appendix D:
+    The byte representation of an ASC MHL digest string per Appendix D:
     hex-decoded for md5/sha1/xxh*, base-58-decoded (64 SHA-512 bytes) for C4.
     Raises ValueError for an unknown format or malformed digest.
     """
     algo = ASC_FORMATS.get(fmt)
     if algo is None:
-        raise ValueError(f"Unsupported ASC-MHL hash format: {fmt}")
+        raise ValueError(f"Unsupported ASC MHL hash format: {fmt}")
     if algo.hex_encoded:
         return bytes.fromhex(digest)
     return C4Hasher.decode(digest)
 
 
 def hash_data(fmt: str, data: bytes) -> str:
-    """One-shot digest of `data` in ASC-MHL format `fmt`."""
+    """One-shot digest of `data` in ASC MHL format `fmt`."""
     hasher = ASC_FORMATS[fmt].factory()
     hasher.update(data)
     return hasher.hexdigest()

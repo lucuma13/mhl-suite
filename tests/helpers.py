@@ -24,7 +24,7 @@ from mhl_suite.refactor import checksum_algorithm
 
 def make_package(root, files, hash_format="xxh64"):
     """
-    Create *files* (rel path -> bytes) under *root* and seal an ASC-MHL package.
+    Create *files* (rel path -> bytes) under *root* and seal an ASC MHL package.
 
     `create` runs with its default directory hashes, so the resulting package
     carries both file and directory hash entries - the latter is what the `-dh`
@@ -99,7 +99,7 @@ def asc_hash_record(
     previous_path: str | None = None,
     fmt: str = "xxh64",
 ) -> str:
-    """One ASC-MHL <hash> block as XML text; action=None omits the attribute."""
+    """One ASC MHL <hash> block as XML text; action=None omits the attribute."""
     size_attr = f' size="{size}"' if size is not None else ""
     action_attr = f' action="{action}"' if action is not None else ""
     previous = f"\n   <previousPath>{previous_path}</previousPath>" if previous_path is not None else ""
@@ -111,7 +111,7 @@ def asc_hash_record(
 
 def make_asc_package(root: Path, generations: list[list[str]], ignore_patterns: list[str] | None = None) -> Path:
     """
-    Hand-write an ASC-MHL history (oldest generation first, each a list of
+    Hand-write an ASC MHL history (oldest generation first, each a list of
     asc_hash_record blocks) with a valid chain file - for spec-conformance
     cases no sealer here can produce (e.g. rename records labeled `verified`
     per spec 5.6.4, or entries missing the action attribute). Data files must

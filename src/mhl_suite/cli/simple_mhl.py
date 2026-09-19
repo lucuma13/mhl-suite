@@ -50,7 +50,7 @@ def _validate_mhl_path(mhl_file: str) -> None:
     Validate that `mhl_file` is a readable MHL file path, exiting with a
     structured error message if not. Covers: path does not exist (with a
     Unicode-normalization "did you mean" hint), path is a directory (with a
-    specific hint for ASC-MHL v2 packages), path lacks a .mhl extension.
+    specific hint for ASC MHL v2 packages), path lacks a .mhl extension.
     """
     if not os.path.exists(mhl_file):
         msg = f"Error: '{mhl_file}' not found\n"
@@ -63,9 +63,9 @@ def _validate_mhl_path(mhl_file: str) -> None:
     if os.path.isdir(mhl_file):
         if os.path.basename(os.path.normpath(mhl_file)) == "ascmhl":
             sys.stderr.write(
-                f"Error: '{mhl_file}' is an ASC-MHL v2 package directory.\n"
+                f"Error: '{mhl_file}' is an ASC MHL v2 package directory.\n"
                 "  simple-mhl only handles classic MHL files. "
-                "You may want to use mhlver to verify this ASC-MHL.\n"
+                "You may want to use mhlver to verify this ASC MHL.\n"
             )
         else:
             sys.stderr.write(
@@ -83,15 +83,15 @@ def _validate_mhl_path(mhl_file: str) -> None:
 
 def _reject_ascmhl_v2(mhl_file: str) -> None:
     """
-    Reject an ASC-MHL v2 manifest handed to simple-mhl, redirecting the
+    Reject an ASC MHL v2 manifest handed to simple-mhl, redirecting the
     operator to mhlver. Malformed XML is left to verify_classic (which maps it
     to exit 40), so is_ascmhl_v2 swallows parse errors and returns False here.
     """
     if is_ascmhl_v2(mhl_file):
         sys.stderr.write(
-            f"Error: '{mhl_file}' is an ASC-MHL v2 manifest.\n"
+            f"Error: '{mhl_file}' is an ASC MHL v2 manifest.\n"
             "  simple-mhl only handles classic MHL files. "
-            "You may want to use mhlver to verify this ASC-MHL.\n"
+            "You may want to use mhlver to verify this ASC MHL.\n"
         )
         sys.exit(ExitCode.ERROR)
 
@@ -108,7 +108,7 @@ def verify(
     Verify a classic MHL manifest and present the result on the terminal.
 
     Thin wrapper over classic_verify.verify_classic: validates the path,
-    rejects ASC-MHL v2, runs the engine, prints the rendered [OK]/[ERROR]
+    rejects ASC MHL v2, runs the engine, prints the rendered [OK]/[ERROR]
     lines, then exits on the report's code.
 
     Exit codes (see _exit_codes.ExitCode): 0 clean, 1 not an MHL file, 2 bad

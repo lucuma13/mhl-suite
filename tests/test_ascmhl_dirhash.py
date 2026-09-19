@@ -1,5 +1,5 @@
 """
-ASC-MHL directory hashes (spec 6.5.2 + Appendix G).
+ASC MHL directory hashes (spec 6.5.2 + Appendix G).
 
 The hand-derived md5 vectors pin our implementation to the specification text
 itself; the reference-library comparisons then pin byte-level interop for
@@ -44,7 +44,7 @@ class TestDecodeDigest:
         assert decode_digest("c4", hasher.hexdigest()) == hashlib.sha512(b"aa").digest()
 
     def test_rejects_unknown_format_and_malformed_values(self):
-        with pytest.raises(ValueError, match="Unsupported ASC-MHL hash format"):
+        with pytest.raises(ValueError, match="Unsupported ASC MHL hash format"):
             decode_digest("xxh32", "0" * 8)  # classic-only format, not ASC-representable
         with pytest.raises(ValueError, match="non-hexadecimal"):
             decode_digest("md5", "zz")

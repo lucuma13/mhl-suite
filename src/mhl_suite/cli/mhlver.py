@@ -3,7 +3,7 @@
 mhlver - one MHL tool to verify them all (CLI).
 
 The mhlver command-line interface: walk a path, verify every MHL manifest under
-it (classic and ASC-MHL alike), and report. The cross-dialect verification
+it (classic and ASC MHL alike), and report. The cross-dialect verification
 engine lives in mhl_suite.discovery (the print-free orchestrator); this module
 is the terminal front end - argument parsing, the rich progress bar, colour
 output, and the report file. It drives discovery.verify_item per manifest and
@@ -328,7 +328,7 @@ def _main() -> None:
         "--read-only",
         action="store_true",
         help=(
-            "verify without appending a generation to ASC-MHL histories\n"
+            "verify without appending a generation to ASC MHL histories\n"
             "(safe for locked/WORM media; does not update the chain of custody)"
         ),
     )
@@ -453,7 +453,7 @@ def _verify_with_progress(
             # already thread-safe.
             advanced_box: list[int] = [0]
             advance_lock = threading.Lock()
-            # The recorded-bytes weight can undercount when the ASC-MHL append
+            # The recorded-bytes weight can undercount when the ASC MHL append
             # path hashes new files; if it reports its true byte total we adopt
             # it so the bar paces to 100% instead of running past. Fires once,
             # on this thread, before any on_bytes.
@@ -543,7 +543,7 @@ def _run(
         # Byte weights for an accurate ETA come from the items' own parsed
         # manifests (XML parse only, no hashing). Classic MHL requires a <size>
         # on every entry (MediaHashList_v1_1.xsd), so a zero weight there means
-        # a genuinely malformed manifest. ASC-MHL's size is an optional
+        # a genuinely malformed manifest. ASC MHL's size is an optional
         # path/@size attribute (ASCMHL.xsd), so a low/zero weight can be
         # legitimate - never an error, just a less precise ETA. Verify, not the
         # weight, is the source of truth; the weight only paces the bar.

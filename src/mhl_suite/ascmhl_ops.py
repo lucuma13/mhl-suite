@@ -1,5 +1,5 @@
 """
-ASC-MHL operations beyond generation: diff, rename, flatten.
+ASC MHL operations beyond generation: diff, rename, flatten.
 
 Diff (spec 5.6.3) compares a history's recorded set against the file system
 without hashing anything: files on disk but never recorded are unknown, files

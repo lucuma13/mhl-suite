@@ -2,7 +2,7 @@
 """
 advanced-mhl - native tool for generating and verifying ASC MHL histories.
 
-This module is the command-line interface, and the only place in the ASC-MHL
+This module is the command-line interface, and the only place in the ASC MHL
 path that writes to the terminal or exits the process: the engines
 (ascmhl_generate, ascmhl_ops, ascmhl_history) return structured results or raise
 typed errors, and this module renders them (via the shared renderer in

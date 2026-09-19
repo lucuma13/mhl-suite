@@ -1,5 +1,5 @@
 """
-ASC-MHL diff / rename / flatten.
+ASC MHL diff / rename / flatten.
 
 Diff never hashes (spec 5.6.3); rename records previousPath in one new
 generation of the closest enclosing history (spec 5.6.6 + 5.3.2); flatten

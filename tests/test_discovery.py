@@ -2,7 +2,7 @@
 Discovery and the cross-dialect orchestrator (mhl_suite.discovery).
 
 This is where "both dialects verify in-process" actually happens: discover
-every manifest under a tree once into typed items (ASC-MHL generations
+every manifest under a tree once into typed items (ASC MHL generations
 deduplicated to one package item) and route each to the right dialect engine.
 The mhlver CLI owns aggregation and is tested separately; the shared renderer
 lives in test_verify. Here we pin discovery filtering, generation dedup,
@@ -22,8 +22,8 @@ from mhl_suite.verify import VerifyReport
 
 from .helpers import make_mhl_with_size, make_package, make_tree
 
-# Minimal ASC-MHL v2 manifest body - enough for is_ascmhl_v2()'s header check
-# (namespace + version) to classify a file as ASC-MHL during selection. Dedup
+# Minimal ASC MHL v2 manifest body - enough for is_ascmhl_v2()'s header check
+# (namespace + version) to classify a file as ASC MHL during selection. Dedup
 # groups generations by their `ascmhl/` package only when the header says v2.
 _V2_MHL = b'<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"/>'
 
@@ -250,7 +250,7 @@ class TestDiscoverInvariants:
     )
     @settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
     def test_latest_generation_is_always_selected(self, pkg_names, gen_counts):
-        """discover() must represent each ASC-MHL package by its
+        """discover() must represent each ASC MHL package by its
         lexicographically largest filename (i.e. the latest generation)."""
         counts = (gen_counts + [1] * len(pkg_names))[: len(pkg_names)]
 
