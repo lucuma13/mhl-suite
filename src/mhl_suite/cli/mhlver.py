@@ -309,12 +309,7 @@ def main() -> None:
 def _main() -> None:
     parser = argparse.ArgumentParser(
         prog="mhlver",
-        description=(
-            "One tool to verify them all: find and verify MHL files or directories.\n"
-            "Verifying an ASC MHL History appends a new generation recording the\n"
-            "results (ASC MHL spec 5.6.4); use -R to check without writing anything.\n"
-            "Classic MHL verification never writes."
-        ),
+        description="One tool to verify them all: find and verify MHL files or directories.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(

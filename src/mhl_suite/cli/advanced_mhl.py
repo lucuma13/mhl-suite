@@ -153,9 +153,18 @@ def check(
     verbose: bool,
 ) -> None:
     """
-    Verify a managed data set read-only: check recorded hashes (or recorded
-    sizes with --size-only) and write nothing. Use `generate` to record the
-    verification as a new generation (spec 5.6.4).
+    Verify data but read-only rather than writing a new generation on disk:
+    check recorded hashes (or recorded sizes with --size-only).
+
+    Spec 5.6.4 requires a History Verify to append a generation recording the
+    results, so read-only checking is as a composition of two spec operations:
+    flatten the history (5.6.7) into a standalone manifest, then verify that
+    manifest (5.6.4), which carries no append duty because it is not a
+    verification "using a history". The flatten happens in-memory to avoid
+    writing on disk when dealing with locked, WORM or archived media - a
+    manifest verify reads the same consolidated view `flatten` writes out, and
+    verify_ascmhl resolves it. Use `generate` to record the verification as a
+    new generation.
     """
     if not os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
         sys.exit(_fail(NoHistoryError(os.path.abspath(path))))
@@ -321,19 +330,19 @@ def _main() -> None:
         "--verbose",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="enable verbose output (accepted before or after the subcommand)",
+        help="display detailed logs",
     )
 
     parser = argparse.ArgumentParser(
         prog="advanced-mhl",
-        description="Native tool for generating and verifying ASC MHL histories (ASC MHL spec v1.0)",
+        description="Modern tool for generating and verifying ASC MHL",
         parents=[global_opts],
     )
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     generate_p = subparsers.add_parser(
-        "generate", help="generate a generation (create or extend an ASC MHL history)", parents=[global_opts]
+        "generate", help="verify data and write a new ASC MHL history generation", parents=[global_opts]
     )
     generate_p.add_argument("path", help="directory to generate a generation for")
     _add_generate_options(generate_p)
@@ -348,7 +357,7 @@ def _main() -> None:
     )
 
     check_p = subparsers.add_parser(
-        "check", help="verify a managed data set read-only (writes nothing)", parents=[global_opts]
+        "check", help="verify data without writing on disk (uses 'flatten' in-memory)", parents=[global_opts]
     )
     check_p.add_argument("path", help="directory carrying an ascmhl history")
     check_p.add_argument(
@@ -376,19 +385,19 @@ def _main() -> None:
         )
     )
 
-    diff_p = subparsers.add_parser("diff", help="report unknown and missing files (no hashing)", parents=[global_opts])
+    diff_p = subparsers.add_parser("diff", help="report unknown and missing files", parents=[global_opts])
     diff_p.add_argument("path", help="directory carrying an ascmhl history")
     diff_p.set_defaults(func=lambda a: diff(a.path, a.verbose))
 
     rename_p = subparsers.add_parser(
-        "rename", help="rename a file or directory, recording previousPath", parents=[global_opts]
+        "rename", help="rename a file or directory (record previous path)", parents=[global_opts]
     )
     rename_p.add_argument("old", help="current path")
     rename_p.add_argument("new", help="new path")
     rename_p.set_defaults(func=lambda a: rename(a.old, a.new, a.verbose))
 
     flatten_p = subparsers.add_parser(
-        "flatten", help="consolidate a history into a packing-list manifest", parents=[global_opts]
+        "flatten", help="consolidate an ASC MHL history into a packing-list manifest", parents=[global_opts]
     )
     flatten_p.add_argument("path", help="directory carrying an ascmhl history")
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
@@ -396,7 +405,7 @@ def _main() -> None:
 
     refactor_p = subparsers.add_parser(
         "refactor",
-        help="initiate a history from a transfer report",
+        help="refactor a transfer report into an ASC MHL history",
         parents=[global_opts],
     )
     refactor_p.add_argument(
@@ -414,7 +423,7 @@ def _main() -> None:
     refactor_p.set_defaults(func=lambda a: refactor(a.report, a.directory_hashes, a.verbose))
 
     xsd_p = subparsers.add_parser(
-        "xsd-schema-check", help="validate against the ASC MHL XML Schema", parents=[global_opts]
+        "xsd-schema-check", help="validate against the XML Schema Definition", parents=[global_opts]
     )
     xsd_p.add_argument("path", help="path to a .mhl manifest or ascmhl_chain/collection .xml")
     xsd_p.set_defaults(func=lambda a: validate_schema(a.path))

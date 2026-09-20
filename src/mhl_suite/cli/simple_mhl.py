@@ -351,18 +351,17 @@ def _main() -> None:
             sys.argv = [sys.argv[0], "refactor", *_raw]
         # Anything else falls through to argparse's normal "invalid choice".
 
-    # -v / --verbose is a global flag: sharing it through a parent parser lets
-    # it appear either before or after the subcommand. default=SUPPRESS is
-    # essential: without it the subparser's own default would clobber a True
-    # set by the top-level parser; with SUPPRESS the attribute is only written
-    # when -v is actually present, so whichever parser sees it wins.
+    # -v / --verbose is a global flag. default=SUPPRESS is essential: without it
+    # the subparser's own default would clobber a True set by the top-level
+    # parser; with SUPPRESS the attribute is only written when -v is actually
+    # present, so whichever parser sees it wins.
     global_opts = argparse.ArgumentParser(add_help=False)
     global_opts.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="enable verbose output (accepted before or after the subcommand)",
+        help="display detailed logs",
     )
 
     parser = argparse.ArgumentParser(
@@ -432,7 +431,7 @@ def _main() -> None:
 
     refactor_p = subparsers.add_parser(
         "refactor",
-        help="write an MHL from a transfer report",
+        help="refactor a transfer report into an MHL",
         parents=[global_opts],
     )
     refactor_p.add_argument(
@@ -452,7 +451,7 @@ def _main() -> None:
 
     xsd_p = subparsers.add_parser(
         "xsd-schema-check",
-        help="validate against XML Schema Definition",
+        help="validate against the XML Schema Definition",
         parents=[global_opts],
     )
     xsd_p.add_argument("path", help="path to MHL file")
