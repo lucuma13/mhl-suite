@@ -33,7 +33,7 @@ from mhl_suite.ascmhl_generate import (
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
 
-from .helpers import make_tree
+from .helpers import make_asc_package, make_tree
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):
@@ -307,6 +307,55 @@ class TestSealAppend:
         record = find(etree.parse(str(manifest_of(result, root))), "{*}hashes/{*}hash")
         labelled = {c.tag.rpartition("}")[2]: c.get("action") for c in record if c.get("action")}
         assert labelled == {"md5": "verified", "xxh64": "verified"}
+
+    def test_recorded_requested_format_verifies_alone(self, tmp_path):
+        # gen 1 xxh64, gen 2 adds md5. A third md5 generate has a recorded md5
+        # to compare against, so xxh64 is neither computed nor recorded: the
+        # comparison is md5's and gen 3 carries md5 only.
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        generate(root, algorithms=("xxh64",))
+        generate(root, algorithms=("md5",))
+        result = generate(root, algorithms=("md5",))
+
+        assert result.report.code == 0
+        (entry,) = result.report.entries
+        assert [c.tag for c in entry.hashes] == ["md5"]
+        record = find(etree.parse(str(manifest_of(result, root))), "{*}hashes/{*}hash")
+        labelled = {c.tag.rpartition("}")[2]: c.get("action") for c in record if c.get("action")}
+        assert labelled == {"md5": "verified"}
+
+    def test_every_recorded_format_is_compared_and_labeled_on_its_own(self, tmp_path):
+        # A history whose recorded md5 is wrong while its xxh64 is right (the
+        # file is intact). Requesting both compares both: xxh64 verifies, md5
+        # fails, and the file fails - a wrong record is never papered over by a
+        # verdict borrowed from another format.
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        make_asc_package(
+            root,
+            [
+                [
+                    "  <hash>\n"
+                    '   <path size="1">a.txt</path>\n'
+                    f'   <md5 action="original">{"0" * 32}</md5>\n'
+                    '   <xxh64 action="original">5c80c09683041123</xxh64>\n'
+                    "  </hash>"
+                ]
+            ],
+        )
+        # the hand-written gen 1 is not schema-valid, so only our manifest is checked
+        result = generate_ascmhl(root, GenerateOptions(algorithms=("md5", "xxh64")))
+
+        assert result.report.code == 11
+        (entry,) = result.report.entries
+        assert entry.status == Status.MISMATCH
+        assert {c.tag: c.ok for c in entry.hashes} == {"md5": False, "xxh64": True}
+        manifest = manifest_of(result, root)
+        assert ascmhl_schema_report(str(manifest))[0] == 0
+        record = find(etree.parse(str(manifest)), "{*}hashes/{*}hash")
+        labelled = {c.tag.rpartition("}")[2]: c.get("action") for c in record if c.get("action")}
+        assert labelled == {"md5": "failed", "xxh64": "verified"}
 
     def test_ignore_patterns_grow_and_apply_from_the_record(self, tmp_path):
         root = tmp_path / "card"

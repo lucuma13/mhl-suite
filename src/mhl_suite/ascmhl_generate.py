@@ -543,7 +543,16 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
         item.recorded = recorded_by_path.get(item.rel)
         if item.recorded is None:
             item.recorded = recorded_by_identity.get(unicodedata.normalize("NFC", item.rel))
-        extra = () if item.recorded is None or item.recorded.original is None else (item.recorded.original[0],)
+        # A recorded file must be verified against a recorded digest. When none
+        # of the requested formats is recorded for it, the original's format has
+        # computed as well to be compared.
+        known, extra = item.recorded, ()
+        if (
+            known is not None
+            and known.original is not None
+            and not any(fmt in options.algorithms for fmt, _digest in known.usable)
+        ):
+            extra = (known.original[0],)
         item.formats = list(dict.fromkeys([*options.algorithms, *extra]))
 
     children = [
@@ -630,10 +639,12 @@ def _file_dates(stat_result: os.stat_result) -> "tuple[str | None, str]":
 
 def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[FileEntryOut]":
     """
-    Reduce a level's on-disk files to manifest records and report entries:
-    unrecorded files record `original` hashes, recorded files are verified
-    against their original-generation hash and record every computed format as
-    `verified` or `failed` (spec 5.6.4/6.5.1).
+    Reduce a level's on-disk files to manifest records and report entries.
+    Unrecorded files record `original` hashes. A recorded file is verified
+    against every computed format the history holds a usable digest for; a
+    computed format with no recorded digest takes the file's verdict, since it
+    was computed from the bytes that verdict describes (spec 5.6.4/6.5.1). Any
+    failed comparison fails the file.
     """
     out: list[FileEntryOut] = []
     for item in level.files:
@@ -652,19 +663,28 @@ def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[FileEntry
                 )
             )
             continue
+        actions: dict[str, str] = {}
         if recorded is None or original is None:
-            action = "original"
+            verdict = "original"
             entries.append(VerifyEntry(path=scope_path, status=Status.NEW, actual_size=item.stat.st_size))
         else:
-            fmt, expected = original
-            check = asc_check(fmt, expected)
-            matched = check is not None and check.matches(item.digests[fmt])
-            action = "verified" if matched else "failed"
+            expected_by_format = dict(recorded.usable)
+            comparisons = []
+            for fmt in item.formats:
+                expected = expected_by_format.get(fmt)
+                if expected is None:
+                    continue
+                check = asc_check(fmt, expected)
+                ok = check is not None and check.matches(item.digests[fmt])
+                comparisons.append(HashComparison(tag=fmt, expected=expected, computed=item.digests[fmt], ok=ok))
+                actions[fmt] = "verified" if ok else "failed"
+            matched = all(c.ok for c in comparisons)
+            verdict = "verified" if matched else "failed"
             entries.append(
                 VerifyEntry(
                     path=scope_path,
                     status=Status.OK if matched else Status.MISMATCH,
-                    hashes=[HashComparison(tag=fmt, expected=expected, computed=item.digests[fmt], ok=matched)],
+                    hashes=comparisons,
                     recorded_size=recorded.size,
                     actual_size=item.stat.st_size,
                 )
@@ -673,7 +693,10 @@ def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[FileEntry
         out.append(
             FileEntryOut(
                 path=item.rel,
-                entries=[HashEntryOut(fmt, item.digests[fmt], action, item.hashdate) for fmt in item.formats],
+                entries=[
+                    HashEntryOut(fmt, item.digests[fmt], actions.get(fmt, verdict), item.hashdate)
+                    for fmt in item.formats
+                ],
                 size=item.stat.st_size,
                 creation_date=item.created or created,
                 last_modification_date=item.modified or modified,
