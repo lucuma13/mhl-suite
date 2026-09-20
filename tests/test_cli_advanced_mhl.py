@@ -160,6 +160,16 @@ class TestRename:
         assert (root / "b.txt").exists()
         assert generation_count(root) == 2
 
+    def test_rename_aborts_and_writes_nothing_on_mismatch(self, ascmhl_cli, tmp_path):
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
+        (root / "a.txt").write_bytes(b"tampered")
+        rc, out, _ = ascmhl_cli(["rename", "-v", root / "a.txt", root / "b.txt"])
+        assert rc == 11
+        assert "rename aborted" in out
+        assert "Created new generation:" not in out
+        assert not (root / "b.txt").exists()
+        assert generation_count(root) == 1
+
     def test_rename_outside_history_is_exit_30(self, ascmhl_cli, tmp_path):
         (tmp_path / "a.txt").write_bytes(b"x")
         rc, _, err = ascmhl_cli(["rename", tmp_path / "a.txt", tmp_path / "b.txt"])

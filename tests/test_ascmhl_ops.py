@@ -78,6 +78,7 @@ class TestRenameFile:
         manifest, report = rename_ascmhl(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
 
         assert report.code == 0
+        assert manifest is not None
         assert not (root / "Clips" / "a.mov").exists()
         assert (root / "Clips" / "b.mov").exists()
         text = manifest.read_text()
@@ -100,13 +101,27 @@ class TestRenameFile:
         result = CliRunner().invoke(commands.verify, [str(root)])
         assert result.exit_code == 0, result.output
 
-    def test_tampered_file_records_failed_and_reports_11(self, tmp_path):
+    def test_tampered_file_aborts_the_rename_and_reports_11(self, tmp_path):
         root = generated_tree(tmp_path, {"a.mov": b"aa"})
         (root / "a.mov").write_bytes(b"XX")
+        generations = len(list((root / "ascmhl").glob("*.mhl")))
         manifest, report = rename_ascmhl(root / "a.mov", root / "b.mov")
+
         assert report.code == 11
-        assert 'action="failed"' in manifest.read_text()
-        assert "<previousPath>a.mov</previousPath>" in manifest.read_text()
+        assert manifest is None
+        assert (root / "a.mov").exists()  # nothing moved
+        assert not (root / "b.mov").exists()
+        assert len(list((root / "ascmhl").glob("*.mhl"))) == generations  # nothing written
+
+    def test_directory_rename_aborts_whole_move_on_one_tampered_file(self, tmp_path):
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
+        (root / "Clips" / "b.mov").write_bytes(b"XX")
+        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+
+        assert report.code == 11
+        assert manifest is None
+        assert (root / "Clips" / "a.mov").exists()
+        assert not (root / "Footage").exists()
 
     def test_rename_updates_only_the_closest_history(self, tmp_path):
         base = tmp_path / "day"
@@ -128,6 +143,7 @@ class TestRenameDirectory:
         manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
 
         assert report.code == 0
+        assert manifest is not None
         text = manifest.read_text()
         dirhash = re.search(r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", text, re.DOTALL)
         assert dirhash is not None

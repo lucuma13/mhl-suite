@@ -3,13 +3,14 @@ ASC MHL operations beyond generation: diff, rename, flatten.
 
 Diff (spec 5.6.3) compares a history's recorded set against the file system
 without hashing anything: files on disk but never recorded are unknown, files
-recorded but absent are missing. Rename (spec 5.6.6) renames a file or
-directory on disk and appends one generation - to the *closest* enclosing
-history only (spec 5.3.2; nested updates never propagate upward) - recording
-the former name in previousPath. Flatten (spec 5.6.7) consolidates a history,
-nested histories included, into one standalone "packing list" manifest plus
-an ascmhl_collection.xml entry (spec 5.5), copying the earliest usable hash
-per (file, format) with its action preserved and skipping `failed` entries.
+recorded but absent are missing. Rename (spec 5.6.6) verifies a file or
+directory against its recorded hashes, moves it on disk, and appends one
+generation - to the closest enclosing history only (spec 5.3.2; nested updates
+never propagate upward) - recording the former name in previousPath. Flatten (spec 5.6.7)
+consolidates a history, nested histories included, into one standalone "packing
+list" manifest plus an ascmhl_collection.xml entry (spec 5.5), copying the
+earliest usable hash per (file, format) with its action preserved and skipping
+`failed` entries.
 
 All manifest/collection output goes through the writers in
 mhl_suite.ascmhl_generate; loading and record resolution reuse
@@ -183,10 +184,11 @@ def _rehashed_file_entry(
     entries: "list[VerifyEntry]",
 ) -> "FileEntryOut | None":
     """
-    Rehash one renamed file against its recorded hash (looked up under its
-    former name) and build the record carrying previousPath - the spec 6.5
-    rename shape: the digest re-verified, labeled verified or failed. An
-    unrecorded file yields None (there is no record to carry forward).
+    Verify one file against its recorded hash and build the record carrying
+    previousPath. The file is read at `old_rel`, since the move has not happened
+    yet, and recorded under `new_rel`. The report entry names the old path - the
+    only one that exists when a mismatch aborts the rename. An unrecorded file
+    yields None (there is no record to carry forward).
     """
     resolved = resolve_hashes(history, old_rel)
     if resolved is None:
@@ -195,19 +197,19 @@ def _rehashed_file_entry(
     if original is None:
         return None
     fmt, expected = original
-    computed = hashing.get_hashes(os.fspath(root / new_rel), [ASC_FORMATS[fmt].factory])[0]
+    computed = hashing.get_hashes(os.fspath(root / old_rel), [ASC_FORMATS[fmt].factory])[0]
     hashdate = _iso(datetime.now(UTC))
     check = asc_check(fmt, expected)
     matched = check is not None and check.matches(computed)
     entries.append(
         VerifyEntry(
-            path=new_rel,
+            path=old_rel,
             status=Status.OK if matched else Status.MISMATCH,
             hashes=[HashComparison(tag=fmt, expected=expected, computed=computed, ok=matched)],
             recorded_size=record.size,
         )
     )
-    stat_result = (root / new_rel).stat()
+    stat_result = (root / old_rel).stat()
     birthtime = getattr(stat_result, "st_birthtime", None)
     return FileEntryOut(
         path=new_rel,
@@ -238,20 +240,20 @@ def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "DirEntry
     )
 
 
-def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path, VerifyReport]":
+def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path | None, VerifyReport]":
     """
     Rename `old_path` to `new_path` on disk and record the rename in a new
     generation of the closest enclosing ASC MHL history (spec 5.6.6/5.3.2).
-    Returns (manifest written, report of the re-verification performed).
+    Returns (manifest written, report of the verification performed), with the
+    manifest None when the rename was aborted.
 
     A renamed file is rehashed in its recorded format and recorded with
-    previousPath, labeled verified/failed. For a renamed directory, its
-    directoryhash values are copied (see _copied_dir_entry) and every
-    recorded file beneath it is rehashed and recorded under its new path
-    with previousPath, so rename resolution (spec 5.3.3) keeps working for
-    the directory's contents. Only files the history itself records are
-    touched - a nested history inside the renamed directory needs no update,
-    since its records are relative to its own root.
+    previousPath. For a renamed directory, its directoryhash values are copied
+    (see _copied_dir_entry) and every recorded file beneath it is rehashed and
+    recorded under its new path with previousPath, so rename resolution (spec
+    5.3.3) keeps working for the directory's contents. Only files the history
+    itself records are touched - a nested history inside the renamed directory
+    needs no update, since its records are relative to its own root.
     """
     old = Path(os.path.abspath(os.fspath(old_path)))
     new = Path(os.path.abspath(os.fspath(new_path)))
@@ -272,8 +274,6 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     if not moved:
         raise AscmhlGenerateError(f"Error: '{old_rel}' is not recorded in the ASC MHL history at {history_root}")
 
-    os.rename(old, new)
-
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []
     files: list[FileEntryOut] = []
@@ -293,6 +293,15 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
         if copied is not None:
             directories.append(copied)
 
+    if any(e.status == Status.MISMATCH for e in entries):
+        return None, VerifyReport(
+            entries=entries,
+            code=ExitCode.HASH_MISMATCH,
+            notices=["[ERROR] rename aborted: verification failed, nothing was renamed"],
+        )
+
+    os.rename(old, new)
+
     manifest = ManifestOut(
         creation_date=_iso(op_start),
         process="in-place",
@@ -302,8 +311,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
         seal_context=seal_context(os.fspath(history_root)),
     )
     manifest_path = _append_generation(history, manifest, op_start)
-    code = ExitCode.HASH_MISMATCH if any(e.status == Status.MISMATCH for e in entries) else ExitCode.OK
-    return manifest_path, VerifyReport(entries=entries, code=code)
+    return manifest_path, VerifyReport(entries=entries, code=ExitCode.OK)
 
 
 def _append_generation(history: History, manifest: ManifestOut, op_start: datetime) -> Path:

@@ -181,13 +181,17 @@ def diff(path: str, verbose: bool) -> None:
 
 
 def rename(old: str, new: str, verbose: bool) -> None:
-    """Rename a file/directory and record previousPath in a new generation."""
+    """
+    Rename a file/directory and record previousPath in a new generation. The
+    file is verified against its recorded hash first: a mismatch aborts the
+    rename.
+    """
     try:
         manifest, report = rename_ascmhl(old, new)
     except (AscmhlGenerateError, HistoryError) as e:
         sys.exit(_fail(e))
     _print_report(report, verbose)
-    if verbose:
+    if verbose and manifest is not None:
         print(f"Created new generation: {manifest}")
     sys.exit(int(report.code))
 
@@ -390,7 +394,7 @@ def _main() -> None:
     diff_p.set_defaults(func=lambda a: diff(a.path, a.verbose))
 
     rename_p = subparsers.add_parser(
-        "rename", help="rename a file or directory (record previous path)", parents=[global_opts]
+        "rename", help="rename a file or directory (after verifying it)", parents=[global_opts]
     )
     rename_p.add_argument("old", help="current path")
     rename_p.add_argument("new", help="new path")
