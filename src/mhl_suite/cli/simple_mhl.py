@@ -320,6 +320,9 @@ def combine_verify_algorithms(
     return tags
 
 
+_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
+
+
 def main() -> None:
     """Console-script entry point: the CLI body runs inside the PyPI update check."""
     run_with_update_check("mhl-suite", __version__, _main)
@@ -333,22 +336,21 @@ def _main() -> None:
     #
     #   simple-mhl <directory>   →  simple-mhl seal <directory>
     #   simple-mhl <file>.mhl    →  simple-mhl verify <file>.mhl
-    #   simple-mhl <report>      →  simple-mhl refactor <report>
     #
     # This is done by rewriting sys.argv before argparse sees it, so all
     # normal validation (choices=, required=, etc.) still applies. We only
-    # rewrite when the first token after the program name is not already a
-    # recognised subcommand or flag, keeping full backwards-compatibility.
+    # rewrite when the first token after the program name (and any leading
+    # global flags, so `simple-mhl -v <dir>` works like `simple-mhl <dir> -v`)
+    # is not already a recognised subcommand or flag.
     _SUBCOMMANDS = {"seal", "verify", "refactor", "xsd-schema-check"}
     _raw = sys.argv[1:]
-    if _raw and _raw[0] not in _SUBCOMMANDS and not _raw[0].startswith("-"):
-        _candidate = _raw[0]
+    _at = next((i for i, t in enumerate(_raw) if t not in _GLOBAL_FLAGS), len(_raw))
+    if _at < len(_raw) and _raw[_at] not in _SUBCOMMANDS and not _raw[_at].startswith("-"):
+        _candidate = _raw[_at]
         if os.path.isdir(_candidate):
-            sys.argv = [sys.argv[0], "seal", *_raw]
+            sys.argv[_at + 1 : _at + 1] = ["seal"]
         elif _candidate.lower().endswith(".mhl"):
-            sys.argv = [sys.argv[0], "verify", *_raw]
-        elif _candidate.lower().endswith((".csv", ".txt")):
-            sys.argv = [sys.argv[0], "refactor", *_raw]
+            sys.argv[_at + 1 : _at + 1] = ["verify"]
         # Anything else falls through to argparse's normal "invalid choice".
 
     # -v / --verbose is a global flag. default=SUPPRESS is essential: without it

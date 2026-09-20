@@ -117,12 +117,6 @@ class TestRefactorContract:
         provenance = tool.provenance(tool.manifests(dest)[0])
         assert "reports job.txt and job.csv; lastmodificationdate from the report; " in provenance
 
-    def test_bare_pair_dispatches_to_refactor(self, tool, tmp_path):
-        (dest,), txt = report_job(tmp_path, fmt=("shotput", "txt"))
-        _, csv = report_job(tmp_path, fmt=("shotput", "csv"))
-        assert tool.run([txt, csv])[0] == 0
-        assert len(tool.manifests(dest)) == 1
-
     def test_no_media_is_read(self, tool, tmp_path, monkeypatch):
         (dest,), report = report_job(tmp_path)
         real = hashing.get_hashes

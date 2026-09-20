@@ -88,7 +88,7 @@ advanced-mhl refactor path/to/report.txt
 Validate XML Schema Definition of a file:
 
 ```bash
-mhlver --xsd-schema-check path/to/file
+mhlver xsd-schema-check path/to/file
 ```
 
 Run any tool with `--help` to see the full list of options.

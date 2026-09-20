@@ -818,7 +818,7 @@ class TestAscMhlAppendOnVerify:
     """
     The conformant default: verifying an ASC MHL History appends a new
     generation recording the results (spec 5.6.4/5.6.5). read_only and the
-    hash-free modes (-S size-only, -s schema) record nothing, and a generation
+    hash-free modes (-S size-only, xsd-schema-check) record nothing, and a generation
     that cannot be written never passes silently. Driven on real histories
     sealed by the reference tool, so every append here doubles as an interop
     pin.
@@ -1632,19 +1632,42 @@ class TestMain:
         mhlver_cli(["-R", str(mhl)])
         assert called_with["read_only"] is True
 
-    def test_schema_flag_forwarded(self, mhlver_cli, monkeypatch, tmp_path):
-        """--xsd-schema-check is passed through to _run."""
+    def test_schema_check_subcommand_runs_schema_mode(self, mhlver_cli, monkeypatch, tmp_path):
+        """`mhlver xsd-schema-check <path>` runs _run in schema mode, -v allowed on either side."""
         called_with = {}
 
         def _stub_run(src, verbose, schema, size_only=False, read_only=False):
-            called_with["schema"] = schema
+            called_with.update(src=src, verbose=verbose, schema=schema)
             return 0, [], True
 
         monkeypatch.setattr(mhlver, "_run", _stub_run)
         mhl = tmp_path / "manifest.mhl"
         mhl.write_text("")
-        mhlver_cli(["-s", str(mhl)])
-        assert called_with["schema"] is True
+        assert mhlver_cli(["-v", "xsd-schema-check", str(mhl)])[0] == 0
+        assert called_with == {"src": mhl, "verbose": True, "schema": True}
+        assert mhlver_cli(["xsd-schema-check", str(mhl), "-v"])[0] == 0
+        assert called_with["verbose"] is True
+
+    def test_schema_check_defaults_to_cwd(self, mhlver_cli, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        called_with = {}
+
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+            called_with["src"] = src
+            return 0, [], True
+
+        monkeypatch.setattr(mhlver, "_run", _stub_run)
+        assert mhlver_cli(["xsd-schema-check"])[0] == 0
+        assert called_with["src"] == tmp_path.resolve()
+
+    def test_file_argument_must_be_a_manifest(self, mhlver_cli, tmp_path):
+        """A file is verified only when it is a .mhl; any other file is a usage error, never a vacuous pass."""
+        for name in ("foo.xml", "ascmhl_chain.xml", "notes.txt"):
+            f = tmp_path / name
+            f.write_text("<x/>")
+            rc, _, err = mhlver_cli([str(f)])
+            assert rc == 2, name
+            assert "is not an MHL file" in err, name
 
     def test_exit_code_propagated_from_run(self, mhlver_cli, monkeypatch, tmp_path):
         """The exit code returned by _run becomes mhlver's exit code."""
@@ -1685,23 +1708,6 @@ class TestMain:
         assert rc == 40
         report = next(tmp_path.glob("mhlver_report_*.log"))
         assert "FAILED" in report.read_text(encoding="utf-8")
-
-    def test_schema_and_report_are_mutually_exclusive(self, mhlver_cli, tmp_path):
-        """-s and -r cannot be combined: schema-check has no per-manifest detail."""
-        mhl = tmp_path / "manifest.mhl"
-        mhl.write_text("")
-        rc, _, err = mhlver_cli(["-s", "-r", str(mhl)])
-        assert rc == 2
-        assert "are not supported" in err
-        assert list(tmp_path.glob("mhlver_report_*.log")) == []
-
-    def test_schema_and_size_only_are_mutually_exclusive(self, mhlver_cli, tmp_path):
-        """-s (schema-check) and -S (size-only) are distinct modes and can't combine."""
-        mhl = tmp_path / "manifest.mhl"
-        mhl.write_text("")
-        rc, _, err = mhlver_cli(["-s", "-S", str(mhl)])
-        assert rc == 2
-        assert "cannot be executed together" in err
 
     def test_report_not_created_when_no_manifests_found(self, mhlver_cli, monkeypatch, tmp_path):
         """An empty directory leaves no report log behind."""

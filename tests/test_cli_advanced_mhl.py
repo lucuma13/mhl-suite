@@ -99,7 +99,7 @@ class TestGenerate:
     def test_no_directory_hashes_flag(self, ascmhl_cli, tmp_path):
         root = tmp_path / "card"
         make_tree(root, {"Clips/a.mov": b"aa"})
-        rc, _, _ = ascmhl_cli(["generate", root, "-n"])
+        rc, _, _ = ascmhl_cli(["generate", root, "--no-directory-hashes"])
         assert rc == 0
         assert "<roothash>" not in next((root / "ascmhl").glob("*.mhl")).read_text()
 
@@ -258,10 +258,40 @@ class TestSmartDispatch:
         assert rc == 0
         assert generation_count(root) == 2  # generate appended
 
-    def test_bare_manifest_file_schema_checks(self, ascmhl_cli, tmp_path):
+    def test_bare_directory_after_global_flag_generates(self, ascmhl_cli, tmp_path):
+        """`advanced-mhl -v <dir>` dispatches like `advanced-mhl <dir> -v`."""
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        rc, out, _ = ascmhl_cli(["-v", root])
+        assert rc == 0
+        assert generation_count(root) == 1
+        assert "a.txt" in out
+
+    def test_bare_generation_file_stands_for_its_history(self, ascmhl_cli, tmp_path):
+        """A generation .mhl stands for its history, as in mhlver: bare it generates; check/diff/flatten take it too."""
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
         manifest = next((root / "ascmhl").glob("*.mhl"))
         assert ascmhl_cli([manifest])[0] == 0
+        assert generation_count(root) == 2
+        assert ascmhl_cli(["check", manifest])[0] == 0
+        assert ascmhl_cli(["diff", manifest])[0] == 0
+        assert ascmhl_cli(["flatten", manifest, tmp_path / "out"])[0] == 0
+        assert generation_count(root) == 2  # none of those wrote
+
+    def test_classic_manifest_is_a_usage_error_pointing_at_simple_mhl(self, ascmhl_cli, tmp_path):
+        classic = tmp_path / "card.mhl"
+        classic.write_text('<?xml version="1.0"?><hashlist version="1.1"></hashlist>')
+        rc, _, err = ascmhl_cli(["check", classic])
+        assert rc == 2
+        assert "not a generation of an ASC MHL history" in err
+        assert "simple-mhl" in err
+
+    def test_bare_transfer_report_is_a_usage_error(self, ascmhl_cli, tmp_path):
+        report = tmp_path / "job.txt"
+        report.write_text("")
+        rc, _, err = ascmhl_cli([report])
+        assert rc == 2
+        assert "invalid choice" in err
 
     def test_version_flag(self, ascmhl_cli):
         rc, out, _ = ascmhl_cli(["--version"])
@@ -467,7 +497,7 @@ class TestRefactor:
 
     def test_no_directory_hashes(self, ascmhl_cli, tmp_path):
         dest, report = _job(tmp_path)
-        assert ascmhl_cli(["refactor", "-n", report])[0] == 0
+        assert ascmhl_cli(["refactor", "--no-directory-hashes", report])[0] == 0
         tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
         assert tree.find(f".//{self.NS}roothash") is None
         assert tree.findall(f".//{self.NS}directoryhash") == []

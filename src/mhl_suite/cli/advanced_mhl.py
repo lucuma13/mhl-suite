@@ -22,6 +22,7 @@ Subcommands (ASC MHL Specification v1.0 operations):
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
@@ -38,6 +39,7 @@ from mhl_suite.ascmhl_generate import (
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER, HistoryError, NoHistoryError, verify_ascmhl
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
 from mhl_suite.cli._common import provenance, run_refactor
+from mhl_suite.discovery import AscmhlHistory, classify
 from mhl_suite.osutils import to_terminal_sep
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
@@ -77,6 +79,24 @@ def combine_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
     if not parsed:
         return ()
     return tuple(dict.fromkeys(name for group in parsed for name in group))
+
+
+def history_path(value: str) -> str:
+    """
+    argparse type= for the `path` of generate/check/diff/flatten: the media
+    directory carrying the history - given directly, or by any of its
+    generation files (`.../ascmhl/NNNN_*.mhl` resolves to `...`, as mhlver
+    does; which generation is named makes no difference). A file that is not
+    a generation of an ASC MHL history is a usage error; a directory, or a
+    path that does not exist, is left to the engine.
+    """
+    if not os.path.isfile(value):
+        return value
+    item = classify(Path(value))
+    if isinstance(item, AscmhlHistory):
+        return str(item.root)
+    hint = " - a classic MHL? use 'simple-mhl' instead" if value.lower().endswith(".mhl") else ""
+    raise argparse.ArgumentTypeError(f"'{value}' is not a generation of an ASC MHL history{hint}")
 
 
 def gather_ignore_patterns(patterns: "list[str] | None", spec_file: "str | None") -> tuple[str, ...]:
@@ -251,6 +271,7 @@ def validate_schema(file_path: str) -> None:
 # -----------------------------------------------------------------------------
 
 _SUBCOMMANDS = {"generate", "check", "diff", "rename", "flatten", "refactor", "xsd-schema-check"}
+_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
 
 
 def main() -> None:
@@ -260,23 +281,19 @@ def main() -> None:
 
 def _dispatch_bare_argument() -> None:
     """
-    Smart dispatch: `advanced-mhl <dir>` generates a new generation - creating
-    the history when there is none and verifying-and-appending when one already
-    exists (spec 5.6.4); a bare .mhl/.xml file goes to the schema check, a
-    bare .txt/.csv (a transfer report) to refactor. Use `check` for a
-    read-only verification. sys.argv is rewritten before argparse
-    sees it, so all normal validation still applies.
+    Smart dispatch: `advanced-mhl <dir>` and `advanced-mhl <generation.mhl>`
+    generate a new generation - creating the history when there is none and
+    verifying-and-appending when one already exists (spec 5.6.4), the .mhl
+    standing for its history as in mhlver. Use `check` for a read-only
+    verification. sys.argv is rewritten before argparse sees it, so all normal
+    validation still applies.
     """
     raw = sys.argv[1:]
-    if not raw or raw[0] in _SUBCOMMANDS or raw[0].startswith("-"):
+    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
+    if at == len(raw) or raw[at] in _SUBCOMMANDS or raw[at].startswith("-"):
         return
-    candidate = raw[0]
-    if os.path.isdir(candidate):
-        sys.argv = [sys.argv[0], "generate", *raw]
-    elif candidate.lower().endswith((".mhl", ".xml")):
-        sys.argv = [sys.argv[0], "xsd-schema-check", *raw]
-    elif candidate.lower().endswith((".csv", ".txt")):
-        sys.argv = [sys.argv[0], "refactor", *raw]
+    if os.path.isdir(raw[at]) or raw[at].lower().endswith(".mhl"):
+        sys.argv[at + 1 : at + 1] = ["generate"]
     # Anything else falls through to argparse's normal "invalid choice".
 
 
@@ -294,7 +311,6 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
-        "-n",
         "--no-directory-hashes",
         dest="directory_hashes",
         action="store_false",
@@ -339,7 +355,9 @@ def _main() -> None:
     generate_p = subparsers.add_parser(
         "generate", help="verify data and write a new ASC MHL history generation", parents=[global_opts]
     )
-    generate_p.add_argument("path", help="directory to generate a generation for")
+    generate_p.add_argument(
+        "path", type=history_path, help="directory to generate a generation for, or a generation .mhl"
+    )
     _add_generate_options(generate_p)
     generate_p.set_defaults(
         func=lambda a: generate(
@@ -354,7 +372,7 @@ def _main() -> None:
     check_p = subparsers.add_parser(
         "check", help="verify data without writing on disk (uses 'flatten' in-memory)", parents=[global_opts]
     )
-    check_p.add_argument("path", help="directory carrying an ascmhl history")
+    check_p.add_argument("path", type=history_path, help="directory carrying an ascmhl history, or a generation .mhl")
     check_p.add_argument(
         "-a",
         "--algorithm",
@@ -381,7 +399,7 @@ def _main() -> None:
     )
 
     diff_p = subparsers.add_parser("diff", help="report unknown and missing files", parents=[global_opts])
-    diff_p.add_argument("path", help="directory carrying an ascmhl history")
+    diff_p.add_argument("path", type=history_path, help="directory carrying an ascmhl history, or a generation .mhl")
     diff_p.set_defaults(func=lambda a: diff(a.path, a.verbose))
 
     rename_p = subparsers.add_parser(
@@ -394,7 +412,7 @@ def _main() -> None:
     flatten_p = subparsers.add_parser(
         "flatten", help="consolidate an ASC MHL history into a packing-list manifest", parents=[global_opts]
     )
-    flatten_p.add_argument("path", help="directory carrying an ascmhl history")
+    flatten_p.add_argument("path", type=history_path, help="directory carrying an ascmhl history, or a generation .mhl")
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
     flatten_p.set_defaults(func=lambda a: flatten(a.path, a.destination, a.verbose))
 
@@ -409,7 +427,6 @@ def _main() -> None:
         help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
     )
     refactor_p.add_argument(
-        "-n",
         "--no-directory-hashes",
         dest="directory_hashes",
         action="store_false",

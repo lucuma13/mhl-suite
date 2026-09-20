@@ -306,10 +306,33 @@ def main() -> None:
     run_with_update_check("mhl-suite", __version__, _main)
 
 
+_SCHEMA_CHECK = "xsd-schema-check"
+_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
+
+
 def _main() -> None:
+    # mhlver's one action is verifying, so a bare path is the verify command;
+    # the XSD schema check is a subcommand. argparse cannot combine an optional
+    # `path` positional with subparsers, so the first token that is not a global
+    # flag decides which parser sees argv.
+    raw = sys.argv[1:]
+    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
+    if at < len(raw) and raw[at] == _SCHEMA_CHECK:
+        parser = argparse.ArgumentParser(
+            prog=f"mhlver {_SCHEMA_CHECK}",
+            description="Validate every MHL file under a path against its XML Schema Definition.",
+        )
+        _add_common_arguments(parser)
+        args = parser.parse_args(raw[:at] + raw[at + 1 :])
+        src = _resolve_path(args.path, schema=True)
+        exit_status, _, _ = _run(src, args.verbose, schema=True)
+        sys.exit(exit_status)
+
     parser = argparse.ArgumentParser(
         prog="mhlver",
+        usage=f"mhlver [-h] [-r] [-R] [-S] [-v] [--version] [path]\n       mhlver {_SCHEMA_CHECK} [-h] [-v] [path]",
         description="One tool to verify them all: find and verify MHL files or directories.",
+        epilog=f"subcommands:\n  {_SCHEMA_CHECK}      validate against the XML Schema Definition",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
@@ -333,19 +356,37 @@ def _main() -> None:
         action="store_true",
         help="check file sizes only (skip hashing, records nothing)",
     )
-    parser.add_argument(
-        "-s",
-        "--xsd-schema-check",
-        action="store_true",
-        help="validate XML Schema Definition",
-    )
+    _add_common_arguments(parser)
+    parser.add_argument("--version", action="version", version=__version__)
+
+    args = parser.parse_args()
+    src = _resolve_path(args.path)
+
+    # Write a report only if requested. Verify first, then open the file
+    # (opening up front would leave an empty log behind when a directory turns
+    # up no MHL files).
+    if args.report:
+        started_at = datetime.now().astimezone()
+        exit_status, manifest_results, found = _run(src, args.verbose, False, args.size_only, args.read_only)
+        finished_at = datetime.now().astimezone()
+        if found:
+            with _open_report(src) as (rf, rp):
+                _render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
+            print(f"report saved to: {rp}")
+    else:
+        exit_status, _, _ = _run(src, args.verbose, False, args.size_only, args.read_only)
+
+    sys.exit(exit_status)
+
+
+def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
+    """What verify and the schema check share: -v and the path to walk."""
     parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         help="print invoked commands and per-file status",
     )
-    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument(
         "path",
         nargs="?",
@@ -353,9 +394,16 @@ def _main() -> None:
         help="path to MHL file or directory (default: current directory)",
     )
 
-    args = parser.parse_args()
-    src = Path(args.path).resolve()
 
+def _resolve_path(path: str, schema: bool = False) -> Path:
+    """
+    The path to walk, absolute. Exit 2 when it does not exist (with a
+    normalization hint), or when it is a file that is no manifest: mhlver
+    takes a .mhl file - and, for the schema check, a chain/collection .xml -
+    or a directory to search. Anything else would be "verified" by whatever
+    the classic parser makes of it.
+    """
+    src = Path(path).resolve()
     if not src.exists():
         msg = f"Error: '{src}' not found"
         # On a normalization-sensitive filesystem the typed path may differ from
@@ -366,37 +414,12 @@ def _main() -> None:
             msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
         log_error(msg)
         sys.exit(2)
-
-    # -s (schema-check) and -S (size-only) are mutually exclusive modes
-    if args.xsd_schema_check and args.size_only:
-        msg = "Error: the XSD schema check (-s) and the size-only check (-S) cannot be executed together"
-        log_error(msg)
+    accepted = (".mhl", ".xml") if schema else (".mhl",)
+    if src.is_file() and src.suffix.lower() not in accepted:
+        what = "a .mhl manifest or a chain/collection .xml" if schema else "a .mhl manifest"
+        log_error(f"Error: '{src}' is not an MHL file\n  mhlver takes {what}, or a directory to search")
         sys.exit(2)
-
-    # Verification reports are meaningless with -s (schema-check) mode
-    if args.xsd_schema_check and args.report:
-        print("\nDid you mean 'mhlver -S -r'?\n")
-        msg = "Error: reports (-r) for XSD schema checks (-s) are not supported"
-        log_error(msg)
-        sys.exit(2)
-
-    # Write a report only if requested. Verify first, then open the file
-    # (opening up front would leave an empty log behind when a directory turns
-    # up no MHL files).
-    if args.report:
-        started_at = datetime.now().astimezone()
-        exit_status, manifest_results, found = _run(
-            src, args.verbose, args.xsd_schema_check, args.size_only, args.read_only
-        )
-        finished_at = datetime.now().astimezone()
-        if found:
-            with _open_report(src) as (rf, rp):
-                _render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
-            print(f"report saved to: {rp}")
-    else:
-        exit_status, _, _ = _run(src, args.verbose, args.xsd_schema_check, args.size_only, args.read_only)
-
-    sys.exit(exit_status)
+    return src
 
 
 def _item_display_name(item: DiscoveredItem) -> str:

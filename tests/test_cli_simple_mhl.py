@@ -105,6 +105,14 @@ class TestSmartDispatch:
         assert rc == 11, f"Expected exit 11 from implicit verify of corrupt file, got {rc}"
         assert "[ERROR] hash mismatch: a.bin" in out
 
+    def test_bare_directory_after_global_flag_dispatches_to_seal(self, mhl_cli, tmp_path):
+        """`simple-mhl -v <dir>` dispatches like `simple-mhl <dir> -v`."""
+        make_tree(tmp_path, {"a.bin": b"x"})
+        rc, out, _ = mhl_cli(["-v", str(tmp_path)])
+        assert rc == 0
+        assert list(tmp_path.glob("*.mhl"))
+        assert "a.bin" in out
+
     def test_explicit_subcommand_not_intercepted(self, mhl_cli, tmp_path):
         """
         An explicit 'seal' or 'verify' subcommand must pass through unchanged.
