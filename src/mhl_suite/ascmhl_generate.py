@@ -665,7 +665,7 @@ def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[FileEntry
                     path=scope_path,
                     status=Status.OK if matched else Status.MISMATCH,
                     hashes=[HashComparison(tag=fmt, expected=expected, computed=item.digests[fmt], ok=matched)],
-                    recorded_size=recorded.record.size,
+                    recorded_size=recorded.size,
                     actual_size=item.stat.st_size,
                 )
             )
@@ -702,7 +702,7 @@ def _completeness(level: _Level, entries: "list[VerifyEntry]") -> None:
     dir_identities = {unicodedata.normalize("NFC", rel) for rel in present_dirs}
     recorded_identities = Counter(unicodedata.normalize("NFC", r.path) for r in level.recorded)
     for r in level.recorded:
-        pool, identities = (present_dirs, dir_identities) if r.record.is_directory else (present_files, file_identities)
+        pool, identities = (present_dirs, dir_identities) if r.is_directory else (present_files, file_identities)
         identity = unicodedata.normalize("NFC", r.path)
         present = r.path in pool or (recorded_identities[identity] == 1 and identity in identities)
         if not present:

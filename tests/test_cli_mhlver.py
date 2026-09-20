@@ -520,8 +520,8 @@ class TestAscMhlTotalBytes:
 
     def test_generations_parsed_in_filename_order(self, tmp_path, write_mhl):
         """
-        Earlier generation's size wins when the same path appears in multiple
-        files.
+        The latest generation that vouched for the file supplies its size when
+        the same path appears in several manifests.
         """
         ascdir = tmp_path / "ascmhl"
         ascdir.mkdir()
@@ -537,7 +537,7 @@ class TestAscMhlTotalBytes:
                 },
             ],
         )
-        # 0002 re-records file.mov - must be ignored since 0001 wins.
+        # 0002 re-records file.mov as verified, so it vouches and its size wins.
         write_mhl(
             ascdir,
             "0002.mhl",
@@ -550,7 +550,7 @@ class TestAscMhlTotalBytes:
                 },
             ],
         )
-        assert _history_total(ascdir / "0002.mhl") == 100
+        assert _history_total(ascdir / "0002.mhl") == 999
 
     def test_superscript_only_entry_contributes_zero_sibling_generation_unaffected(self, tmp_path):
         """

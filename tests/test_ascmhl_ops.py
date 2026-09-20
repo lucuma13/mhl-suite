@@ -23,6 +23,8 @@ from mhl_suite.xsd_check import ascmhl_schema_report
 
 from .helpers import asc_hash_record, make_asc_package, make_tree, statuses
 
+XXH64_X = "5c80c09683041123"  # xxh64 of b"x"
+
 
 def generate(root, algorithms=("xxh64",)):
     return generate_ascmhl(root, GenerateOptions(algorithms=algorithms))
@@ -216,18 +218,75 @@ class TestFlatten:
     def test_failed_entries_never_transfer(self, tmp_path):
         root = tmp_path / "pkg"
         make_tree(root, {"a.txt": b"x"})
-        good = "b4bd9633d79bc5b9"  # xxh64 of b"x"
         make_asc_package(
             root,
             [
                 [asc_hash_record("a.txt", "0" * 16, "failed", size=1)],
-                [asc_hash_record("a.txt", good, "verified", size=1)],
+                [asc_hash_record("a.txt", XXH64_X, "verified", size=1)],
             ],
         )
         packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
         text = packinglist.read_text()
         assert 'action="failed"' not in text
-        assert good in text
+        assert XXH64_X in text
+
+    def test_path_attributes_fold_per_attribute_over_vouching_records(self, tmp_path):
+        # gen1 recorded a creationdate; gen2 (a verify run on a platform with
+        # no birth time) did not, but carries a newer lastmodificationdate.
+        # The flattened record keeps gen1's creationdate and takes gen2's
+        # lastmodificationdate - the most recent vouching record *per attribute*.
+        root = tmp_path / "pkg"
+        make_tree(root, {"a.txt": b"x"})
+        make_asc_package(
+            root,
+            [
+                [
+                    asc_hash_record(
+                        "a.txt",
+                        XXH64_X,
+                        "original",
+                        size=1,
+                        creation_date="2026-03-01T10:00:00+00:00",
+                        last_modification_date="2026-03-01T10:00:00+00:00",
+                    )
+                ],
+                [
+                    asc_hash_record(
+                        "a.txt", XXH64_X, "verified", size=1, last_modification_date="2026-09-02T10:00:00+00:00"
+                    )
+                ],
+            ],
+        )
+        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        path = etree.parse(str(packinglist)).find("{*}hashes/{*}hash/{*}path")
+        assert path is not None
+        assert path.get("creationdate") == "2026-03-01T10:00:00+00:00"
+        assert path.get("lastmodificationdate") == "2026-09-02T10:00:00+00:00"
+
+    def test_failed_rename_record_still_links_the_file_history(self, tmp_path):
+        # A legacy record: the rename was performed although its verification
+        # failed (rename now aborts on mismatch). previousPath is an edge in
+        # the lineage walk whatever the record's action, so b.txt still resolves
+        # to a.txt's original hash and verifies - but the record did not vouch,
+        # so the flattened manifest carries neither its digest nor its
+        # previousPath.
+        root = tmp_path / "pkg"
+        make_tree(root, {"b.txt": b"x"})
+        make_asc_package(
+            root,
+            [
+                [asc_hash_record("a.txt", XXH64_X, "original", size=1)],
+                [asc_hash_record("b.txt", "0" * 16, "failed", size=1, previous_path="a.txt")],
+            ],
+        )
+        report = ascmhl_history.verify_ascmhl(root)
+        assert statuses(report) == {"b.txt": Status.OK}
+        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        record = etree.parse(str(packinglist)).find("{*}hashes/{*}hash")
+        assert record is not None
+        assert record.findtext("{*}path") == "b.txt"
+        assert record.findtext("{*}xxh64") == XXH64_X
+        assert record.find("{*}previousPath") is None
 
     def test_flatten_covers_nested_histories_and_renames(self, tmp_path):
         base = tmp_path / "day"

@@ -681,10 +681,10 @@ class TestSizeOnlyRecordedSet:
         assert results["sub/child.mov"].status == Status.OK
         assert results["top.txt"].status == Status.OK
 
-    def test_original_generation_size_wins(self, tmp_path):
-        # Generate a.mov at 100 bytes, then grow it to 200 and re-generate (creating gen
-        # 2). The recorded ORIGINAL size is gen1's 100, so the on-disk 200 must
-        # mismatch - proving we compare against the first generation, not gen2.
+    def test_failed_generation_size_is_not_used(self, tmp_path):
+        # Generate a.mov at 100 bytes, then grow it to 200 and re-generate
+        # (creating gen 2).The comparison uses gen 1's 100 and the on-disk 200
+        # mismatches.
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
         (pkg / "a.mov").write_bytes(b"x" * 200)
         CliRunner().invoke(commands.create, [str(pkg), "-h", "xxh64"])  # gen 2 records size 200
@@ -696,14 +696,11 @@ class TestSizeOnlyRecordedSet:
         # A manifest can't normally record an escaping path, so stub the
         # recorded set to force the engine's traversal guard.
         history = verify.load_history(package)
-        record = verify.MediaRecord(path="../escape.txt", size=3)
         monkeypatch.setattr(
             verify,
             "collect_recorded",
             lambda hist, ignore: [
-                verify.Recorded(
-                    path="../escape.txt", record=record, original=("md5", "0" * 32), usable=[("md5", "0" * 32)]
-                )
+                verify.Recorded(path="../escape.txt", original=("md5", "0" * 32), usable=[("md5", "0" * 32)], size=3)
             ],
         )
         report = verify.verify_ascmhl(package, size_only=True, history=history)

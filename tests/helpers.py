@@ -98,13 +98,17 @@ def asc_hash_record(
     size: int | None = None,
     previous_path: str | None = None,
     fmt: str = "xxh64",
+    creation_date: str | None = None,
+    last_modification_date: str | None = None,
 ) -> str:
-    """One ASC MHL <hash> block as XML text; action=None omits the attribute."""
+    """One ASC MHL <hash> block as XML text; action=None omits the attribute, None dates omit theirs."""
     size_attr = f' size="{size}"' if size is not None else ""
+    created_attr = f' creationdate="{creation_date}"' if creation_date is not None else ""
+    modified_attr = f' lastmodificationdate="{last_modification_date}"' if last_modification_date is not None else ""
     action_attr = f' action="{action}"' if action is not None else ""
     previous = f"\n   <previousPath>{previous_path}</previousPath>" if previous_path is not None else ""
     return f"""  <hash>
-   <path{size_attr}>{path}</path>{previous}
+   <path{size_attr}{created_attr}{modified_attr}>{path}</path>{previous}
    <{fmt}{action_attr}>{digest}</{fmt}>
   </hash>"""
 

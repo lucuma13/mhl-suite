@@ -24,7 +24,6 @@ import unicodedata
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from lxml import etree
 
@@ -46,23 +45,19 @@ from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
     CHAIN_FILENAME,
     DEFAULT_IGNORE_PATTERNS,
-    HashEntry,
     History,
     HistoryError,
-    MediaRecord,
     NoHistoryError,
     build_ignore_spec,
     collect_recorded,
+    final_names,
     load_history,
-    resolve_hashes,
+    resolve_file,
     walk_disk_files,
 )
 from mhl_suite.osutils import resolve_on_disk, seal_context
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
 
@@ -190,10 +185,10 @@ def _rehashed_file_entry(
     only one that exists when a mismatch aborts the rename. An unrecorded file
     yields None (there is no record to carry forward).
     """
-    resolved = resolve_hashes(history, old_rel)
+    resolved = resolve_file(history, old_rel)
     if resolved is None:
         return None
-    record, original, _usable = resolved
+    original = resolved.original
     if original is None:
         return None
     fmt, expected = original
@@ -206,7 +201,7 @@ def _rehashed_file_entry(
             path=old_rel,
             status=Status.OK if matched else Status.MISMATCH,
             hashes=[HashComparison(tag=fmt, expected=expected, computed=computed, ok=matched)],
-            recorded_size=record.size,
+            recorded_size=resolved.size,
         )
     )
     stat_result = (root / old_rel).stat()
@@ -280,7 +275,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     directories: list[DirEntryOut] = []
     for r in moved:
         moved_new = new_rel + r.path[len(old_rel) :]
-        if r.record.is_directory:
+        if r.is_directory:
             copied = _copied_dir_entry(history, r.path, moved_new)
             if copied is not None:
                 directories.append(copied)
@@ -331,58 +326,6 @@ def _append_generation(history: History, manifest: ManifestOut, op_start: dateti
 # -----------------------------------------------------------------------------
 
 
-def _final_names(sub: History) -> "Iterator[str]":
-    """Every recorded file's final (post-rename) name within one history, ordered."""
-    rename_steps = [
-        {rec.previous_path: rec.path for rec in gen.records if rec.previous_path is not None} for gen in sub.generations
-    ]
-    names: dict[str, None] = {}
-    for gen_index, gen in enumerate(sub.generations):
-        for rec in gen.records:
-            if rec.is_directory:
-                continue  # directory hashes are not consolidated (spec 5.6.7)
-            name = rec.path
-            for step in rename_steps[gen_index + 1 :]:
-                name = step.get(name, name)
-            names.setdefault(name, None)
-    yield from names
-
-
-def _flatten_file(sub: History, final_name: str) -> "tuple[dict[str, HashEntry], MediaRecord, str | None] | None":
-    """
-    Walk one file's records oldest generation first - tracking its name
-    forward through recorded renames - and gather what the flattened record
-    keeps (spec 5.6.7): the earliest usable entry per format with its action
-    preserved (`failed` and unlabeled entries never transfer), the latest
-    record (whose path attributes win), and the most recent previousPath.
-    """
-    # Hop back to the earliest recorded name (one rename per generation).
-    name = final_name
-    for gen in reversed(sub.generations):
-        rec = gen.by_path.get(name)
-        if rec is not None and rec.previous_path:
-            name = rec.previous_path
-
-    earliest: dict[str, HashEntry] = {}
-    latest: MediaRecord | None = None
-    previous_path: str | None = None
-    for gen in sub.generations:
-        rec = gen.by_any_path.get(name)
-        if rec is None or rec.is_directory:
-            continue
-        if rec.previous_path == name:
-            name = rec.path  # the rename this generation recorded
-        latest = rec
-        if rec.previous_path is not None:
-            previous_path = rec.previous_path
-        for entry in rec.entries:
-            if entry.fmt in ASC_FORMATS and entry.action in ("original", "verified"):
-                earliest.setdefault(entry.fmt, entry)
-    if latest is None or not earliest:
-        return None
-    return earliest, latest, previous_path
-
-
 def _packinglist_path(destination: Path, op_start: datetime) -> Path:
     """A non-colliding packinglist__<date>_<time>.mhl path."""
     stem = f"packinglist__{op_start.strftime('%Y-%m-%d_%H%M%S')}"
@@ -397,14 +340,14 @@ def _packinglist_path(destination: Path, op_start: datetime) -> Path:
 def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple[Path, Path]":
     """
     Consolidate the history rooted at `root_path` (nested histories included)
-    into one standalone packing-list manifest in `destination`, and record it
-    in `destination`'s ascmhl_collection.xml (spec 5.6.7 + 5.5). Returns
-    (packing list path, collection path).
+    into one standalone packing-list manifest in `destination`, and record it in
+    `destination`'s ascmhl_collection.xml (spec 5.6.7 + 5.5). Returns (packing
+    list path, collection path).
 
     Per file: the earliest entry per hash format, actions preserved, `failed`
-    entries skipped; the most recent previousPath kept; path attributes from
-    the latest record. Directory hashes are not consolidated. The source
-    history is not modified. process=flatten marks the output.
+    entries skipped; size, dates and previousPath each from the most recent
+    record that vouched and carries it. Directory hashes are not consolidated.
+    The source history is not modified. process=flatten marks the output.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     history = load_history(root)  # chain gate; HistoryError propagates
@@ -412,27 +355,26 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
 
     files: list[FileEntryOut] = []
     for prefix, sub in history.walk():
-        for final_name in _final_names(sub):
+        for final_name in final_names(sub, include_directories=False):
             scope_path = f"{prefix}/{final_name}" if prefix else final_name
             if ignore.match_file(scope_path):
                 continue
-            flattened = _flatten_file(sub, final_name)
-            if flattened is None:
+            resolved = resolve_file(sub, final_name)
+            if resolved is None or not resolved.entries:
                 continue
-            earliest, latest, previous_path = flattened
             scope_previous = None
-            if previous_path is not None:
-                scope_previous = f"{prefix}/{previous_path}" if prefix else previous_path
+            if resolved.previous_path is not None:
+                scope_previous = f"{prefix}/{resolved.previous_path}" if prefix else resolved.previous_path
             files.append(
                 FileEntryOut(
                     path=scope_path,
                     entries=[
                         HashEntryOut(entry.fmt, entry.digest, entry.action, entry.hashdate)
-                        for entry in earliest.values()
+                        for entry in resolved.entries.values()
                     ],
-                    size=latest.size,
-                    creation_date=latest.creation_date,
-                    last_modification_date=latest.last_modification_date,
+                    size=resolved.size,
+                    creation_date=resolved.creation_date,
+                    last_modification_date=resolved.last_modification_date,
                     previous_path=scope_previous,
                 )
             )

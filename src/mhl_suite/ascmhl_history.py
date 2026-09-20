@@ -360,29 +360,76 @@ def load_history(root_path: "str | Path") -> History:
 # -----------------------------------------------------------------------------
 
 
-def resolve_hashes(
-    history: History, rel_path: str
-) -> "tuple[MediaRecord, tuple[str, str] | None, list[tuple[str, str]]] | None":
+def final_names(history: History, *, include_directories: bool = True) -> "Iterator[str]":
     """
-    Resolve a file's current path to its usable hash records within one history.
+    Every recorded path's final name within one history, in recorded order,
+    de-duplicated.
 
-    The current name is hopped back through recorded previousPath elements
+    A record's final name is found by applying the maps of every later
+    generation in order. The walk follows previousPath whatever the record's
+    action. `include_directories` is False for flatten, which does not
+    consolidate directory hashes (spec 5.6.7).
+    """
+    rename_steps = [
+        {rec.previous_path: rec.path for rec in gen.records if rec.previous_path is not None}
+        for gen in history.generations
+    ]
+    names: dict[str, None] = {}  # ordered de-dup, final names only
+    for gen_index, gen in enumerate(history.generations):
+        for rec in gen.records:
+            if rec.is_directory and not include_directories:
+                continue
+            name = rec.path
+            for step in rename_steps[gen_index + 1 :]:
+                name = step.get(name, name)
+            names.setdefault(name, None)
+    yield from names
+
+
+@dataclass
+class ResolvedFile:
+    """
+    One file's records folded across the generations of one history.
+    """
+
+    # The earliest usable entry per hash format, in first-recorded order.
+    entries: "dict[str, HashEntry]"
+    size: "int | None" = None
+    creation_date: "str | None" = None
+    last_modification_date: "str | None" = None
+    previous_path: "str | None" = None
+    is_directory: bool = False
+
+    @property
+    def original(self) -> "tuple[str, str] | None":
+        """
+        The single hash a default verify checks: the earliest usable entry. None
+        when the path is recorded but nothing usable was found.
+        """
+        return next(((e.fmt, e.digest) for e in self.entries.values()), None)
+
+    @property
+    def usable(self) -> "list[tuple[str, str]]":
+        """One (format, digest) per usable format - the full set an `all`/selection verify checks."""
+        return [(e.fmt, e.digest) for e in self.entries.values()]
+
+
+def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
+    """
+    Fold a file's current path to the records that describe it within one
+    history. None when the path is unknown entirely.
+
+    The current name is hopped back through recorded previousPath elements,
     newest generation first - each generation records at most one rename per
-    file, so one hop per generation walks any A→B→C chain (and a back-and-
-    forth rename) to the earliest name, as spec 5.3.3 requires ("renamed
-    throughout the lifecycle"). The generations are then searched oldest-first
-    - tracking the name forward through recorded renames, so entries recorded
-    under a later name still count - gathering every usable hash entry: only
-    action="original" or "verified" entries count (spec 5.6.4; `failed` and
-    unlabeled entries may not vouch).
+    file, so one hop per generation walks any A→B→C chain (and a back-and-forth
+    rename) to the earliest name. The generations are then searched
+    oldest-first, tracking the name forward through recorded renames.
 
-    Returns (record, original, usable) - the record supplies the recorded size;
-    `original` is the first action="original" entry (else the earliest
-    "verified"), the single hash a default verify checks (interop with the
-    reference tool); `usable` is one (format, digest) per distinct usable
-    format, original-preferred, the full set an `all`/selection verify checks.
-    Both are empty-ish (original None, usable []) when the path is recorded but
-    has no usable entry; None when the path is unknown entirely.
+    The fold keeps:
+    - `entries`: the earliest usable entry per hash format, with its action
+      and hashdate (spec 5.6.7)
+    - path attributes: each from the most recent record that contributed a
+      usable entry and actually carries it (since they are optional).
     """
     name = rel_path
     for gen in reversed(history.generations):
@@ -391,10 +438,8 @@ def resolve_hashes(
             name = rec.previous_path
 
     seen: MediaRecord | None = None
-    original: tuple[MediaRecord, tuple[str, str]] | None = None
-    verified: tuple[MediaRecord, tuple[str, str]] | None = None
-    # format → (digest, is_original): an original entry supersedes a verified.
-    usable: dict[str, tuple[str, bool]] = {}
+    entries: dict[str, HashEntry] = {}
+    vouching: list[MediaRecord] = []
     for gen in history.generations:
         rec = gen.by_any_path.get(name)
         if rec is None:
@@ -402,24 +447,24 @@ def resolve_hashes(
         if rec.previous_path == name:
             name = rec.path  # the rename this generation recorded
         seen = seen or rec
-        for entry in rec.entries:
-            if entry.fmt not in ASC_FORMATS:
-                continue
-            if entry.action == "original":
-                if original is None:
-                    original = (rec, (entry.fmt, entry.digest))
-                if not usable.get(entry.fmt, ("", False))[1]:
-                    usable[entry.fmt] = (entry.digest, True)
-            elif entry.action == "verified":
-                if verified is None:
-                    verified = (rec, (entry.fmt, entry.digest))
-                usable.setdefault(entry.fmt, (entry.digest, False))
+        usable = [e for e in rec.entries if e.fmt in ASC_FORMATS and e.action in ("original", "verified")]
+        if usable:
+            vouching.append(rec)
+        for entry in usable:
+            entries.setdefault(entry.fmt, entry)
 
     if seen is None:
         return None
-    record, best = original or verified or (seen, None)
-    usable_list = [(fmt, digest) for fmt, (digest, _is_original) in usable.items()]
-    return record, best, usable_list
+    return ResolvedFile(
+        entries=entries,
+        size=next((r.size for r in reversed(vouching) if r.size is not None), None),
+        creation_date=next((r.creation_date for r in reversed(vouching) if r.creation_date is not None), None),
+        last_modification_date=next(
+            (r.last_modification_date for r in reversed(vouching) if r.last_modification_date is not None), None
+        ),
+        previous_path=next((r.previous_path for r in reversed(vouching) if r.previous_path is not None), None),
+        is_directory=seen.is_directory,
+    )
 
 
 class IgnoreMatcher:
@@ -476,9 +521,10 @@ class Recorded:
     """One recorded path reduced for verification, relative to the media directory."""
 
     path: str  # posix, media-directory-relative, post-rename
-    record: MediaRecord
     original: "tuple[str, str] | None"  # (format, digest) checked by a default verify
-    usable: "list[tuple[str, str]]"  # every distinct usable format (original-preferred)
+    usable: "list[tuple[str, str]]"  # every distinct usable format
+    size: "int | None" = None  # the recorded size, folded per resolve_file
+    is_directory: bool = False
 
 
 def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[Recorded]:
@@ -490,32 +536,23 @@ def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[Recorded]:
     """
     out: dict[str, Recorded] = {}
     for prefix, sub in history.walk():
-        # Renames within this history, one previous→new map per generation: a
-        # record's final name is found by applying the maps of every *later*
-        # generation in order, so multi-step chains (A→B in gen 2, B→C in gen
-        # 3) and back-and-forth renames both land on the last recorded name.
-        rename_steps = [
-            {rec.previous_path: rec.path for rec in gen.records if rec.previous_path is not None}
-            for gen in sub.generations
-        ]
-
-        names: dict[str, None] = {}  # ordered de-dup, final names only
-        for gen_index, gen in enumerate(sub.generations):
-            for rec in gen.records:
-                name = rec.path
-                for step in rename_steps[gen_index + 1 :]:
-                    name = step.get(name, name)
-                names.setdefault(name, None)
-
-        for name in names:
+        for name in final_names(sub):
             top_rel = f"{prefix}/{name}" if prefix else name
             if ignore.match_file(top_rel):
                 continue
-            resolved = resolve_hashes(sub, name)
+            resolved = resolve_file(sub, name)
             if resolved is None:
                 continue
-            record, original, usable = resolved
-            out.setdefault(top_rel, Recorded(path=top_rel, record=record, original=original, usable=usable))
+            out.setdefault(
+                top_rel,
+                Recorded(
+                    path=top_rel,
+                    original=resolved.original,
+                    usable=resolved.usable,
+                    size=resolved.size,
+                    is_directory=resolved.is_directory,
+                ),
+            )
     return [out[path] for path in sorted(out, key=sort_key)]
 
 
@@ -526,11 +563,7 @@ def history_byte_total(history: History) -> int:
     weight. Reads no media bytes itself.
     """
     ignore = build_ignore_spec(history)
-    return sum(
-        r.record.size or 0
-        for r in collect_recorded(history, ignore)
-        if r.original is not None and not r.record.is_directory
-    )
+    return sum(r.size or 0 for r in collect_recorded(history, ignore) if r.original is not None and not r.is_directory)
 
 
 # -----------------------------------------------------------------------------
@@ -681,7 +714,7 @@ def _completeness_entries(
             and resolve_on_disk(str(root), r.path.replace("/", os.sep), dir_index, allow_fallback) is None
         ):
             entries.append(VerifyEntry(path=r.path, status=Status.MISSING))
-        elif not r.record.is_directory:
+        elif not r.is_directory:
             entries.append(
                 VerifyEntry(
                     path=r.path,
@@ -776,12 +809,12 @@ def verify_ascmhl(
     # so this set is the same regardless of selection). With no selection only
     # the original hash is checked (reference-tool interop); `all` or a format
     # list feeds every usable format through and lets the engine pick.
-    verifiable = [r for r in recorded if r.usable and not r.record.is_directory]
+    verifiable = [r for r in recorded if r.usable and not r.is_directory]
     file_records: list[FileRecord] = []
     for r in verifiable:
         pairs = r.usable if selection is not None else ([r.original] if r.original is not None else [])
         checks = [c for fmt, digest in pairs if (c := asc_check(fmt, digest)) is not None]
-        file_records.append(FileRecord(path=r.path, checks=checks, recorded_size=r.record.size))
+        file_records.append(FileRecord(path=r.path, checks=checks, recorded_size=r.size))
 
     if size_only:
         # No disk scan: size-only stats only the recorded files, which can be
