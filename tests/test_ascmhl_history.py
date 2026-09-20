@@ -332,21 +332,24 @@ class TestMultiHashSelection:
         content = b"multi-format payload\n"
         path = tmp_path / "clip.txt"
         path.write_bytes(content)
-        formats = {
-            "xxh64": get_hashes(str(path), [ALGORITHMS["xxh64"].factory])[0],
+        formats = {  # document order md5, xxh64, xxh128: the top-ranked is last
             "md5": get_hashes(str(path), [ALGORITHMS["md5"].factory])[0],
+            "xxh64": get_hashes(str(path), [ALGORITHMS["xxh64"].factory])[0],
+            "xxh128": get_hashes(str(path), [ALGORITHMS["xxh128"].factory])[0],
         }
         return make_asc_package(tmp_path, [[_multi_format_block("clip.txt", len(content), formats)]])
 
-    def test_default_checks_only_the_original_format(self, package):
-        # No selection → a single hash, the reference tool's behaviour.
+    def test_default_checks_one_hash_the_top_ranked_recorded(self, package):
+        # No selection → a single hash (the reference tool's behaviour), chosen
+        # by Algorithm.rank (xxh128 > xxh3 > xxh64 > md5 ...) like the classic
+        # path, not by document order.
         entry = _entry(verify.verify_ascmhl(package), "clip.txt")
-        assert [h.tag for h in entry.hashes] == ["xxh64"]
+        assert [h.tag for h in entry.hashes] == ["xxh128"]
 
     def test_all_checks_every_recorded_format(self, package):
         report = verify.verify_ascmhl(package, selection=VERIFY_ALL)
         assert report.code == 0
-        assert {h.tag for h in _entry(report, "clip.txt").hashes} == {"xxh64", "md5"}
+        assert {h.tag for h in _entry(report, "clip.txt").hashes} == {"xxh64", "md5", "xxh128"}
 
     def test_named_format_checks_just_that_one(self, package):
         entry = _entry(verify.verify_ascmhl(package, selection=["md5"]), "clip.txt")

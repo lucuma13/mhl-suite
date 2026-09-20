@@ -92,16 +92,18 @@ class Algorithm:
     """
     One computable hash algorithm.
 
-    `name` is the suite-wide canonical name. `rank` is the verify preference when
-    an entry records several formats - lower is preferred (faster). `hex_encoded`
+    `name` is the suite-wide canonical name. `rank` is the format preference.
+    The xxHash family leads (all fast: xxh128 > xxh3 > xxh64 > xxh32), then the
+    cryptographic md5 and sha1, then c4, the slowest. `hex_encoded`
     distinguishes formats whose digests are case-insensitive hex from C4's
     case-significant alphabet. `classic_representable` marks the algorithms
     classic MHL can serialise (the rest are ASC-only); `_classic_tag` overrides
     the on-disk element name in the sole case where it differs from the
-    canonical name (xxh64 → <xxhash64be>) - classic spells md5/sha1 as themselves.
-    `asc_representable` marks the ASC MHL hashFormat elements (ASCMHL.xsd's closed
-    set c4/md5/sha1/xxh128/xxh3/xxh64) - true for all but the legacy xxh32, which
-    exists only to service classic MHL's <xxhash> decimal read path.
+    canonical name (xxh64 → <xxhash64be>) - classic spells md5/sha1 as
+    themselves. `asc_representable` marks the ASC MHL hashFormat elements
+    (ASCMHL.xsd's closed set c4/md5/sha1/xxh128/xxh3/xxh64) - true for all but
+    the legacy xxh32, which exists only to service classic MHL's <xxhash>
+    decimal read path.
     """
 
     name: str
@@ -126,12 +128,12 @@ ALGORITHMS: dict[str, Algorithm] = {
         Algorithm(
             "xxh64",
             cast("Callable[[], Hasher]", xxhash.xxh64),
-            0,
+            2,
             classic_representable=True,
             _classic_tag="xxhash64be",
         ),
         Algorithm("xxh3", cast("Callable[[], Hasher]", xxhash.xxh3_64), 1),
-        Algorithm("xxh128", cast("Callable[[], Hasher]", xxhash.xxh3_128), 2),
+        Algorithm("xxh128", cast("Callable[[], Hasher]", xxhash.xxh3_128), 0),
         Algorithm("xxh32", cast("Callable[[], Hasher]", xxhash.xxh32), 3, asc_representable=False),
         Algorithm("md5", cast("Callable[[], Hasher]", hashlib.md5), 4, classic_representable=True),
         Algorithm("sha1", cast("Callable[[], Hasher]", hashlib.sha1), 5, classic_representable=True),

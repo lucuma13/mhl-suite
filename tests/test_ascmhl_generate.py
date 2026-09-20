@@ -262,6 +262,47 @@ class TestSealAppend:
         assert 'action="original"' in text
         assert 'action="verified"' in text
 
+    def test_unqualified_generate_continues_in_the_recorded_format(self, tmp_path):
+        # A xxh64 history (Silverstack, the reference tool) appended to without
+        # naming a format: the recorded file is verified in xxh64 and a new file
+        # is recorded in xxh64 too - the default xxh128 is for fresh histories
+        # only, so a bare generate never forks the lineage by format.
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        generate(root, algorithms=("xxh64",))
+        (root / "b.txt").write_bytes(b"y")
+        result = generate(root, algorithms=())
+
+        assert result.generate_code == 0
+        records = etree.parse(str(manifest_of(result, root))).iterfind(".//{*}hashes/{*}hash")
+        formats = {find(r, "{*}path").text: [c.tag.rpartition("}")[2] for c in r if c.get("action")] for r in records}
+        assert formats == {"a.txt": ["xxh64"], "b.txt": ["xxh64"]}
+
+    def test_unqualified_generate_converges_a_mixed_history_on_its_top_ranked_format(self, tmp_path):
+        # Files recorded in different formats: the new file gets the single
+        # best-ranked of them (xxh64 over md5), and the md5-only file is
+        # verified in md5 while gaining xxh64 - the history converges rather
+        # than forking further.
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        generate(root, algorithms=("xxh64",))
+        (root / "b.txt").write_bytes(b"y")
+        generate(root, algorithms=("md5",))  # a.txt gains md5; b.txt is md5-only
+        (root / "c.txt").write_bytes(b"z")
+        result = generate(root, algorithms=())
+
+        records = etree.parse(str(manifest_of(result, root))).iterfind(".//{*}hashes/{*}hash")
+        formats = {
+            find(r, "{*}path").text: sorted(c.tag.rpartition("}")[2] for c in r if c.get("action")) for r in records
+        }
+        assert formats == {"a.txt": ["xxh64"], "b.txt": ["md5", "xxh64"], "c.txt": ["xxh64"]}
+
+    def test_fresh_history_starts_in_the_default_format(self, tmp_path):
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        result = generate(root, algorithms=())
+        assert "<xxh128" in manifest_of(result, root).read_text()
+
     def test_append_reports_true_byte_total_including_new_files(self, tmp_path):
         # The progress weight is recorded bytes only; the append path also
         # hashes new files, so on_total must report the real hashed volume
@@ -368,20 +409,28 @@ class TestSealAppend:
         text = manifest_of(result, root).read_text()
         assert "<pattern>*.tmp</pattern>" in text  # the list only grows
 
-    def test_renaming_a_file_fails_structure_hash_only(self, tmp_path):
+    def test_directory_hashes_are_recorded_unlabeled_and_never_fail(self, tmp_path):
+        # A directory's pair is a function of the files beneath it, so it moves
+        # whenever a file is added or renamed - which the file entries already
+        # say. No action attribute (spec 6.5.1 requires one for files only),
+        # no notice, no exit 12: the rename is a file-level finding only.
         root = tmp_path / "card"
         make_tree(root, {"Clips/a.mov": b"aa"})
-        generate(root)
+        first = manifest_of(generate(root), root).read_text()
         (root / "Clips" / "a.mov").rename(root / "Clips" / "b.mov")
+        (root / "Clips" / "c.mov").write_bytes(b"cc")
         result = generate(root)
 
-        assert result.generate_code == 12  # directory-hash mismatch, no file failed
+        assert result.generate_code == 10  # a.mov missing; b.mov and c.mov new
+        assert result.report.notices == []
         text = manifest_of(result, root).read_text()
-        directoryhash = block(r"<directoryhash>.*?</directoryhash>", text)
-        content_block = block(r"<content>.*?</content>", directoryhash)
-        structure_block = block(r"<structure>.*?</structure>", directoryhash)
-        assert 'action="verified"' in content_block
-        assert 'action="failed"' in structure_block
+        for manifest in (first, text):
+            directoryhash = block(r"<directoryhash>.*?</directoryhash>", manifest)
+            assert "action=" not in directoryhash
+            assert "action=" not in block(r"<roothash>.*?</roothash>", manifest)
+        assert block(r"<structure>.*?</structure>", directoryhash) != block(
+            r"<structure>.*?</structure>", block(r"<directoryhash>.*?</directoryhash>", first)
+        )
 
     def test_broken_chain_still_gates_the_operation(self, tmp_path):
         root = tmp_path / "card"

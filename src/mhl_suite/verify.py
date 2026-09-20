@@ -19,11 +19,11 @@ verify-specific):
     *means* - that policy stays in the dialect modules, which also derive their
     own exit codes from the entries.
   * The renderer - the only place [OK]/[ERROR] terminal lines are built.
-    mhl_suite.report reuses failure_label/failure_paren so the --report file
-    and the terminal cannot drift. Line order (render_verify_lines): manifest-
-    level notices first, then [OK] lines (verbose only, entry order), then all
-    missing files, then every other failure; verbose adds each failure's
-    indented detail continuation.
+    mhl_suite.report reuses failure_label/failure_paren so the --report file and
+    the terminal cannot drift. Line order (render_verify_lines): manifest- level
+    notices first, then [OK] lines (verbose only, entry order), then all missing
+    files, then every other failure; verbose adds each failure's indented detail
+    continuation.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
 than tearing down the run, and nothing here maps to "malformed XML" - parse
@@ -538,12 +538,28 @@ def render_verify_lines(report: VerifyReport, verbose: bool) -> list[str]:
     Render a VerifyReport to the exact stdout lines the CLIs emit (see module
     docstring for the ordering contract).
     """
+    return _render_lines(report, verbose, new_files_recorded=False)
+
+
+def render_generate_lines(report: VerifyReport, verbose: bool) -> list[str]:
+    """
+    Render the report of a verify-and-append run (ASC MHL generate, spec
+    5.6.4/5.6.5): a Status.NEW file was recorded as `original`, so it lists as
+    "[NEW] path" (verbose only).
+    """
+    return _render_lines(report, verbose, new_files_recorded=True)
+
+
+def _render_lines(report: VerifyReport, verbose: bool, *, new_files_recorded: bool) -> list[str]:
     out: list[str] = list(report.notices)
     if verbose:
         out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
+        if new_files_recorded:
+            out.extend(f"[NEW] {e.path}" for e in report.entries if e.status == Status.NEW)
     out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING)
+    failures = (Status.MISMATCH, Status.ERROR) if new_files_recorded else (Status.MISMATCH, Status.ERROR, Status.NEW)
     for e in report.entries:
-        if e.status in (Status.MISMATCH, Status.ERROR, Status.NEW):
+        if e.status in failures:
             out.append(status_line(e, report.size_only_mode))
             if verbose:
                 out.extend(detail_lines(e))

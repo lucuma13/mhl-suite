@@ -149,7 +149,7 @@ def _summary_line(
     if n_error:
         parts.append(f"{n_error} error")
     if n_new:
-        parts.append(f"{n_new} unknown (not recorded)")
+        parts.append(f"{n_new} new or unknown")
     return " | ".join(parts)
 
 
@@ -302,7 +302,7 @@ def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> str:
         # A multi-hash (-a all) mismatch has no single parenthetical.
         return f"{indent}❌ {failure_label(fr)}: {fr.path}"
     if fr.status == Status.NEW:
-        return f"{indent}⚠️ unknown (not recorded): {fr.path}"
+        return f"{indent}⚠️ new or unknown: {fr.path}"
     # Status.ERROR - the label carries the category; IO errors add the OS text.
     reason = failure_label(fr)
     if fr.error == ErrorKind.IO and fr.detail:

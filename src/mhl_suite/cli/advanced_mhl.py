@@ -27,6 +27,7 @@ from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_canonical_name
 from mhl_suite.ascmhl_generate import (
+    DEFAULT_ALGORITHM,
     AscmhlGenerateError,
     GenerateOptions,
     GenerateResult,
@@ -40,11 +41,8 @@ from mhl_suite.cli._common import provenance, run_refactor
 from mhl_suite.osutils import to_terminal_sep
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
-from mhl_suite.verify import Status, VerifyReport, render_verify_lines, status_line
+from mhl_suite.verify import VerifyReport, render_generate_lines, render_verify_lines
 from mhl_suite.xsd_check import ascmhl_schema_report
-
-DEFAULT_ALGORITHM = "xxh128"
-
 
 # -----------------------------------------------------------------------------
 # Shared argument handling
@@ -71,9 +69,13 @@ def parse_asc_algorithms(value: str) -> list[str]:
 
 
 def combine_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
-    """Merge repeated `-a` occurrences (action="append") into one ordered tuple; default xxh128."""
+    """
+    Merge repeated `-a` occurrences (action="append") into one ordered tuple.
+    Empty when none was given: the engine then continues in the history's own
+    format(s), or starts a fresh history in its default.
+    """
     if not parsed:
-        return (DEFAULT_ALGORITHM,)
+        return ()
     return tuple(dict.fromkeys(name for group in parsed for name in group))
 
 
@@ -110,22 +112,8 @@ def _print_report(report: VerifyReport, verbose: bool) -> None:
 
 
 def _print_generate_result(result: GenerateResult, verbose: bool) -> None:
-    """
-    Generate-flavoured rendering: newly recorded files are the operation's point,
-    so they show as [NEW] (verbose) rather than the verify renderer's
-    "unknown file" failure; everything else reuses the shared renderer.
-    """
-    for line in result.report.notices:
+    for line in render_generate_lines(result.report, verbose):
         print(to_terminal_sep(line))
-    for entry in result.report.entries:
-        if entry.status == Status.NEW:
-            if verbose:
-                print(to_terminal_sep(f"[NEW] {entry.path}"))
-        elif entry.status == Status.OK:
-            if verbose:
-                print(to_terminal_sep(status_line(entry)))
-        else:
-            print(to_terminal_sep(status_line(entry)))
     if verbose:
         for manifest in result.manifests_written:
             print(f"Created new generation: {manifest}")
@@ -300,7 +288,10 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"hash format: {', '.join(sorted(ASC_FORMATS))} (default: {DEFAULT_ALGORITHM})",
+        help=(
+            f"hash format: {', '.join(sorted(ASC_FORMATS))}\n"
+            f"(default: the history's own; {DEFAULT_ALGORITHM} for a new history)"
+        ),
     )
     parser.add_argument(
         "-n",

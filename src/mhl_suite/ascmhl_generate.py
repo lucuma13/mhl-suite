@@ -332,11 +332,17 @@ def append_directory_entry(file_path: Path, rel_path: str, fmt: str, digest: str
 # -----------------------------------------------------------------------------
 
 
+DEFAULT_ALGORITHM = min(ASC_FORMATS, key=lambda name: ASC_FORMATS[name].rank)
+
+
 @dataclass(frozen=True)
 class GenerateOptions:
-    """What a generate/verify-append operation computes and records."""
+    """
+    What a generate/verify-append operation computes and records. Empty
+    `algorithms` means the history's own.
+    """
 
-    algorithms: "tuple[str, ...]" = ("xxh128",)
+    algorithms: "tuple[str, ...]" = ()
     directory_hashes: bool = True
     ignore_patterns: "tuple[str, ...]" = ()
 
@@ -415,10 +421,22 @@ def _resolve_algorithms(algorithms: "Sequence[str]") -> "tuple[str, ...]":
             raise AscmhlGenerateError(
                 f"Error: unsupported algorithm '{name}' (choose from {', '.join(sorted(ASC_FORMATS))})"
             )
-    resolved = tuple(dict.fromkeys(algorithms))
-    if not resolved:
-        raise AscmhlGenerateError("Error: no algorithm given")
-    return resolved
+    return tuple(dict.fromkeys(algorithms))
+
+
+def _recorded_algorithms(history: History) -> "tuple[str, ...]":
+    """
+    The format an unqualified generate continues in: the top-ranked of the
+    formats a default verify checks the recorded files in. One format, so a
+    history recorded in several converges on the best of them rather than
+    forking further; each recorded file is still verified in a format it has
+    (see _scan_level). Empty for a fresh history.
+    """
+    recorded = collect_recorded(history, build_ignore_spec(history))
+    formats = {r.original[0] for r in recorded if r.original is not None}
+    if not formats:
+        return ()
+    return (min(formats, key=lambda name: ASC_FORMATS[name].rank),)
 
 
 def _load_root_history(root: Path) -> History:
@@ -756,30 +774,21 @@ def latest_dir_entries(history: History, rel: str) -> "tuple[dict[str, str], dic
     return content, structure
 
 
-def _dir_action(fmt: str, computed: str, recorded: "dict[str, str]") -> "tuple[str, bool]":
-    """(action, failed?) for a computed directory hash against the latest recorded one."""
-    expected = recorded.get(fmt)
-    if expected is None:
-        return "original", False
-    check = asc_check(fmt, expected)
-    if check is not None and check.matches(computed):
-        return "verified", False
-    return "failed", True
-
-
 def _directory_hashes(
-    level: _Level, options: GenerateOptions, records: "list[DirEntryOut]", notices: "list[str]"
-) -> "tuple[dict[str, tuple[str, str]], bool]":
+    level: _Level, options: GenerateOptions, records: "list[DirEntryOut]"
+) -> "dict[str, tuple[str, str]]":
     """
     Compute content/structure hashes bottom-up for every directory of the
-    level's scope (spec 6.5.2 + Appendix G), taking a nested history root's
-    pair from that child's fresh roothash (spec 6.5.2 Note 1). Returns the
-    scope root's pair per format and whether any recorded value failed.
+    level's scope (spec 6.5.2 + Appendix G), taking a nested history root's pair
+    from that child's fresh roothash (spec 6.5.2 Note 1). Returns the scope
+    root's pair per format.
+
+    Directory hashes are recorded, not compared: a directory's pair is a pure
+    function of the file hashes and names beneath it, so it changes whenever a
+    file is added, removed, renamed or fails. No action attribute is written.
     """
-    failed_any = False
 
     def compute(node: _DirItem) -> "dict[str, tuple[str, str]]":
-        nonlocal failed_any
         if node.child_history is not None:
             # A nested history root: its pair is the child's fresh roothash
             # (spec 6.5.2 Note 1), recorded here like any other directory.
@@ -800,34 +809,19 @@ def _directory_hashes(
                 )
                 pair[fmt] = (content, structure)
         if node.rel:  # the scope root is recorded as <roothash>, not a record
-            recorded_content, recorded_structure = latest_dir_entries(level.history, node.rel)
-            content_entries: list[HashEntryOut] = []
-            structure_entries: list[HashEntryOut] = []
-            for fmt, (content, structure) in pair.items():
-                for digest, recorded, target, label in (
-                    (content, recorded_content, content_entries, "content"),
-                    (structure, recorded_structure, structure_entries, "structure"),
-                ):
-                    action, failed = _dir_action(fmt, digest, recorded)
-                    target.append(HashEntryOut(fmt, digest, action))
-                    if failed:
-                        failed_any = True
-                        notices.append(
-                            f"[ERROR] directory hash mismatch: {_scope_path(level.prefix, node.rel)} ({fmt} {label})"
-                        )
             created, modified = (None, None) if node.stat is None else _file_dates(node.stat)
             records.append(
                 DirEntryOut(
                     path=node.rel,
-                    content=content_entries,
-                    structure=structure_entries,
+                    content=[HashEntryOut(fmt, content) for fmt, (content, _structure) in pair.items()],
+                    structure=[HashEntryOut(fmt, structure) for fmt, (_content, structure) in pair.items()],
                     creation_date=created,
                     last_modification_date=modified,
                 )
             )
         return pair
 
-    return compute(level.tree), failed_any
+    return compute(level.tree)
 
 
 def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, result: GenerateResult) -> None:
@@ -852,11 +846,10 @@ def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, 
 
 def _assemble_level(
     level: _Level, options: GenerateOptions, op_start: datetime, result: GenerateResult, entries: "list[VerifyEntry]"
-) -> bool:
-    """Generate one level bottom-up (children first); returns whether any directory hash failed."""
-    dir_failed = False
+) -> None:
+    """Generate one level bottom-up (children first)."""
     for child in level.children:
-        dir_failed |= _assemble_level(child, options, op_start, result, entries)
+        _assemble_level(child, options, op_start, result, entries)
 
     files = _label_files(level, entries)
     _completeness(level, entries)
@@ -864,9 +857,8 @@ def _assemble_level(
     dir_records: list[DirEntryOut] = []
     root_hash = None
     if options.directory_hashes:
-        roothash, level_failed = _directory_hashes(level, options, dir_records, result.report.notices)
+        roothash = _directory_hashes(level, options, dir_records)
         level.roothash = roothash
-        dir_failed |= level_failed
         root_hash = (
             [HashEntryOut(fmt, pair[0]) for fmt, pair in roothash.items()],
             [HashEntryOut(fmt, pair[1]) for fmt, pair in roothash.items()],
@@ -889,7 +881,6 @@ def _assemble_level(
         seal_context=seal_context(os.fspath(level.history.root)),
     )
     _write_generation(level, manifest, op_start, result)
-    return dir_failed
 
 
 def generate_ascmhl(
@@ -916,7 +907,6 @@ def generate_ascmhl(
     """
     options = options or GenerateOptions()
     algorithms = _resolve_algorithms(options.algorithms)
-    options = GenerateOptions(algorithms, options.directory_hashes, tuple(options.ignore_patterns))
 
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
@@ -928,34 +918,32 @@ def generate_ascmhl(
 
     op_start = datetime.now(UTC)
     history = _load_root_history(root)
+    if not algorithms:
+        algorithms = _recorded_algorithms(history) or (DEFAULT_ALGORITHM,)
+    options = GenerateOptions(algorithms, options.directory_hashes, tuple(options.ignore_patterns))
     top = _scan_level("", history, options)
     levels = _flatten_levels(top)
     _hash_all(levels, options, on_progress, on_total)
 
     result = GenerateResult(report=VerifyReport(), generate_code=ExitCode.OK)
     entries: list[VerifyEntry] = []
-    dir_failed = _assemble_level(top, options, op_start, result, entries)
+    _assemble_level(top, options, op_start, result, entries)
 
     entries.sort(key=lambda e: sort_key(e.path))
-    code = ascmhl_exit_code(entries)
-    if code != ExitCode.HASH_MISMATCH and dir_failed:
-        code = ExitCode.DIRECTORY_HASH_MISMATCH
     result.report.entries = entries
-    result.report.code = code
-    result.generate_code = _generate_exit_code(entries, dir_failed=dir_failed)
+    result.report.code = ascmhl_exit_code(entries)
+    result.generate_code = _generate_exit_code(entries)
     result.report.notices.extend(f"[WARNING] {failure}" for failure in result.write_failures)
     return result
 
 
-def _generate_exit_code(entries: "list[VerifyEntry]", *, dir_failed: bool) -> ExitCode:
+def _generate_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
     The generate-semantics exit code: recording new files is the operation's
     purpose, so Status.NEW never fails a generate; failures and absences do.
     """
     if any(e.status in (Status.MISMATCH, Status.ERROR) for e in entries):
         return ExitCode.HASH_MISMATCH
-    if dir_failed:
-        return ExitCode.DIRECTORY_HASH_MISMATCH
     if any(e.status == Status.MISSING for e in entries):
         return ExitCode.MISSING
     return ExitCode.OK
@@ -1008,6 +996,8 @@ def initiate_from_records(
     write failure.
     """
     algorithms = _resolve_algorithms(algorithms)
+    if not algorithms:
+        raise AscmhlGenerateError("Error: no algorithm given")
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
         raise AscmhlGenerateError(f"Error: '{root}' is not a directory")
@@ -1072,7 +1062,7 @@ def initiate_from_records(
     root_hash = None
     if directory_hashes:
         options = GenerateOptions(algorithms, True, ())
-        roothash, _failed = _directory_hashes(level, options, dir_records, [])
+        roothash = _directory_hashes(level, options, dir_records)
         root_hash = (
             [HashEntryOut(fmt, pair[0]) for fmt, pair in roothash.items()],
             [HashEntryOut(fmt, pair[1]) for fmt, pair in roothash.items()],

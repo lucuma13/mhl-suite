@@ -150,7 +150,7 @@ class TestRenameDirectory:
         dirhash = re.search(r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", text, re.DOTALL)
         assert dirhash is not None
         assert "<previousPath>Clips</previousPath>" in dirhash.group(0)
-        assert 'action="verified"' in dirhash.group(0)  # copied values: a rename cannot change them
+        assert "action=" not in dirhash.group(0)  # copied values, unlabeled like every directory hash
         assert "<previousPath>Clips/a.mov</previousPath>" in text
         assert "<previousPath>Clips/Sub/b.mov</previousPath>" in text
         assert ascmhl_history.verify_ascmhl(root).code == 0

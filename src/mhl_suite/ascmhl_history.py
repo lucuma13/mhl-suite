@@ -403,10 +403,15 @@ class ResolvedFile:
     @property
     def original(self) -> "tuple[str, str] | None":
         """
-        The single hash a default verify checks: the earliest usable entry. None
-        when the path is recorded but nothing usable was found.
+        The single hash a default verify checks: among the file's usable
+        entries, the fastest format - the same Algorithm.rank preference the
+        classic path applies to a multi-hash record. None when the path is
+        recorded but nothing usable was found.
         """
-        return next(((e.fmt, e.digest) for e in self.entries.values()), None)
+        if not self.entries:
+            return None
+        best = min(self.entries.values(), key=lambda e: ASC_FORMATS[e.fmt].rank)
+        return best.fmt, best.digest
 
     @property
     def usable(self) -> "list[tuple[str, str]]":
@@ -767,21 +772,19 @@ def verify_ascmhl(
 ) -> VerifyReport:
     """
     Verify the managed data set rooted at `root_path` (the media directory,
-    parent of the `ascmhl/` folder) and return a
-    structured VerifyReport. Never prints and never exits.
+    parent of the `ascmhl/` folder) and return a structured VerifyReport. Never
+    prints and never exits.
 
     Loading the history is the integrity gate: a broken chain or modified
     manifest surfaces as its pinned 3x code (with the reason as a notice) and
-    unparsable XML as MALFORMED_XML, before any media is read. `selection`
-    picks which recorded hash(es) to check: None checks a single hash per file
-    (the original entry, matching the reference tool - spec 5.6.4's "one of the
-    algorithms recorded"), VERIFY_ALL checks every recorded format, and a list
-    of format names checks exactly those (an unrecorded one is a hash-not-stored
-    error). `size_only` compares recorded sizes without hashing (ASC MHL's size
-    attribute is optional, so a record without one is existence-checked, never
-    failed); it ignores `selection`.
-    `on_progress` receives per-chunk byte counts from the engine's adaptive
-    hasher and may fire from worker threads.
+    unparsable XML as MALFORMED_XML, before any media is read. `selection` picks
+    which recorded hash(es) to check: None checks a single hash per file,
+    VERIFY_ALL checks every recorded format, and a list of format names checks
+    exactly those (an unrecorded one is a hash-not-stored error). `size_only`
+    compares recorded sizes without hashing (ASC MHL's size attribute is
+    optional, so a record without one is existence-checked, never failed); it
+    ignores `selection`. `on_progress` receives per-chunk byte counts from the
+    engine's adaptive hasher and may fire from worker threads.
 
     Report codes follow a fixed precedence (pinned for tool interop): hash
     mismatch / per-file failure 11 beats unknown-files 21, which beats
@@ -804,16 +807,13 @@ def verify_ascmhl(
     ignore = build_ignore_spec(history)
     recorded = collect_recorded(history, ignore)
 
-    # Records the engine can verify: files with at least one usable hash entry
-    # (a usable set is non-empty exactly when an original-preferred hash exists,
-    # so this set is the same regardless of selection). With no selection only
-    # the original hash is checked (reference-tool interop); `all` or a format
-    # list feeds every usable format through and lets the engine pick.
+    # Records the engine can verify: files with at least one usable hash entry.
+    # Every usable format is handed over and the shared engine's _select_checks
+    # applies `selection`.
     verifiable = [r for r in recorded if r.usable and not r.is_directory]
     file_records: list[FileRecord] = []
     for r in verifiable:
-        pairs = r.usable if selection is not None else ([r.original] if r.original is not None else [])
-        checks = [c for fmt, digest in pairs if (c := asc_check(fmt, digest)) is not None]
+        checks = [c for fmt, digest in r.usable if (c := asc_check(fmt, digest)) is not None]
         file_records.append(FileRecord(path=r.path, checks=checks, recorded_size=r.size))
 
     if size_only:

@@ -219,18 +219,18 @@ def _rehashed_file_entry(
 def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "DirEntryOut | None":
     """
     The directoryhash record for a renamed directory: content/structure
-    copied from the latest recorded values, labeled verified - a pure rename
-    cannot change either, since a directory's own name is not part of its own
-    hashes (spec 6.5.2, whose example does exactly this). None when the
-    history never recorded hashes for the directory.
+    copied from the latest recorded values - a pure rename cannot change
+    either, since a directory's own name is not part of its own hashes (spec
+    6.5.2, whose example does exactly this). None when the history never
+    recorded hashes for the directory.
     """
     content, structure = latest_dir_entries(history, old_rel)
     if not content or not structure:
         return None
     return DirEntryOut(
         path=new_rel,
-        content=[HashEntryOut(fmt, digest, "verified") for fmt, digest in content.items()],
-        structure=[HashEntryOut(fmt, digest, "verified") for fmt, digest in structure.items()],
+        content=[HashEntryOut(fmt, digest) for fmt, digest in content.items()],
+        structure=[HashEntryOut(fmt, digest) for fmt, digest in structure.items()],
         previous_path=old_rel,
     )
 

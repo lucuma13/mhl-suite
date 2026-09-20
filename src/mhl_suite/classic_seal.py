@@ -271,7 +271,7 @@ def _serialize(element: "etree._Element", indent: str = "  ") -> bytes:
     return "".join(f"{indent}{line}\n" for line in text.splitlines()).encode("utf-8")
 
 
-def _creatorinfo_element(tool: str, iso_now: str, log: str = "") -> "etree._Element":
+def _creatorinfo_element(tool: str, start_date: str, log: str = "") -> "etree._Element":
     """
     The <creatorinfo> block; finishdate carries the fixed-width placeholder.
     `log` fills the schema's optional free-string <log> element (last in the
@@ -282,7 +282,7 @@ def _creatorinfo_element(tool: str, iso_now: str, log: str = "") -> "etree._Elem
         ("username", current_username()),
         ("hostname", friendly_hostname()),
         ("tool", tool),
-        ("startdate", iso_now),
+        ("startdate", start_date),
         ("finishdate", _FINISHDATE_PLACEHOLDER),
     ]:
         etree.SubElement(info, tag).text = value
@@ -291,14 +291,14 @@ def _creatorinfo_element(tool: str, iso_now: str, log: str = "") -> "etree._Elem
     return info
 
 
-def _write_header(fh: BinaryIO, iso_now: str, log: str = "") -> int:
+def _write_header(fh: BinaryIO, start_date: str, log: str = "") -> int:
     """
     Write the manifest prologue (declaration, <hashlist>, creatorinfo) and
     return the byte offset of the finishdate placeholder so the caller can
     patch it once hashing completes.
     """
     fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="1.1">\n')
-    info_bytes = _serialize(_creatorinfo_element(f"simple-mhl {__version__}", iso_now, log))
+    info_bytes = _serialize(_creatorinfo_element(f"simple-mhl {__version__}", start_date, log))
     placeholder_at = fh.tell() + info_bytes.index(_FINISHDATE_PLACEHOLDER.encode("ascii"))
     fh.write(info_bytes)
     return placeholder_at
@@ -353,7 +353,7 @@ def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[
             mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}_{suffix}.mhl")
 
 
-def _write_manifest(fd: int, iso_now: str, log: str, records: "Iterable[SealRecord]", verbose: bool) -> None:
+def _write_manifest(fd: int, start_date: str, log: str, records: "Iterable[SealRecord]", verbose: bool) -> None:
     """
     Stream the manifest through the fd already held from the O_EXCL claim
     (never re-opening by path, which would be another race window): header,
@@ -362,7 +362,7 @@ def _write_manifest(fd: int, iso_now: str, log: str, records: "Iterable[SealReco
     placeholder.
     """
     with os.fdopen(fd, "r+b") as fh:
-        finishdate_at = _write_header(fh, iso_now, log)
+        finishdate_at = _write_header(fh, start_date, log)
         for record in records:
             fh.write(_serialize(_hash_element(record)))
             if verbose:
@@ -433,12 +433,13 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
     base_name = os.path.basename(root)
 
-    # iso_now stamps the <creatorinfo> start date.
+    # op_start stamps <startdate> - the same instant advanced-mhl records as
+    # <creationdate>.
     # Each file's <hashdate> is captured separately as that file is hashed.
-    now_dt = datetime.now(UTC)
-    iso_now = _iso(now_dt)
+    op_start = datetime.now(UTC)
+    start_date = _iso(op_start)
 
-    fd, mhl_path = _claim_manifest(output_dir, base_name, now_dt)
+    fd, mhl_path = _claim_manifest(output_dir, base_name, op_start)
 
     # Buffered rather than printed as the walk hits them: the walk runs in
     # filesystem order, so streaming these would report the same tree in a
@@ -481,7 +482,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
     # `null` records no digest, so a null seal reads no bytes - each entry
     # just gets an empty <null> and the run timestamp.
     if algorithms == [NULL_TAG]:
-        digests: Iterator[tuple[list[str], str]] = (([""], iso_now) for _ in entries)
+        digests: Iterator[tuple[list[str], str]] = (([""], start_date) for _ in entries)
     else:
         digests = _hash_files(paths, [st.st_size for _, st in entries], algorithms)
 
@@ -498,7 +499,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
         )
         for (filepath, stat_result), (file_digests, hashdate) in zip(entries, digests, strict=True)
     )
-    _write_manifest(fd, iso_now, _context_log(root), records, verbose)
+    _write_manifest(fd, start_date, _context_log(root), records, verbose)
 
     if verbose:
         print(f"Created MHL: {mhl_path}")
@@ -540,8 +541,8 @@ def seal_classic_records(
         raise SealError("Error: nothing to record")
     output_dir = _resolve_output_dir(root, output_dir)
 
-    now_dt = datetime.now(UTC)
-    fd, mhl_path = _claim_manifest(output_dir, os.path.basename(root), now_dt)
+    op_start = datetime.now(UTC)
+    fd, mhl_path = _claim_manifest(output_dir, os.path.basename(root), op_start)
 
     records = sorted(records, key=lambda r: sort_key(r.rel_path))
     entries = [(os.path.join(root, r.rel_path), r.stat) for r in records]
@@ -554,7 +555,7 @@ def seal_classic_records(
         replace(r, rel_path=_relative_posix(abs_path, output_dir))
         for (abs_path, _), r in zip(entries, records, strict=True)
     )
-    _write_manifest(fd, _iso(now_dt), _context_log(root, log), placed, verbose)
+    _write_manifest(fd, _iso(op_start), _context_log(root, log), placed, verbose)
 
     if verbose:
         print(f"Created MHL: {mhl_path}")

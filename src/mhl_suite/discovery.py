@@ -33,10 +33,10 @@ from lxml import etree
 from mhl_suite import ascmhl_history, classic_verify, xsd_check
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.ascmhl_generate import AscmhlGenerateError, generate_ascmhl
-from mhl_suite.ascmhl_history import HistoryError, verify_ascmhl
+from mhl_suite.ascmhl_history import History, HistoryError, verify_ascmhl
 from mhl_suite.classic_verify import verify_classic
 from mhl_suite.report import ManifestResult
-from mhl_suite.verify import VerifyReport, render_verify_lines
+from mhl_suite.verify import VerifyReport, render_generate_lines, render_verify_lines
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -306,7 +306,6 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 ASC MHL verification error: {target}", "warning"),
     ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
-    ExitCode.DIRECTORY_HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
     # SIZE_MISMATCH (13) is a suite extension (the reference tool has no size
     # check), kept distinct from HASH_MISMATCH so size failures don't look like
     # hash failures.
@@ -436,12 +435,11 @@ def _verify_ascmhl_item(
 
     if size_only or read_only:
         report = verify_ascmhl(item.root, size_only=size_only, on_progress=on_bytes, history=item.try_history())
-        extra_lines: list[str] = []
+        lines = render_verify_lines(report, verbose)
     else:
-        report, extra_lines = _verify_and_append(item, verbose, on_bytes, on_total)
+        report, lines = _verify_and_append(item, verbose, on_bytes, on_total)
 
-    output = "\n".join([*render_verify_lines(report, verbose), *extra_lines])
-    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, output)
+    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, "\n".join(lines))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
@@ -453,23 +451,26 @@ def _verify_and_append(
 ) -> "tuple[VerifyReport, list[str]]":
     """
     The conformant default: verify the managed data set and append a new
-    generation recording the results (spec 5.6.4/5.6.5), via the generation engine -
-    which also propagates generations through nested histories (spec 5.3.2).
-    The report carries verify semantics (its code treats unknown files as drift).
+    generation recording the results (spec 5.6.4/5.6.5), via the generation
+    engine - which also propagates generations through nested histories (spec
+    5.3.2). Returns the report and its rendered lines.
 
-    A generation that cannot be written (a locked or read-only volume) must
-    not pass silently as if it were recorded: the failure is surfaced and an
+    A generation that cannot be written (a locked or read-only volume) must not
+    pass silently as if it were recorded: the failure is surfaced and an
     otherwise-clean code escalates to ERROR, pointing at --read-only, the mode
     that makes the no-write behaviour explicit.
     """
     try:
         result = generate_ascmhl(item.root, on_progress=on_bytes, on_total=on_total)
     except HistoryError as err:
-        return VerifyReport(code=err.code, notices=[str(err)]), []
+        report = VerifyReport(code=err.code, notices=[str(err)])
+        return report, render_verify_lines(report, verbose)
     except AscmhlGenerateError as err:
-        return VerifyReport(code=ExitCode.ERROR, notices=[str(err)]), []
+        report = VerifyReport(code=ExitCode.ERROR, notices=[str(err)])
+        return report, render_verify_lines(report, verbose)
 
     report = result.report
+    report.code = result.generate_code
     if result.write_failures:
         report.notices.append(
             "[ERROR] verification results could not be recorded in a new generation "
@@ -477,5 +478,7 @@ def _verify_and_append(
         )
         if report.code == ExitCode.OK:
             report.code = ExitCode.ERROR
-    extra_lines = [f"Created new generation: {m}" for m in result.manifests_written] if verbose else []
-    return report, extra_lines
+    lines = render_generate_lines(report, verbose)
+    if verbose:
+        lines.extend(f"Created new generation: {m}" for m in result.manifests_written)
+    return report, lines

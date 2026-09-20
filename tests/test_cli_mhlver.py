@@ -753,12 +753,10 @@ class TestAscMhlDispatch:
     def test_dispatch_table_covers_all_known_codes(self):
         """
         The ASC MHL verify dispatch table must cover every verify exit code
-        ascmhl/errors.py defines, so we never fall through to the 'unexpected
-        exit' branch for a documented failure. (127 was the subprocess
-        command-not-found code and no longer applies now that verify is
-        in-process.)
+        ascmhl/errors.py defines that our engine can produce, so we never fall
+        through to the 'unexpected exit' branch for a documented failure.
         """
-        documented_codes = {0, 10, 11, 12, 20, 21, 30, 31, 32, 33}
+        documented_codes = {0, 10, 11, 20, 21, 30, 31, 32, 33}
         missing = documented_codes - set(discovery._ASCMHL_VERIFY_RESULTS.keys())
         assert missing == set(), f"Dispatch table missing codes: {missing}"
 
@@ -865,13 +863,22 @@ class TestAscMhlAppendOnVerify:
         assert len(self._generations(pkg)) == 2
         assert 'action="failed"' in latest.read_text()
 
-    def test_new_file_appends_and_still_exits_21(self, tmp_path):
+    def test_new_file_is_recorded_and_exits_0(self, tmp_path):
+        # advanced-mhl semantics: the appended generation accepts the file as
+        # original, so it is listed as [NEW].
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
         (pkg / "extra.mov").write_bytes(b"new")
-        rc, _mr = discovery.verify_item(self._item(pkg), verbose=False, schema=False)
-        assert rc == 21
+        emitted = []
+        rc, mr = discovery.verify_item(self._item(pkg), verbose=True, schema=False, emit=emitted.append)
+        assert rc == 0
+        assert mr is not None
+        assert mr.manifest_status == "ok"
+        (line,) = emitted
+        assert "[NEW] extra.mov" in line.output
+        assert "unknown file" not in line.output
         latest = max((pkg / "ascmhl").glob("*.mhl"))
         assert "extra.mov" in latest.read_text()
+        assert 'action="original"' in latest.read_text()
 
     def test_read_only_and_hash_free_modes_write_nothing(self, tmp_path):
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})

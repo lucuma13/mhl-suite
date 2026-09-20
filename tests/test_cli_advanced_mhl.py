@@ -73,9 +73,19 @@ class TestGenerate:
         assert rc == 2
         assert "unsupported algorithm" in err
 
-    def test_default_algorithm_is_xxh128(self, ascmhl_cli, tmp_path):
+    def test_default_algorithm_is_xxh128_for_a_new_history(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
         assert "<xxh128" in next((root / "ascmhl").glob("*.mhl")).read_text()
+
+    def test_default_algorithm_follows_an_existing_history(self, ascmhl_cli, tmp_path):
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        assert ascmhl_cli(["generate", root, "-a", "xxh64"])[0] == 0
+        (root / "b.txt").write_bytes(b"y")
+        assert ascmhl_cli(["generate", root])[0] == 0
+        text = max((root / "ascmhl").glob("*.mhl")).read_text()
+        assert text.count("<xxh64 ") == 2
+        assert "<xxh128" not in text
 
     def test_ignore_option_is_recorded_and_applied(self, ascmhl_cli, tmp_path):
         root = tmp_path / "card"
@@ -421,7 +431,6 @@ class TestRefactor:
         assert ascmhl_cli(["xsd-schema-check", next((dest / "ascmhl").glob("*.mhl"))])[0] == 0
         rc, out, _ = ascmhl_cli(["generate", "-v", "-a", "md5", dest])
         assert rc == 0, out
-        assert "directory hash mismatch" not in out
         assert ascmhl_cli(["check", "-a", "xxh64", dest])[0] == 0
 
     def test_manifest_content(self, ascmhl_cli, tmp_path):
@@ -447,8 +456,7 @@ class TestRefactor:
         """
         The generation attests to the report. ShotPut's optional folder rows get
         the empty one recorded; an OffShoot log names directories only inside
-        file paths, so the empty folder is absent - and a later real-hashing
-        generation then reports its parent's structure hash.
+        file paths, so the empty folder is absent.
         """
         dest, report = _job(tmp_path, fmt=fmt)
         (dest / "added-later.txt").write_bytes(b"x")
@@ -456,9 +464,6 @@ class TestRefactor:
         tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
         assert [h.findtext(f"{self.NS}path") for h in tree.findall(f".//{self.NS}hash")] == ["Clips/a.mov", "b.txt"]
         assert [d.findtext(f"{self.NS}path") for d in tree.findall(f".//{self.NS}directoryhash")] == directories
-        (dest / "added-later.txt").unlink()
-        _rc, out, _ = ascmhl_cli(["generate", "-a", "xxh64", dest])
-        assert ("directory hash mismatch: Clips (xxh64 structure)" in out) == (fmt[0] == "offshoot")
 
     def test_no_directory_hashes(self, ascmhl_cli, tmp_path):
         dest, report = _job(tmp_path)
