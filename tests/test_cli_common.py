@@ -69,14 +69,78 @@ def tool(request, mhl_cli, ascmhl_cli):
     if request.param == "simple-mhl":
         return SimpleNamespace(
             run=mhl_cli,
+            write_verb="seal",
             manifests=lambda dest: sorted(dest.glob("*.mhl")),
             provenance=lambda manifest: etree.parse(str(manifest)).findtext(".//log") or "",
         )
     return SimpleNamespace(
         run=ascmhl_cli,
+        write_verb="generate",
         manifests=lambda dest: sorted((dest / "ascmhl").glob("*.mhl")),
         provenance=lambda manifest: etree.parse(str(manifest)).findtext(".//{urn:ASC:MHL:v2.0}comment") or "",
     )
+
+
+class TestBareDispatch:
+    """The bare-invocation rule (cli._common.dispatch_bare_argument)."""
+
+    def test_leading_global_flag_is_transparent(self, tool, tmp_path):
+        """`tool -v <dir>` dispatches like `tool <dir> -v`."""
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        rc, out, _ = tool.run(["-v", root])
+        assert rc == 0
+        assert len(tool.manifests(root)) == 1
+        assert "a.txt" in out
+
+    def test_bare_file_that_is_no_manifest_is_invalid_choice(self, tool, tmp_path):
+        """
+        Only a directory or a .mhl is inferred; anything else reaches argparse
+        as an unknown verb.
+        """
+        plain = tmp_path / "plain_text_file.txt"
+        plain.write_text("data")
+        rc, _, err = tool.run([plain])
+        assert rc == 2
+        assert "invalid choice" in err
+
+    def test_explicit_verb_is_not_intercepted(self, tool, tmp_path):
+        """
+        A recognised verb first is passed through untouched, even when what
+        follows looks dispatchable.
+        """
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        rc, _, err = tool.run(["xsd-schema-check", root])
+        assert rc == 2
+        assert "is a directory" in err  # xsd-schema-check's own argument check ran, not seal/generate
+
+
+class TestAlgorithmHelpHint:
+    """
+    `verb -h <algo>` might slip for `verb -a <algo>` ('-h' for "hash") and the
+    mistake would otherwise silently print help and ignore the rest.
+    """
+
+    def test_hint_points_to_algorithm_flag_then_shows_help(self, tool, tmp_path):
+        rc, out, err = tool.run([tool.write_verb, "-h", "md5", tmp_path])
+        assert rc == 2
+        assert "Did you mean '-a md5' (-a / --algorithm)?" in err
+        assert "--algorithm" in out  # the verb's normal help still prints
+
+    def test_bare_help_is_unchanged(self, tool):
+        rc, _, err = tool.run([tool.write_verb, "-h"])
+        assert rc == 0
+        assert "Did you mean" not in err
+
+    def test_verb_without_dash_a_gets_no_hint(self, tool):
+        """
+        A name after -h only means -a where -a exists; xsd-schema-check takes
+        none.
+        """
+        rc, _, err = tool.run(["xsd-schema-check", "-h", "md5"])
+        assert rc == 0
+        assert "Did you mean" not in err
 
 
 class TestRefactorContract:

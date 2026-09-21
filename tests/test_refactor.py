@@ -134,7 +134,7 @@ class TestParse:
             parse_report(str(report))
 
     def test_unreadable_report(self, tmp_path):
-        with pytest.raises(ReportError, match="cannot read"):
+        with pytest.raises(ReportError, match="cannot be read"):
             parse_report(str(tmp_path / "absent.csv"))
 
     @pytest.mark.parametrize("suffix", ["txt", "csv"])

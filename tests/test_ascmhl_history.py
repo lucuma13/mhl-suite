@@ -150,7 +150,7 @@ class TestLoadHistory:
         report = verify.verify_ascmhl(package)
         assert report.code == 40
         (notice,) = report.notices
-        assert notice.startswith(f"Malformed XML in ASC MHL history: {manifest}: ")
+        assert notice.startswith(f"'{manifest}' is not well-formed XML: ")
         assert "line 1, column" in notice  # libxml2's reason, with its location
         with pytest.raises(verify.MalformedHistoryError):
             verify.load_history(package)
@@ -552,13 +552,13 @@ class TestSchemaCheck:
         code, _lines = xsd_check.ascmhl_schema_report(wrong)
         assert code == 41
 
-    def test_unreadable_file_is_exit_40(self):
+    def test_unreadable_file_is_exit_1(self):
         """
         An unreadable/absent file raises OSError inside the parse, surfaced as
-        the malformed-XML code (not a crash).
+        an error - not as malformed XML, and not a crash.
         """
         code, lines = xsd_check.ascmhl_schema_report("/no/such/path/ghost.mhl")
-        assert code == 40
+        assert code == 1
         assert lines
 
     def test_missing_bundled_xsd_surfaces_error_code(self, package, monkeypatch):

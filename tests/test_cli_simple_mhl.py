@@ -16,9 +16,10 @@ from lxml import etree
 
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import osutils
-from mhl_suite.algorithms import get_hash
+from mhl_suite.algorithms import classic_seal_tag, get_hash
 from mhl_suite.classic_seal import SealError
 from mhl_suite.cli import simple_mhl
+from mhl_suite.cli._common import combine_selection
 from mhl_suite.verify import VERIFY_ALL
 
 from .helpers import (
@@ -105,14 +106,6 @@ class TestSmartDispatch:
         assert rc == 11, f"Expected exit 11 from implicit verify of corrupt file, got {rc}"
         assert "[ERROR] hash mismatch: a.bin" in out
 
-    def test_bare_directory_after_global_flag_dispatches_to_seal(self, mhl_cli, tmp_path):
-        """`simple-mhl -v <dir>` dispatches like `simple-mhl <dir> -v`."""
-        make_tree(tmp_path, {"a.bin": b"x"})
-        rc, out, _ = mhl_cli(["-v", str(tmp_path)])
-        assert rc == 0
-        assert list(tmp_path.glob("*.mhl"))
-        assert "a.bin" in out
-
     def test_explicit_subcommand_not_intercepted(self, mhl_cli, tmp_path):
         """
         An explicit 'seal' or 'verify' subcommand must pass through unchanged.
@@ -128,49 +121,11 @@ class TestSmartDispatch:
         rc, _, _ = mhl_cli(["verify", str(mhl)])
         assert rc == 0
 
-    def test_bare_non_mhl_file_falls_through_to_argparse_error(self, mhl_cli, tmp_path):
-        """
-        A bare path that is neither a directory nor a .mhl file must fall
-        through the dispatch block unmodified and let argparse reject it.
-
-        The path is passed as the first argument with no subcommand, so it lands
-        in argparse as an unrecognised subcommand → exit 2. This covers the
-        fall-through branch (673→679) in main().
-        """
-        plain = tmp_path / "plain_text_file.txt"
-        plain.write_text("data")
-
-        rc, _, err = mhl_cli([str(plain)])
-
-        assert rc == 2, f"Expected exit 2 from argparse, got {rc}"
-        # argparse writes usage/error to stderr for unrecognised subcommands.
-        assert err.strip() != "", "Expected argparse error on stderr, got silence"
-
 
 class TestAlgorithmHelpHint:
     """
-    '-h <algo>' is a common slip for '-a <algo>' and gets a pointing hint.
-
-    '-h' is argparse's help flag (consumes no value), so the mistake would
-    otherwise silently print help and ignore the algorithm/path.
+    The classic-only edges of the `-h <algo>` hint.
     """
-
-    def test_hint_points_to_algorithm_flag_then_shows_help(self, mhl_cli, tmp_path):
-        rc, out, err = mhl_cli(["seal", "-h", "xxhash", str(tmp_path)])
-
-        # Exit 2 (usage error)
-        assert rc == 2
-        # Hint on stderr, naming the exact flag the user meant.
-        assert "Did you mean '-a xxhash' (-a / --algorithm)?" in err
-        # The subcommand's normal help still prints (on stdout).
-        assert "--algorithm" in out
-
-    def test_verify_all_is_recognised_as_an_algorithm_value(self, mhl_cli):
-        # 'all' is a valid verify selection, so 'verify -h all' gets the hint too.
-        rc, _, err = mhl_cli(["verify", "-h", "all"])
-
-        assert rc == 2
-        assert "Did you mean '-a all' (-a / --algorithm)?" in err
 
     def test_seal_does_not_treat_all_as_an_algorithm(self, mhl_cli):
         # 'all' is verify-only; for seal, '-h all' is just plain help, no hint.
@@ -480,7 +435,7 @@ class TestNormalizationVariantHint:
         returns None before touching the filesystem."""
         assert osutils.normalization_variant_on_disk(os.sep) is None
 
-    def test_verify_not_found_suggests_variant(self, monkeypatch, capsys):
+    def test_verify_not_found_suggests_variant(self, monkeypatch):
         nfd_mhl = os.path.join(self._VOL, self._NFD, "m.mhl")
         _patch_sensitive(
             monkeypatch,
@@ -488,25 +443,20 @@ class TestNormalizationVariantHint:
             dirs={os.sep, self._VOL, os.path.join(self._VOL, self._NFD)},
         )
         typed = os.path.join(self._VOL, self._NFC, "m.mhl")
-        with pytest.raises(SystemExit) as exc:
-            simple_mhl._validate_mhl_path(typed)
-        assert exc.value.code == 1
-        err = capsys.readouterr().err
-        assert "did you mean" in err
-        assert nfd_mhl in err
+        with pytest.raises(argparse.ArgumentTypeError) as exc:
+            simple_mhl.classic_manifest_path(typed)
+        assert "did you mean" in str(exc.value)
+        assert nfd_mhl in str(exc.value)
 
-    def test_verify_not_found_no_variant_is_plain_error(self, monkeypatch, capsys):
+    def test_verify_not_found_no_variant_is_plain_error(self, monkeypatch):
         _patch_sensitive(
             monkeypatch,
             files={os.path.join(self._VOL, "real.mhl")},
             dirs={os.sep, self._VOL},
         )
-        with pytest.raises(SystemExit) as exc:
-            simple_mhl._validate_mhl_path(os.path.join(self._VOL, "ghost.mhl"))
-        assert exc.value.code == 1
-        err = capsys.readouterr().err
-        assert "not found" in err
-        assert "did you mean" not in err
+        with pytest.raises(argparse.ArgumentTypeError, match="not found") as exc:
+            simple_mhl.classic_manifest_path(os.path.join(self._VOL, "ghost.mhl"))
+        assert "did you mean" not in str(exc.value)
 
     def test_seal_not_a_directory_suggests_variant(self, monkeypatch, capsys):
         nfd_dir = os.path.join(self._VOL, self._NFD)
@@ -733,19 +683,19 @@ class TestCombineAlgorithms:
 
     def test_seal_none_defaults_to_xxh64(self):
         assert simple_mhl.combine_seal_algorithms(None) == ["xxh64"]
-        assert simple_mhl.classic_seal_tag("xxh64") == "xxhash64be"
+        assert classic_seal_tag("xxh64") == "xxhash64be"
 
     def test_seal_flattens_and_dedups_across_flags(self):
         assert simple_mhl.combine_seal_algorithms([["md5"], ["sha1"], ["md5"]]) == ["md5", "sha1"]
 
     def test_verify_none_means_fastest(self):
-        assert simple_mhl.combine_verify_algorithms(None) is None
+        assert combine_selection(None) is None
 
     def test_verify_flattens_and_dedups_in_order(self):
-        assert simple_mhl.combine_verify_algorithms([["md5"], ["sha1"], ["md5"]]) == ["md5", "sha1"]
+        assert combine_selection([["md5"], ["sha1"], ["md5"]]) == ["md5", "sha1"]
 
     def test_verify_all_supersedes(self):
-        assert simple_mhl.combine_verify_algorithms([["md5"], "all"]) == VERIFY_ALL
+        assert combine_selection([["md5"], "all"]) == VERIFY_ALL
 
 
 class TestSealSizeOnlyFlag:
@@ -811,18 +761,18 @@ class TestVerifyWrapperBadAlgorithm:
 class TestParseAlgorithms:
     """The seal -a comma-list parser."""
 
-    def test_single_default_name(self):
-        assert simple_mhl.parse_algorithms("xxhash") == ["xxhash"]
+    def test_legacy_spelling_resolves_to_the_canonical_name(self):
+        assert simple_mhl.parse_algorithms("xxhash") == ["xxh64"]
 
     def test_order_preserved(self):
-        assert simple_mhl.parse_algorithms("md5,sha1,xxhash") == ["md5", "sha1", "xxhash"]
+        assert simple_mhl.parse_algorithms("md5,sha1,xxhash") == ["md5", "sha1", "xxh64"]
 
-    def test_dedup_by_tag_first_wins(self):
-        # xxhash and xxh64 both map to xxhash64be; only the first survives.
-        assert simple_mhl.parse_algorithms("xxhash,xxh64") == ["xxhash"]
+    def test_aliases_of_one_tag_collapse(self):
+        # xxhash and xxh64 both map to xxhash64be; one name survives.
+        assert simple_mhl.parse_algorithms("xxhash,xxh64") == ["xxh64"]
 
     def test_whitespace_and_case_tolerated(self):
-        assert simple_mhl.parse_algorithms(" MD5 , XXHash ") == ["md5", "xxhash"]
+        assert simple_mhl.parse_algorithms(" MD5 , XXHash ") == ["md5", "xxh64"]
 
     def test_unknown_raises(self):
         with pytest.raises(argparse.ArgumentTypeError):
@@ -913,5 +863,5 @@ class TestRefactor:
         (dest / "b.txt").write_bytes(b"")
         rc, _, err = mhl_cli(["refactor", report])
         assert rc == 2
-        assert "cannot seal empty file: b.txt" in err
+        assert "'b.txt' is empty and cannot be sealed" in err
         assert list(dest.glob("*.mhl")) == []

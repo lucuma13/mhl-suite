@@ -40,7 +40,7 @@ from lxml import etree
 from mhl_suite import __version__, hashing
 from mhl_suite import ascmhl_dirhash as dirhash
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import ASC_FORMATS, asc_check
+from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_check
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
     CHAIN_FILENAME,
@@ -418,9 +418,7 @@ def _resolve_algorithms(algorithms: "Sequence[str]") -> "tuple[str, ...]":
     """Validate and de-duplicate the requested ASC hash formats (order kept)."""
     for name in algorithms:
         if name not in ASC_FORMATS:
-            raise AscmhlGenerateError(
-                f"Error: unsupported algorithm '{name}' (choose from {', '.join(sorted(ASC_FORMATS))})"
-            )
+            raise AscmhlGenerateError(f"'{name}' is not a supported algorithm (choose from {', '.join(ASC_NAMES)})")
     return tuple(dict.fromkeys(algorithms))
 
 
@@ -492,7 +490,7 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
     lines = []
     for group in sorted(collisions, key=lambda g: sort_key(g[0])):
         scoped = [_scope_path(prefix, r) for r in group]
-        lines.append(f"Error: {len(group)} names are Unicode-equivalent forms of the same name:")
+        lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
         lines.extend(f"    {r}  ({r.encode('utf-8')!r})" for r in scoped)
     lines.append("Rename the files so no two names are equivalent, and retry.")
     raise AscmhlGenerateError("\n".join(lines))
@@ -910,7 +908,7 @@ def generate_ascmhl(
 
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
-        msg = f"Error: '{root}' is not a directory"
+        msg = f"'{root}' is not a directory"
         variant = normalization_variant_on_disk(os.fspath(root))
         if variant is not None and os.path.isdir(variant):
             msg += f"\n  A directory with a different Unicode normalization exists - did you mean:\n    {variant}"
@@ -997,14 +995,13 @@ def initiate_from_records(
     """
     algorithms = _resolve_algorithms(algorithms)
     if not algorithms:
-        raise AscmhlGenerateError("Error: no algorithm given")
+        raise AscmhlGenerateError("no algorithm given")
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
-        raise AscmhlGenerateError(f"Error: '{root}' is not a directory")
+        raise AscmhlGenerateError(f"'{root}' is not a directory")
     if (root / ASCMHL_FOLDER).exists():
         raise AscmhlGenerateError(
-            f"Error: '{root}' already has an ASC MHL history\n"
-            "  Use `generate` to verify it and append a new generation."
+            f"'{root}' already has an ASC MHL history\n  Use `generate` to verify it and append a new generation."
         )
 
     history = History(root=root, generations=[])
@@ -1034,7 +1031,7 @@ def initiate_from_records(
             continue
         absent = [fmt for fmt in algorithms if fmt not in record.digests]
         if absent:
-            raise AscmhlGenerateError(f"Error: no {', '.join(absent)} digest recorded for {record.rel_path}")
+            raise AscmhlGenerateError(f"'{record.rel_path}' has no {', '.join(absent)} digest recorded")
         item = _FileItem(
             abs_path=os.fspath(root / record.rel_path),
             rel=record.rel_path,
@@ -1048,7 +1045,7 @@ def initiate_from_records(
         node_for(os.path.dirname(record.rel_path)).files.append(item)
         files.append(item)
     if not files:
-        raise AscmhlGenerateError("Error: nothing to record")
+        raise AscmhlGenerateError("nothing to record")
 
     level = _Level(
         prefix="", history=history, merged_ignores=merged_ignores, tree=tree, files=files, recorded=[], children=[]
@@ -1081,5 +1078,5 @@ def initiate_from_records(
     result = GenerateResult(report=VerifyReport(), generate_code=ExitCode.OK)
     _write_generation(level, manifest, op_start, result)
     if result.write_failures:
-        raise AscmhlGenerateError(f"Error: {result.write_failures[0]}")
+        raise AscmhlGenerateError(str(result.write_failures[0]))
     return result.manifests_written[0]

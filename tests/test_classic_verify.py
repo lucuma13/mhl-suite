@@ -180,36 +180,39 @@ class TestVerify:
         assert yielded == ["visible.bin"]
 
     def test_verify_directory_argument(self, mhl_cli, tmp_path):
-        """Passing a directory to verify should exit 1 with an error on stderr."""
+        """Passing a directory to verify should exit 2 with an error on stderr."""
         rc, _, err = mhl_cli(["verify", str(tmp_path)])
-        assert rc == 1
+        assert rc == 2
         assert "directory" in err.lower()
 
     def test_verify_ascmhl_directory(self, mhl_cli, tmp_path):
-        """Passing an 'ascmhl' directory should exit 1 and mention mhlver."""
+        """Passing an 'ascmhl' directory should exit 2 and mention mhlver."""
         ascmhl_dir = tmp_path / "ascmhl"
         ascmhl_dir.mkdir()
         rc, _, err = mhl_cli(["verify", str(ascmhl_dir)])
-        assert rc == 1
+        assert rc == 2
         assert "mhlver" in err.lower()
 
     def test_verify_ascmhl_v2_manifest(self, mhl_cli):
-        """An ASC MHL v2 .mhl manifest must be rejected (exit 1, mhlver hint).
+        """An ASC MHL v2 .mhl manifest must be rejected (exit 2; mhlver hint).
 
-        Its <hash> entries use <path> not <file>, so the v1 verify loop would skip them all and falsely exit 0 - this
-        guards that regression.
+        Its <hash> entries use <path> not <file>, so the v1 verify loop would
+        skip them all and falsely exit 0 - this guards that regression.
         """
         fixture = Path(__file__).parent / "fixtures" / "silverstack_ascmhl_example.mhl"
         rc, _, err = mhl_cli(["verify", str(fixture)])
-        assert rc == 1
+        assert rc == 2
         assert "mhlver" in err.lower()
 
     def test_verify_non_mhl_file(self, mhl_cli, tmp_path):
-        """Passing a file without a .mhl extension should exit 1 with an error on stderr."""
+        """
+        Passing a file without a .mhl extension should exit 2 with an error on
+        stderr.
+        """
         bad = tmp_path / "manifest.xml"
         bad.write_bytes(b"<hashlist/>")
         rc, _, err = mhl_cli(["verify", str(bad)])
-        assert rc == 1
+        assert rc == 2
         assert ".mhl" in err.lower()
 
     def test_verify_malformed_xml(self, mhl_cli, tmp_path):
@@ -222,7 +225,9 @@ class TestVerify:
         assert "line 1" in err
 
     def test_verify_path_traversal_blocked(self, mhl_cli, tmp_path):
-        """A manifest with ../ paths must NOT escape the manifest's directory."""
+        """
+        A manifest with ../ paths must NOT escape the manifest's directory.
+        """
         outside = tmp_path.parent / "outside_secret.bin"
         outside.write_bytes(b"secret data")
         try:
@@ -703,10 +708,10 @@ class TestVerifyNullAndHashEdgeCases:
     Relocated from a misnamed grab-bag (TestGetXsdPathFallbackPaths) in the old schema test file - these exercise
     verify, not XSD path resolution."""
 
-    def test_verify_file_not_found_exits_1(self, mhl_cli, tmp_path):
-        """verify on a nonexistent .mhl file must exit 1."""
+    def test_verify_file_not_found_exits_2(self, mhl_cli, tmp_path):
+        """verify on a nonexistent .mhl file must exit 2."""
         rc, _, err = mhl_cli(["verify", str(tmp_path / "ghost.mhl")])
-        assert rc == 1
+        assert rc == 2
         assert "not found" in err.lower() or "error" in err.lower()
 
     def test_hash_element_without_file_child_is_skipped(self, mhl_cli, tmp_path):

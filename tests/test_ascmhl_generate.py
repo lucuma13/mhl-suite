@@ -206,7 +206,7 @@ class TestSealInitiate:
         assert "<roothash>" in text  # the (empty) root still has a pair
 
     def test_rejects_unknown_algorithm_and_missing_directory(self, tmp_path):
-        with pytest.raises(AscmhlGenerateError, match="unsupported algorithm"):
+        with pytest.raises(AscmhlGenerateError, match="is not a supported algorithm"):
             generate_ascmhl(tmp_path, GenerateOptions(algorithms=("xxh32",)))
         with pytest.raises(AscmhlGenerateError, match="is not a directory"):
             generate_ascmhl(tmp_path / "absent", GenerateOptions())

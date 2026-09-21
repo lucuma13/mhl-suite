@@ -11,7 +11,7 @@ import pytest
 import xxhash
 
 from mhl_suite import algorithms
-from mhl_suite.algorithms import CLASSIC_KEYS, asc_canonical_name, classic_seal_algorithm, classic_seal_tag, get_hash
+from mhl_suite.algorithms import asc_canonical_name, classic_seal_algorithm, classic_seal_tag, get_hash
 
 
 def _le_hex(value: int, nbytes: int) -> str:
@@ -31,14 +31,19 @@ class TestGetHash:
 
 
 class TestClassicSealKeys:
-    """Every accepted classic seal key resolves to both a manifest tag and an
-    algorithm - the two lookups share the alias keyset, so no spelling (e.g.
-    xxh64) can pass CLI validation and then fail at hash time."""
+    """Every accepted classic seal spelling resolves to a canonical name, a
+    manifest tag and an algorithm - the lookups share the alias keyset, so no
+    spelling (e.g. xxh64) can pass CLI validation and then fail at hash time."""
 
-    @pytest.mark.parametrize("key", sorted(CLASSIC_KEYS))
-    def test_key_resolves_to_tag_and_algorithm(self, key):
-        assert classic_seal_tag(key) in algorithms.CLASSIC_TAGS
-        assert classic_seal_algorithm(key).name in algorithms.ALGORITHMS
+    @pytest.mark.parametrize("key", [*algorithms.CLASSIC_NAMES, "xxhash", "xxhash64", "xxhash64be", "XXH64"])
+    def test_key_resolves_to_name_tag_and_algorithm(self, key):
+        assert algorithms.classic_canonical_name(key) in algorithms.CLASSIC_NAMES
+        assert classic_seal_tag(key.lower()) in algorithms.CLASSIC_TAGS
+        assert classic_seal_algorithm(key.lower()).name in algorithms.ALGORITHMS
+
+    @pytest.mark.parametrize("key", ["sha256", "xxh128", "null", "all", ""])
+    def test_unknown_spelling_resolves_to_none(self, key):
+        assert algorithms.classic_canonical_name(key) is None
 
 
 class TestAscCanonicalName:

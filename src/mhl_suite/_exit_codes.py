@@ -16,8 +16,7 @@ class ExitCode(IntEnum):
 
     # --- success / catch-all -------------------------------------------------
     OK = 0
-    # Bad invocation (path is not an MHL file, bad argument) or an internal
-    # error (e.g. broken install)
+    # The named thing is broken, or the tool failed on it.
     ERROR = 1
 
     # --- 1x: file content disagrees with the manifest ------------------------

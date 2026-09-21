@@ -24,76 +24,67 @@ from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import (
     ALGORITHMS,
-    CLASSIC_CANONICAL_KEYS,
-    CLASSIC_KEYS,
+    CLASSIC_NAMES,
     NULL_TAG,
+    classic_canonical_name,
     classic_canonical_tag,
-    classic_seal_tag,
 )
 from mhl_suite.classic_seal import SealError, SealRecord, seal_classic, seal_classic_records
 from mhl_suite.classic_verify import MalformedManifestError, NotManifestError, verify_classic
-from mhl_suite.cli._common import provenance, run_refactor
+from mhl_suite.cli._common import (
+    add_refactor_parser,
+    add_schema_check_parser,
+    build_parser,
+    combine_selection,
+    dispatch_bare_argument,
+    fail,
+    hint_algorithm_flag,
+    parse_algorithm_list,
+    parse_and_run,
+    parse_selection,
+    print_lines,
+    provenance,
+    run_refactor,
+)
 from mhl_suite.discovery import is_ascmhl_v2
-from mhl_suite.osutils import normalization_variant_on_disk, to_terminal_sep
+from mhl_suite.osutils import normalization_variant_on_disk
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, render_verify_lines
 from mhl_suite.xsd_check import classic_schema_report
 
 # -----------------------------------------------------------------------------
-# Path guards (CLI-side: they write to stderr and exit)
+# Argument types
 # -----------------------------------------------------------------------------
 
+_USE_MHLVER = "simple-mhl only handles classic MHL files; mhlver verifies ASC MHL"
 
-def _validate_mhl_path(mhl_file: str) -> None:
+
+def classic_manifest_path(value: str) -> str:
     """
-    Validate that `mhl_file` is a readable MHL file path, exiting with a
-    structured error message if not. Covers: path does not exist (with a
-    Unicode-normalization "did you mean" hint), path is a directory (with a
-    specific hint for ASC MHL v2 packages), path lacks a .mhl extension.
+    argparse type= for `verify`'s path: an existing classic .mhl file. Anything
+    else is a usage error (2), the mirror of advanced-mhl's history_path: not
+    found (with the Unicode-normalization "did you mean" hint), a directory
+    (naming mhlver when it is an ascmhl/ history), the wrong extension, or an
+    ASC MHL manifest. Malformed XML is left to the engine (40): is_ascmhl_v2
+    swallows parse errors and answers False.
     """
-    if not os.path.exists(mhl_file):
-        msg = f"Error: '{mhl_file}' not found\n"
-        variant = normalization_variant_on_disk(mhl_file)
+    if not os.path.exists(value):
+        msg = f"'{value}' not found"
+        variant = normalization_variant_on_disk(value)
         if variant is not None:
-            shown = variant if os.path.isabs(mhl_file) else os.path.relpath(variant)
-            msg += f"  A path with a different Unicode normalization exists - did you mean:\n    {shown}\n"
-        sys.stderr.write(msg)
-        sys.exit(ExitCode.ERROR)
-    if os.path.isdir(mhl_file):
-        if os.path.basename(os.path.normpath(mhl_file)) == "ascmhl":
-            sys.stderr.write(
-                f"Error: '{mhl_file}' is an ASC MHL v2 package directory.\n"
-                "  simple-mhl only handles classic MHL files. "
-                "You may want to use mhlver to verify this ASC MHL.\n"
-            )
-        else:
-            sys.stderr.write(
-                f"Error: '{mhl_file}' is a directory.\n"
-                "  The verify command requires a path to an MHL file (e.g. manifest.mhl).\n"
-            )
-        sys.exit(ExitCode.ERROR)
-    if not mhl_file.lower().endswith(".mhl"):
-        sys.stderr.write(
-            f"Error: '{mhl_file}' does not have a .mhl extension.\n"
-            "  The verify command requires a path to an MHL file (e.g. manifest.mhl).\n"
-        )
-        sys.exit(ExitCode.ERROR)
-
-
-def _reject_ascmhl_v2(mhl_file: str) -> None:
-    """
-    Reject an ASC MHL v2 manifest handed to simple-mhl, redirecting the
-    operator to mhlver. Malformed XML is left to verify_classic (which maps it
-    to exit 40), so is_ascmhl_v2 swallows parse errors and returns False here.
-    """
-    if is_ascmhl_v2(mhl_file):
-        sys.stderr.write(
-            f"Error: '{mhl_file}' is an ASC MHL v2 manifest.\n"
-            "  simple-mhl only handles classic MHL files. "
-            "You may want to use mhlver to verify this ASC MHL.\n"
-        )
-        sys.exit(ExitCode.ERROR)
+            shown = variant if os.path.isabs(value) else os.path.relpath(variant)
+            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {shown}"
+        raise argparse.ArgumentTypeError(msg)
+    if os.path.isdir(value):
+        if os.path.basename(os.path.normpath(value)) == "ascmhl":
+            raise argparse.ArgumentTypeError(f"'{value}' is an ASC MHL history\n  {_USE_MHLVER}")
+        raise argparse.ArgumentTypeError(f"'{value}' is a directory, a .mhl file was expected")
+    if not value.lower().endswith(".mhl"):
+        raise argparse.ArgumentTypeError(f"'{value}' is not a .mhl file")
+    if is_ascmhl_v2(value):
+        raise argparse.ArgumentTypeError(f"'{value}' is an ASC MHL manifest\n  {_USE_MHLVER}")
+    return value
 
 
 # -----------------------------------------------------------------------------
@@ -107,31 +98,25 @@ def verify(
     """
     Verify a classic MHL manifest and present the result on the terminal.
 
-    Thin wrapper over classic_verify.verify_classic: validates the path,
-    rejects ASC MHL v2, runs the engine, prints the rendered [OK]/[ERROR]
-    lines, then exits on the report's code.
+    Thin wrapper over classic_verify.verify_classic: runs the engine, prints the
+    rendered [OK]/[ERROR] lines, then exits on the report's code.
 
-    Exit codes (see _exit_codes.ExitCode): 0 clean, 1 not an MHL file, 2 bad
-    algorithm, 40 malformed XML, 10 missing files only, 11 hash mismatch (wins
-    over missing); size-only mode reports 13 for any size mismatch.
+    Exit codes (see _exit_codes.ExitCode): 0 clean, 2 wrong invocation (path not
+    found / not a .mhl file / ASC MHL / bad algorithm), 1 not an MHL manifest,
+    40 malformed XML, 10 missing files only, 11 hash mismatch (wins over
+    missing); size-only mode reports 13 for any size mismatch.
     """
-    _validate_mhl_path(mhl_file)
-    _reject_ascmhl_v2(mhl_file)
     try:
         report = verify_classic(mhl_file, algorithm=algorithm, size_only=size_only)
     except ValueError as e:
-        sys.stderr.write(f"Error: {e}\n")
-        sys.exit(2)
+        sys.exit(fail(e))
     except NotManifestError:
         sys.stderr.write(f"Error: '{mhl_file}' is not an MHL manifest\n")
         sys.exit(ExitCode.ERROR)
     except MalformedManifestError as e:
         sys.stderr.write(f"Error: '{mhl_file}' is not well-formed XML: {e}\n")
         sys.exit(ExitCode.MALFORMED_XML)
-    for line in render_verify_lines(report, verbose):
-        # Paths are stored forward-slash internally; the terminal is the one
-        # place we show the native separator.
-        print(to_terminal_sep(line))
+    print_lines(render_verify_lines(report, verbose))
     if report.code:
         sys.exit(report.code)
 
@@ -146,8 +131,7 @@ def seal(path: str, algorithms: "list[str]", verbose: bool, output_dir: "str | N
     try:
         seal_classic(path, algorithms, verbose, output_dir)
     except SealError as e:
-        sys.stderr.write(f"{e}\n")
-        sys.exit(2)
+        sys.exit(fail(e))
 
 
 # -----------------------------------------------------------------------------
@@ -172,7 +156,7 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
         tags = {fmt: tag for fmt, tag in tags.items() if tag is not None}
         if not tags:
             sys.stderr.write(
-                "Error: the report carries no checksum a classic MHL can record (md5, sha1, xxh64).\n"
+                "Error: the report carries no checksum a classic MHL can record (md5, sha1, xxh64)\n"
                 "  advanced-mhl refactor can record xxh3, xxh128 and c4 in an ASC MHL.\n"
             )
             sys.exit(2)  # the same report for every destination: no point going on
@@ -190,25 +174,10 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
         try:
             seal_classic_records(resolved.root, records, log=log, verbose=verbose, output_dir=output_dir)
         except SealError as e:
-            sys.stderr.write(f"{e}\n")
-            return 2
+            return fail(e)
         return 0
 
     run_refactor(report_paths, verbose, write)
-
-
-# -----------------------------------------------------------------------------
-# XSD schema validation
-# -----------------------------------------------------------------------------
-
-
-def validate_schema(mhl_file: str) -> None:
-    """Validate `mhl_file` against the bundled XSD, writing errors and exiting on failure."""
-    code, lines = classic_schema_report(mhl_file)
-    for line in lines:
-        sys.stderr.write(line + "\n")
-    if code:
-        sys.exit(code)
 
 
 # -----------------------------------------------------------------------------
@@ -216,117 +185,46 @@ def validate_schema(mhl_file: str) -> None:
 # -----------------------------------------------------------------------------
 
 
-def _dedup_keys_by_tag(keys: list[str]) -> list[str]:
+def _seal_name(name: str) -> "str | None":
+    """`null`, or the canonical classic name - so `xxhash` and `xxh64` collapse to one <xxhash64be>."""
+    return NULL_TAG if name == NULL_TAG else classic_canonical_name(name)
+
+
+def _verify_tag(name: str) -> "str | None":
     """
-    De-duplicate algorithm keys by their manifest tag, first occurrence wins,
-    so `xxhash` and `xxh64` together record a single <xxhash64be>.
+    The canonical manifest tag a verify selection compares against (aliases
+    collapse, e.g. xxh64 → xxhash64be).
     """
-    out: list[str] = []
-    seen_tags: set[str] = set()
-    for name in keys:
-        tag = classic_seal_tag(name)
-        if tag not in seen_tags:
-            seen_tags.add(tag)
-            out.append(name)
-    return out
+    return classic_canonical_tag(name) if classic_canonical_name(name) is not None else None
 
 
 def parse_algorithms(value: str) -> list[str]:
     """
-    argparse type= for `seal -a`: parse a comma-separated list of algorithm
-    names into a validated, de-duplicated list of keys.
-
-    Aliases resolving to the same manifest tag are collapsed (first wins).
-    `null` (no digest) is accepted here; its exclusivity is enforced later in
-    _resolve_seal_algorithms. Unknown names raise argparse.ArgumentTypeError,
-    which argparse turns into a usage error (exit 2).
+    argparse type= for `seal -a`: canonical names (or `null`, whose exclusivity
+    the engine enforces).
     """
-    keys: list[str] = []
-    for raw in value.split(","):
-        name = raw.strip().lower()
-        if not name:
-            continue
-        if name != NULL_TAG and name not in CLASSIC_KEYS:
-            raise argparse.ArgumentTypeError(
-                f"unsupported algorithm '{name}' (choose from {', '.join(sorted([*CLASSIC_CANONICAL_KEYS, NULL_TAG]))})"
-            )
-        keys.append(name)
-    if not keys:
-        raise argparse.ArgumentTypeError("no algorithm given")
-    return _dedup_keys_by_tag(keys)
+    return parse_algorithm_list(value, resolve=_seal_name, choices=[*CLASSIC_NAMES, NULL_TAG])
 
 
 def combine_seal_algorithms(parsed: "list[list[str]] | None") -> list[str]:
     """
-    Merge repeated `seal -a` occurrences into one de-duplicated key list.
-
-    With action="append" each `-a` yields its own parsed list, so `-a md5 -a
-    sha1` arrives as [["md5"], ["sha1"]]. None means no `-a` was given, so we
-    fall back to the default of xxh64 (written as <xxhash64be>).
+    Merge repeated `seal -a` occurrences in order; no `-a` at all means the
+    default, xxh64.
     """
     if not parsed:
         return ["xxh64"]
-    flat = [name for group in parsed for name in group]
-    return _dedup_keys_by_tag(flat)
+    return list(dict.fromkeys(name for group in parsed for name in group))
 
 
 def parse_verify_algorithms(value: str) -> "str | list[str]":
     """
-    argparse type= for `verify -a`: parse a comma-separated list of algorithm
-    names or the keyword 'all'.
-
-    Returns the VERIFY_ALL sentinel if 'all' appears anywhere (it supersedes
-    any specific names), otherwise a de-duplicated list of canonical manifest
-    tags (aliases collapse, e.g. xxhash/xxh64 → xxhash64be). Unknown names
-    raise argparse.ArgumentTypeError, which argparse turns into a usage error
-    (exit 2).
+    argparse type= for `verify -a`: canonical manifest tags, or `all`
+    (VERIFY_ALL).
     """
-    names = [raw.strip().lower() for raw in value.split(",")]
-    names = [n for n in names if n]
-    if not names:
-        raise argparse.ArgumentTypeError("no algorithm given")
-    if VERIFY_ALL in names:
-        return VERIFY_ALL
-    tags: list[str] = []
-    seen: set[str] = set()
-    for name in names:
-        if name not in CLASSIC_KEYS:
-            raise argparse.ArgumentTypeError(
-                f"unsupported algorithm '{name}' (choose from all, {', '.join(sorted(CLASSIC_CANONICAL_KEYS))})"
-            )
-        tag = classic_canonical_tag(name)
-        if tag not in seen:
-            seen.add(tag)
-            tags.append(tag)
-    return tags
+    return parse_selection(value, resolve=_verify_tag, choices=[*CLASSIC_NAMES, VERIFY_ALL])
 
 
-def combine_verify_algorithms(
-    parsed: "list[str | list[str]] | None",
-) -> "str | list[str] | None":
-    """
-    Merge repeated `verify -a` occurrences into one selection.
-
-    With action="append" each `-a` yields its own parsed value. None means no
-    `-a` was given (verify the fastest available). 'all' supersedes any
-    specific names, and specific tags are flattened and de-duplicated in
-    order.
-    """
-    if not parsed:
-        return None
-    if VERIFY_ALL in parsed:
-        return VERIFY_ALL
-    tags: list[str] = []
-    seen: set[str] = set()
-    for group in parsed:
-        for tag in group:
-            if tag not in seen:
-                seen.add(tag)
-                tags.append(tag)
-    return tags
-
-
-_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
+_SUBCOMMANDS = {"seal", "verify", "refactor", "xsd-schema-check"}
 
 
 def main() -> None:
@@ -335,50 +233,13 @@ def main() -> None:
 
 
 def _main() -> None:
-    # --- Smart dispatch ------------------------------------------------------
-    # When invoked without an explicit subcommand we inspect the sole
-    # positional argument (if there is exactly one) and infer the intended
-    # operation:
-    #
-    #   simple-mhl <directory>   →  simple-mhl seal <directory>
-    #   simple-mhl <file>.mhl    →  simple-mhl verify <file>.mhl
-    #
-    # This is done by rewriting sys.argv before argparse sees it, so all
-    # normal validation (choices=, required=, etc.) still applies. We only
-    # rewrite when the first token after the program name (and any leading
-    # global flags, so `simple-mhl -v <dir>` works like `simple-mhl <dir> -v`)
-    # is not already a recognised subcommand or flag.
-    _SUBCOMMANDS = {"seal", "verify", "refactor", "xsd-schema-check"}
-    _raw = sys.argv[1:]
-    _at = next((i for i, t in enumerate(_raw) if t not in _GLOBAL_FLAGS), len(_raw))
-    if _at < len(_raw) and _raw[_at] not in _SUBCOMMANDS and not _raw[_at].startswith("-"):
-        _candidate = _raw[_at]
-        if os.path.isdir(_candidate):
-            sys.argv[_at + 1 : _at + 1] = ["seal"]
-        elif _candidate.lower().endswith(".mhl"):
-            sys.argv[_at + 1 : _at + 1] = ["verify"]
-        # Anything else falls through to argparse's normal "invalid choice".
+    # Bare invocation: `simple-mhl <directory>` seals it, `simple-mhl
+    # <file>.mhl` verifies it.
+    dispatch_bare_argument(_SUBCOMMANDS, "seal", "verify")
 
-    # -v / --verbose is a global flag. default=SUPPRESS is essential: without it
-    # the subparser's own default would clobber a True set by the top-level
-    # parser; with SUPPRESS the attribute is only written when -v is actually
-    # present, so whichever parser sees it wins.
-    global_opts = argparse.ArgumentParser(add_help=False)
-    global_opts.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="display detailed logs",
+    parser, subparsers, global_opts = build_parser(
+        "simple-mhl", "Modern verification and sealing tool for classic MHL files"
     )
-
-    parser = argparse.ArgumentParser(
-        prog="simple-mhl",
-        description="Modern verification and sealing tool for classic MHL files",
-        parents=[global_opts],
-    )
-    parser.add_argument("--version", action="version", version=__version__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
 
     seal_p = subparsers.add_parser(
         "seal",
@@ -393,7 +254,7 @@ def _main() -> None:
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help="hash algorithm: xxh64 (default), md5, sha1, null (size-only)",
+        help=f"hash algorithm: {', '.join([*CLASSIC_NAMES, NULL_TAG])} (default: xxh64)",
     )
     seal_p.add_argument(
         "-S",
@@ -419,7 +280,7 @@ def _main() -> None:
     )
 
     verify_p = subparsers.add_parser("verify", help="verify an MHL file", parents=[global_opts])
-    verify_p.add_argument("path", help="path to MHL file")
+    verify_p.add_argument("path", type=classic_manifest_path, help="path to MHL file")
     verify_p.add_argument(
         "-a",
         "--algorithm",
@@ -427,7 +288,7 @@ def _main() -> None:
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help="hash algorithm: xxh64, md5, sha1, or all (default: fastest)",
+        help=f"hash algorithm: {', '.join([*CLASSIC_NAMES, VERIFY_ALL])} (default: fastest)",
     )
     verify_p.add_argument(
         "-S",
@@ -435,17 +296,13 @@ def _main() -> None:
         action="store_true",
         help="check file sizes only (skip hashing)",
     )
-    verify_p.set_defaults(func=lambda a: verify(a.path, a.verbose, combine_verify_algorithms(a.algorithm), a.size_only))
+    verify_p.set_defaults(func=lambda a: verify(a.path, a.verbose, combine_selection(a.algorithm), a.size_only))
 
-    refactor_p = subparsers.add_parser(
-        "refactor",
-        help="refactor a transfer report into an MHL",
-        parents=[global_opts],
-    )
-    refactor_p.add_argument(
-        "report",
-        nargs="+",
-        help="the offload tool's transfer report(s)",
+    refactor_p = add_refactor_parser(
+        subparsers,
+        global_opts,
+        verb_help="refactor a transfer report into an MHL",
+        report_help="the offload tool's transfer report(s)",
     )
     refactor_p.add_argument(
         "-o",
@@ -457,38 +314,15 @@ def _main() -> None:
     )
     refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.output_dir))
 
-    xsd_p = subparsers.add_parser(
-        "xsd-schema-check",
-        help="validate against the XML Schema Definition",
-        parents=[global_opts],
+    add_schema_check_parser(subparsers, global_opts, path_help="path to MHL file", report=classic_schema_report)
+
+    hint_algorithm_flag(
+        {
+            "seal": (seal_p, lambda name: name == NULL_TAG or classic_canonical_name(name) is not None),
+            "verify": (verify_p, lambda name: name == VERIFY_ALL or classic_canonical_name(name) is not None),
+        }
     )
-    xsd_p.add_argument("path", help="path to MHL file")
-    xsd_p.set_defaults(func=lambda a: validate_schema(a.path))
-
-    # --- '-h <algo>' (instead of -a <algo>) hint -----------------------------
-    # A user who typed 'seal -h xxhash' probably meant '-a xxhash' ('-h' for
-    # "hash" instead of -a for "algorithm"). So when '-h' is immediately
-    # followed by a valid algorithm name, we prepend a hint to the help menu.
-    _argv = sys.argv[1:]
-    for _i in range(len(_argv) - 1):
-        if _argv[_i] not in ("-h", "--help"):
-            continue
-        _sub = next((t for t in _argv[:_i] if t in _SUBCOMMANDS), None)
-        if _sub not in ("seal", "verify"):
-            continue
-        _valid = set(CLASSIC_KEYS) | ({VERIFY_ALL} if _sub == "verify" else {NULL_TAG})
-        _algo = _argv[_i + 1]
-        if _algo in _valid:
-            print(f"\nDid you mean '-a {_algo}' (-a / --algorithm)?\n", file=sys.stderr)
-            {"seal": seal_p, "verify": verify_p}[_sub].print_help()
-            sys.exit(2)
-
-    args = parser.parse_args()
-    # SUPPRESS leaves verbose unset when -v is given nowhere; normalise to
-    # False.
-    if not hasattr(args, "verbose"):
-        args.verbose = False
-    args.func(args)
+    parse_and_run(parser)
 
 
 if __name__ == "__main__":  # pragma: no cover

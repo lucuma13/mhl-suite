@@ -24,7 +24,7 @@ import sys
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -40,6 +40,9 @@ from mhl_suite.report import (
     _render_report,
 )
 from mhl_suite.update_checker import run_with_update_check
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # -----------------------------------------------------------------------------
 # Terminal colours
@@ -322,10 +325,9 @@ def _main() -> None:
             prog=f"mhlver {_SCHEMA_CHECK}",
             description="Validate every MHL file under a path against its XML Schema Definition.",
         )
-        _add_common_arguments(parser)
+        _add_common_arguments(parser, schema=True)
         args = parser.parse_args(raw[:at] + raw[at + 1 :])
-        src = _resolve_path(args.path, schema=True)
-        exit_status, _, _ = _run(src, args.verbose, schema=True)
+        exit_status, _, _ = _run(args.path, args.verbose, schema=True)
         sys.exit(exit_status)
 
     parser = argparse.ArgumentParser(
@@ -360,7 +362,7 @@ def _main() -> None:
     parser.add_argument("--version", action="version", version=__version__)
 
     args = parser.parse_args()
-    src = _resolve_path(args.path)
+    src = args.path
 
     # Write a report only if requested. Verify first, then open the file
     # (opening up front would leave an empty log behind when a directory turns
@@ -379,8 +381,8 @@ def _main() -> None:
     sys.exit(exit_status)
 
 
-def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
-    """What verify and the schema check share: -v and the path to walk."""
+def _add_common_arguments(parser: argparse.ArgumentParser, *, schema: bool = False) -> None:
+    """What verify and the schema check share: -v and the path to walk (vetted by walk_path)."""
     parser.add_argument(
         "-v",
         "--verbose",
@@ -391,35 +393,41 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "path",
         nargs="?",
         default=".",
+        type=walk_path(schema=schema),
         help="path to MHL file or directory (default: current directory)",
     )
 
 
-def _resolve_path(path: str, schema: bool = False) -> Path:
+def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
     """
-    The path to walk, absolute. Exit 2 when it does not exist (with a
-    normalization hint), or when it is a file that is no manifest: mhlver
-    takes a .mhl file - and, for the schema check, a chain/collection .xml -
-    or a directory to search. Anything else would be "verified" by whatever
-    the classic parser makes of it.
+    argparse type= for the path to walk, resolved absolute. A usage error (2)
+    when it does not exist or when it is a file that is no manifest: mhlver
+    takes a .mhl file - and, for the schema check, a chain/collection .xml - or
+    a directory to search. Anything else would be "verified" by whatever the
+    classic parser makes of it. argparse applies the type to the string default
+    too, so `.` goes through the same check.
     """
-    src = Path(path).resolve()
-    if not src.exists():
-        msg = f"Error: '{src}' not found"
-        # On a normalization-sensitive filesystem the typed path may differ from
-        # the on-disk name only in Unicode form; suggest the real spelling
-        # rather than silently failing.
-        variant = normalization_variant_on_disk(str(src))
-        if variant is not None:
-            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
-        log_error(msg)
-        sys.exit(2)
     accepted = (".mhl", ".xml") if schema else (".mhl",)
-    if src.is_file() and src.suffix.lower() not in accepted:
-        what = "a .mhl manifest or a chain/collection .xml" if schema else "a .mhl manifest"
-        log_error(f"Error: '{src}' is not an MHL file\n  mhlver takes {what}, or a directory to search")
-        sys.exit(2)
-    return src
+    what = "a .mhl manifest or a chain/collection .xml" if schema else "a .mhl manifest"
+
+    def vet(value: str) -> Path:
+        src = Path(value).resolve()
+        if not src.exists():
+            msg = f"'{src}' not found"
+            # On a normalization-sensitive filesystem the typed path may differ
+            # from the on-disk name only in Unicode form; suggest the real
+            # spelling rather than silently failing.
+            variant = normalization_variant_on_disk(str(src))
+            if variant is not None:
+                msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
+            raise argparse.ArgumentTypeError(msg)
+        if src.is_file() and src.suffix.lower() not in accepted:
+            raise argparse.ArgumentTypeError(
+                f"'{src}' is not an MHL file\n  mhlver takes {what}, or a directory to search"
+            )
+        return src
+
+    return vet
 
 
 def _item_display_name(item: DiscoveredItem) -> str:

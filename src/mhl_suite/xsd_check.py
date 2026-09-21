@@ -65,13 +65,13 @@ def _validate(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str
         tree = etree.parse(str(file_path))
         xsd = etree.XMLSchema(etree.parse(xsd_path))
     except etree.XMLSyntaxError as exc:
-        return ExitCode.MALFORMED_XML, [f"Error: XML parsing failed - {exc}"]
+        return ExitCode.MALFORMED_XML, [f"Error: '{file_path}' is not well-formed XML: {exc}"]
     except OSError as exc:
-        return ExitCode.MALFORMED_XML, [f"Error: file read failed - {exc}"]
+        return ExitCode.ERROR, [f"Error: '{file_path}' cannot be read: {exc.strerror or exc}"]
 
     if not xsd.validate(tree):
         return ExitCode.SCHEMA_NONCOMPLIANT, [
-            f"Error: XSD validation failed - {err.message} (line {err.line})" for err in xsd.error_log
+            f"Error: '{file_path}' does not match the XSD: {err.message} (line {err.line})" for err in xsd.error_log
         ]
     return ExitCode.OK, []
 

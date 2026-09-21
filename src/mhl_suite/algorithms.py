@@ -231,11 +231,9 @@ _CLASSIC_TAG_ALIASES: dict[str, str] = {**_CLASSIC_CANONICAL_ALIASES, **_CLASSIC
 # The distinct manifest element names seal writes (aliases collapse to these).
 CLASSIC_TAGS = frozenset(_CLASSIC_TAG_ALGORITHM)
 
-# The advertised classic algorithm vocabulary (null handled separately).
-CLASSIC_CANONICAL_KEYS = frozenset(_CLASSIC_CANONICAL_ALIASES)
-
-# Every accepted classic seal/verify CLI spelling, canonical and legacy.
-CLASSIC_KEYS = frozenset(_CLASSIC_TAG_ALIASES)
+# The canonical classic names in rank order. Accepted spellings are resolved by
+# classic_canonical_name, as asc_canonical_name does for ASC MHL.
+CLASSIC_NAMES = tuple(a.name for a in sorted(ALGORITHMS.values(), key=lambda a: a.rank) if a.classic_representable)
 
 # A 32-bit XXH32 in decimal is at most 10 digits (leading zeros might have been
 # stripped). A longer all-digit value under <xxhash> is therefore hex.
@@ -248,6 +246,15 @@ def classic_canonical_tag(name: str) -> str:
     tag; unknown / read-only tags pass through unchanged.
     """
     return _CLASSIC_TAG_ALIASES.get(name, name)
+
+
+def classic_canonical_name(name: str) -> "str | None":
+    """
+    The canonical classic algorithm name for a CLI spelling or None when it
+    names nothing a classic MHL can record (`null` is handled separately).
+    """
+    tag = _CLASSIC_TAG_ALIASES.get(name.lower())
+    return _CLASSIC_TAG_ALGORITHM[tag].name if tag is not None else None
 
 
 def classic_seal_tag(key: str) -> str:
@@ -342,6 +349,7 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
 # is every algorithm bar legacy xxh32. A <xxh32> element is not schema-valid and
 # is not accepted here.
 ASC_FORMATS: dict[str, Algorithm] = {a.name: a for a in ALGORITHMS.values() if a.asc_representable}
+ASC_NAMES = tuple(a.name for a in sorted(ASC_FORMATS.values(), key=lambda a: a.rank))  # in rank order, for help/errors
 
 # CLI input spellings accepted for an ASC MHL format besides its own name.
 _ASC_INPUT_ALIASES: dict[str, str] = {

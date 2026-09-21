@@ -85,28 +85,28 @@ class NoHistoryError(HistoryError):
     code = ExitCode.NO_HISTORY
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"Missing ASC MHL history at path {path}")
+        super().__init__(f"'{path}' has no ASC MHL history")
 
 
 class NoChainError(HistoryError):
     code = ExitCode.NO_CHAIN
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"Missing ASC MHL chain file for path {path}")
+        super().__init__(f"'{Path(path).parent}' has no chain file")
 
 
 class ModifiedManifestError(HistoryError):
     code = ExitCode.MODIFIED_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"Modified ASC MHL manifest in history at path {path}")
+        super().__init__(f"'{path}' was modified after the chain recorded it")
 
 
 class MissingManifestError(HistoryError):
     code = ExitCode.MISSING_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"Missing ASC MHL manifest in history at path {path}")
+        super().__init__(f"'{path}' is recorded in the chain but missing")
 
 
 class NotAscManifestError(HistoryError):
@@ -114,7 +114,7 @@ class NotAscManifestError(HistoryError):
     root, or a classic MHL)."""
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"Not an ASC MHL manifest: {path}")
+        super().__init__(f"'{path}' is not an ASC MHL manifest")
 
 
 class MalformedHistoryError(HistoryError):
@@ -123,14 +123,14 @@ class MalformedHistoryError(HistoryError):
     code = ExitCode.MALFORMED_XML
 
     def __init__(self, path: "str | Path", reason: str) -> None:
-        super().__init__(f"Malformed XML in ASC MHL history: {path}: {reason}")
+        super().__init__(f"'{path}' is not well-formed XML: {reason}")
 
 
 class UnchainedManifestError(HistoryError):
     code = ExitCode.UNCHAINED_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"ASC MHL manifest not recorded in the chain: {path}")
+        super().__init__(f"'{path}' is not recorded in the chain")
 
 
 # -----------------------------------------------------------------------------
@@ -861,7 +861,7 @@ def verify_ascmhl(
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)], size_only_mode=size_only)
     except OSError as err:
-        notice = f"Cannot read ASC MHL history: {err}"
+        notice = f"'{root}' cannot be read: {err.strerror or err}"
         return VerifyReport(code=ExitCode.ERROR, notices=[notice], size_only_mode=size_only)
 
     ignore = build_ignore_spec(history)

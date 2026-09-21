@@ -71,7 +71,7 @@ class TestGenerate:
 
         rc, _, err = ascmhl_cli(["generate", root, "-a", "sha256"])
         assert rc == 2
-        assert "unsupported algorithm" in err
+        assert "is not a supported algorithm" in err
 
     def test_default_algorithm_is_xxh128_for_a_new_history(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
@@ -118,6 +118,27 @@ class TestCheck:
         assert rc == 0
         assert generation_count(root) == 1
 
+    def test_all_checks_every_recorded_format(self, ascmhl_cli, tmp_path):
+        """`check -a all` verifies each recorded format, as simple-mhl verify does; the keyword supersedes names."""
+        root = tmp_path / "pkg"
+        make_tree(root, {"a.txt": b"x"})
+        assert ascmhl_cli(["generate", root, "-a", "md5,xxh64"])[0] == 0
+        rc, out, _ = ascmhl_cli(["check", "-v", "-a", "all", root])
+        assert rc == 0
+        assert "md5" in out
+        assert "xxh64" in out
+        rc, out, _ = ascmhl_cli(["check", "-v", "-a", "md5", "-a", "all", root])
+        assert rc == 0
+        assert "xxh64" in out
+
+    def test_all_is_check_only(self, ascmhl_cli, tmp_path):
+        """`all` names nothing to write; generate rejects it, listing the real names."""
+        root = tmp_path / "pkg"
+        make_tree(root, {"a.txt": b"x"})
+        rc, _, err = ascmhl_cli(["generate", root, "-a", "all"])
+        assert rc == 2
+        assert "'all' is not a supported algorithm (choose from xxh128, xxh3, xxh64, md5, sha1, c4)" in err
+
     def test_new_files_exit_21_under_verify_semantics(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
         (root / "b.txt").write_bytes(b"y")
@@ -130,7 +151,7 @@ class TestCheck:
         (tmp_path / "bare").mkdir()
         rc, _, err = ascmhl_cli(["check", tmp_path / "bare"])
         assert rc == 30
-        assert "Missing ASC MHL history" in err
+        assert "has no ASC MHL history" in err
 
     def test_unchained_generation_is_exit_34_for_check_and_generate(self, ascmhl_cli, tmp_path):
         """
@@ -198,7 +219,7 @@ class TestRename:
         (tmp_path / "a.txt").write_bytes(b"x")
         rc, _, err = ascmhl_cli(["rename", tmp_path / "a.txt", tmp_path / "b.txt"])
         assert rc == 30
-        assert "Missing ASC MHL history" in err
+        assert "has no ASC MHL history" in err
 
     def test_rename_usage_errors_exit_2(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x", "b.txt": b"y"})
@@ -267,8 +288,8 @@ class TestCheckAgainstPackingList:
     @pytest.mark.parametrize(
         ("content", "code", "text"),
         [
-            ("<x/>", 1, "Not an ASC MHL manifest"),
-            ('<hashlist version="1.1"><hash><file>a.txt</file><md5>0</md5></hash></hashlist>', 1, "Not an ASC MHL"),
+            ("<x/>", 1, "is not an ASC MHL manifest"),
+            ('<hashlist version="1.1"><hash><file>a.txt</file><md5>0</md5></hash></hashlist>', 1, "is not an ASC MHL"),
             ("<hashlist", 40, "not well-formed"),
         ],
     )
@@ -285,7 +306,7 @@ class TestCheckAgainstPackingList:
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
         rc, _, err = ascmhl_cli(["check", root, "--manifest", tmp_path / "nope.mhl"])
         assert rc == 2
-        assert "cannot read manifest" in err
+        assert "cannot be read" in err
 
 
 class TestSchemaCheck:
@@ -343,15 +364,6 @@ class TestSmartDispatch:
         assert rc == 0
         assert generation_count(root) == 2  # generate appended
 
-    def test_bare_directory_after_global_flag_generates(self, ascmhl_cli, tmp_path):
-        """`advanced-mhl -v <dir>` dispatches like `advanced-mhl <dir> -v`."""
-        root = tmp_path / "card"
-        make_tree(root, {"a.txt": b"x"})
-        rc, out, _ = ascmhl_cli(["-v", root])
-        assert rc == 0
-        assert generation_count(root) == 1
-        assert "a.txt" in out
-
     def test_bare_generation_file_stands_for_its_history(self, ascmhl_cli, tmp_path):
         """A generation .mhl stands for its history, as in mhlver: bare it generates; check/diff/flatten take it too."""
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
@@ -370,13 +382,6 @@ class TestSmartDispatch:
         assert rc == 2
         assert "not a generation of an ASC MHL history" in err
         assert "simple-mhl" in err
-
-    def test_bare_transfer_report_is_a_usage_error(self, ascmhl_cli, tmp_path):
-        report = tmp_path / "job.txt"
-        report.write_text("")
-        rc, _, err = ascmhl_cli([report])
-        assert rc == 2
-        assert "invalid choice" in err
 
     def test_version_flag(self, ascmhl_cli):
         rc, out, _ = ascmhl_cli(["--version"])

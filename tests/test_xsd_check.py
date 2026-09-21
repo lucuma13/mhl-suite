@@ -45,7 +45,7 @@ class TestSchemaCheck:
         )
         rc, _, err = mhl_cli(["xsd-schema-check", str(bad_mhl)])
         assert rc == 41
-        assert "XSD validation failed" in err
+        assert "does not match the XSD" in err
 
 
 class TestValidateSchemaXsdNotFound:
@@ -67,15 +67,29 @@ class TestValidateSchemaXsdNotFound:
         assert rc == 1
         assert "could not locate" in err.lower() or "mediahashlist" in err.lower()
 
-    def test_validate_schema_oserror_exits_40(self, mhl_cli, tmp_path):
-        """An OSError reading the MHL file (e.g. file disappears after the
-        existence check) must produce exit 40."""
-        # A directory masquerading as a .mhl file: lxml raises OSError trying
-        # to open it, and validate_schema maps that to exit 40.
+    def test_directory_argument_is_a_usage_error(self, mhl_cli, tmp_path):
+        """A directory is the wrong kind of argument: exit 2 before any parsing."""
         mhl_path = tmp_path / "broken.mhl"
         mhl_path.mkdir()
-        rc, _, _err = mhl_cli(["xsd-schema-check", str(mhl_path)])
-        assert rc == 40
+        rc, _, err = mhl_cli(["xsd-schema-check", str(mhl_path)])
+        assert rc == 2
+        assert "is a directory" in err
+
+    def test_missing_argument_is_a_usage_error(self, mhl_cli, tmp_path):
+        rc, _, err = mhl_cli(["xsd-schema-check", str(tmp_path / "ghost.mhl")])
+        assert rc == 2
+        assert "not found" in err
+
+    def test_oserror_inside_validation_is_exit_1(self, tmp_path):
+        """
+        A read failure the argparse gate could not foresee is an error (1), not
+        malformed XML (40).
+        """
+        d = tmp_path / "dir.mhl"
+        d.mkdir()
+        code, lines = xsd_check.classic_schema_report(d)
+        assert code == 1
+        assert lines
 
 
 class TestBundledXsdPathFallbackPaths:

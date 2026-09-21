@@ -69,21 +69,23 @@ def _iso(moment: datetime) -> str:
 # -----------------------------------------------------------------------------
 
 
-def diff_ascmhl(root_path: "str | Path") -> VerifyReport:
+def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) -> VerifyReport:
     """
     Report unknown files (on disk, neither recorded nor ignored) and missing
-    files (recorded, absent from disk) for the media directory rooted at `root_path`.
-    No hashes are computed. Report codes: unknown-files 21 beats
+    files (recorded, absent from disk) for the media directory rooted at
+    `root_path`. No hashes are computed. Report codes: unknown-files 21 beats
     missing 10; history-integrity failures surface as their pinned 3x codes,
-    exactly like verify_ascmhl.
+    exactly like verify_ascmhl. `history` lets a caller that already loaded the
+    History hand it over.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:
-        history = load_history(root)
+        if history is None:
+            history = load_history(root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
     except OSError as err:
-        return VerifyReport(code=ExitCode.ERROR, notices=[f"Cannot read ASC MHL history: {err}"])
+        return VerifyReport(code=ExitCode.ERROR, notices=[f"'{root}' cannot be read: {err.strerror or err}"])
 
     ignore = build_ignore_spec(history)
     recorded = collect_recorded(history, ignore)
@@ -151,21 +153,21 @@ def _rel_posix(path: Path, root: Path) -> str:
 def _validate_rename(old: Path, new: Path) -> Path:
     """Validate a rename request and return the owning history root."""
     if not os.path.lexists(old):
-        raise AscmhlGenerateError(f"Error: '{old}' not found")
+        raise AscmhlGenerateError(f"'{old}' not found")
     if old == new:
-        raise AscmhlGenerateError("Error: old and new path are identical")
+        raise AscmhlGenerateError("old and new path are identical")
     if os.path.lexists(new):
-        raise AscmhlGenerateError(f"Error: '{new}' already exists")
+        raise AscmhlGenerateError(f"'{new}' already exists")
     if not new.parent.is_dir():
-        raise AscmhlGenerateError(f"Error: '{new.parent}' is not a directory")
+        raise AscmhlGenerateError(f"'{new.parent}' is not a directory")
     history_root = _enclosing_history_root(old)
     if history_root is None:
         raise NoHistoryError(old)
     if _enclosing_history_root(new) != history_root:
-        raise AscmhlGenerateError("Error: cannot rename across ASC MHL history boundaries")
+        raise AscmhlGenerateError("cannot rename across ASC MHL history boundaries")
     for rel in (old.relative_to(history_root), new.relative_to(history_root)):
         if ASCMHL_FOLDER in rel.parts:
-            raise AscmhlGenerateError("Error: cannot rename inside an ascmhl folder")
+            raise AscmhlGenerateError("cannot rename inside an ascmhl folder")
     return history_root
 
 
@@ -265,7 +267,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     else:
         moved = [r for r in collect_recorded(level, ignore) if r.path == old_rel]
     if not moved:
-        raise AscmhlGenerateError(f"Error: '{old_rel}' is not recorded in the ASC MHL history at {history_root}")
+        raise AscmhlGenerateError(f"'{old_rel}' is not recorded in the ASC MHL history at {history_root}")
 
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []

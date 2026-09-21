@@ -83,14 +83,14 @@ class TestSeal:
 
     def test_empty_file_abort_lists_files_in_manifest_order(self, mhl_cli, tmp_path):
         """
-        The empty-file abort is raised after the sort, so its [ERROR] lines read
+        The empty-file abort is raised after the sort, so its lines read
         in the same order the manifest would have - not in the filesystem's.
         """
         make_tree(tmp_path, {"zz.bin": b"", "Alpha/a.bin": b"", "ok.bin": b"data"})
         rc, _, err = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
 
         assert rc != 0
-        assert re.findall(r"cannot seal empty file: (\S+)", err) == ["Alpha/a.bin", "zz.bin"]
+        assert re.findall(r"'(\S+)' is empty and cannot be sealed", err) == ["Alpha/a.bin", "zz.bin"]
 
     def test_manifest_paths_use_forward_slashes(self, mhl_cli, tmp_path):
         """Nested <file> entries are always forward-slash, never the native separator, so the manifest is portable
@@ -296,7 +296,7 @@ class TestSeal:
         sibling.mkdir()
         rc, _, err = mhl_cli(["seal", str(shoot), "-a", "md5", "-o", str(sibling)])
         assert rc == 2
-        assert "parent directory" in err
+        assert "one of its parents" in err
         # A descendant of the sealed tree is likewise rejected.
         descendant = shoot / "b"
         descendant.mkdir()

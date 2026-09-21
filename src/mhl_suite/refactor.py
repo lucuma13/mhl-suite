@@ -181,7 +181,7 @@ def _digests(path: str, labelled: "Iterable[tuple[str, str]]", unsupported: "lis
         if not digest or digest.upper() == "N/A":
             continue
         if not _valid_digest(name, digest):
-            raise ReportError(f"Error: malformed {label} digest {digest!r} for {path}")
+            raise ReportError(f"'{path}' has a malformed {label} digest {digest!r}")
         out.setdefault(name, digest)
     return out
 
@@ -233,7 +233,7 @@ def parse_report(path: str) -> TransferReport:
         with open(path, encoding="utf-8-sig", newline="") as fh:
             text = fh.read()
     except OSError as exc:
-        raise ReportError(f"Error: cannot read report '{path}': {exc.strerror or exc}") from None
+        raise ReportError(f"'{path}' cannot be read: {exc.strerror or exc}") from None
     first = text.split("\n", 1)[0].strip()
     modified = datetime.fromtimestamp(os.stat(path).st_mtime, UTC)
     if first.lower().startswith(SHOTPUT.lower()):
@@ -243,9 +243,9 @@ def parse_report(path: str) -> TransferReport:
     elif _OFFSHOOT_HEADER.match(first):
         parsed = _parse_offshoot(text)
     else:
-        raise ReportError(f"Error: '{path}' is not a transfer report (ShotPut Pro .txt/.csv, OffShoot .txt)")
+        raise ReportError(f"'{path}' is not a transfer report (ShotPut Pro .txt/.csv, OffShoot .txt)")
     if not parsed.items:
-        raise ReportError(f"Error: '{path}' lists no files")
+        raise ReportError(f"'{path}' lists no files")
     return TransferReport(
         path=path,
         tool=parsed.tool,
@@ -273,10 +273,10 @@ def load_job(paths: "list[str]") -> TransferReport:
     if len(reports) == 1:
         return reports[0]
     if len(reports) > 2:  # noqa: PLR2004 - a job has at most its two reports
-        raise ReportError("Error: pass one report, or both reports (.txt and .csv) of one ShotPut Pro job")
+        raise ReportError("pass one report, or both reports (.txt and .csv) of one ShotPut Pro job")
     report, companion = reports
     if {report.tool, companion.tool} != {SHOTPUT}:
-        raise ReportError(f"Error: '{report.name}' and '{companion.name}' are not both ShotPut Pro reports of one job")
+        raise ReportError(f"'{report.name}' and '{companion.name}' are not both ShotPut Pro reports of one job")
     return _merge_shotput_pair(report, companion)
 
 
@@ -287,7 +287,7 @@ def _merge_shotput_pair(report: TransferReport, companion: TransferReport) -> Tr
         return sorted((e.path, e.digests) for item in r.items for e in (item.source, *item.destinations))
 
     if facts(report) != facts(companion):
-        raise ReportError(f"Error: '{report.name}' and '{companion.name}' do not describe the same files and digests")
+        raise ReportError(f"'{report.name}' and '{companion.name}' do not describe the same files and digests")
     by_path = {e.path: e for item in companion.items for e in (item.source, *item.destinations)}
 
     def better(mine: "datetime | None", theirs: "datetime | None") -> "datetime | None":
@@ -516,7 +516,7 @@ def _parse_offshoot(text: str) -> _Parsed:
         pairs = dict(block)
         rel = pairs.get("Path", "").strip()
         if not rel or destination is None:
-            raise ReportError("Error: OffShoot log lists a file without a path or destination")
+            raise ReportError("OffShoot log lists a file without a path or destination")
         labelled = [(hash_type or "Hash", pairs["Hash"])] if "Hash" in pairs else []
         labelled += [(k, v) for k, v in block if k not in ("Path", "Size", "Status", "Hash")]
         digests = _digests(rel, labelled, unsupported)
@@ -636,7 +636,7 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     formats = list(files[0].digests) if files else []
     for f in files:
         if set(f.digests) != set(formats):
-            raise ReportError(f"Error: inconsistent checksum columns: {f.rel_path} lacks {', '.join(formats)}")
+            raise ReportError(f"'{f.rel_path}' lacks {', '.join(formats)} (inconsistent checksum columns)")
     return ResolvedRoot(root, files, directories, skipped, missing, formats, report.date_source)
 
 

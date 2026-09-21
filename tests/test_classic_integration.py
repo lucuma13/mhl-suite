@@ -774,7 +774,7 @@ class TestSchemaShapedClassicMhlFuzz:
             mhl = tmp_path / f"fuzz_{i}.mhl"
             mhl.write_bytes(_build_classic_fuzz_manifest(rng))
             rc, _, _ = mhl_cli(["verify", str(mhl)])
-            assert rc in {0, 1, 10, 11, 13, 40, 41}, f"verify exit {rc} on fuzz iteration {i}"
+            assert rc in {0, 1, 2, 10, 11, 13, 40, 41}, f"verify exit {rc} on fuzz iteration {i}"
 
     def test_verify_tampered_size_on_existing_files(self, mhl_cli, tmp_path):
         """

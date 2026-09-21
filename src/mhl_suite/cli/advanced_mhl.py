@@ -28,7 +28,7 @@ from lxml import etree
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import ASC_FORMATS, asc_canonical_name
+from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_canonical_name
 from mhl_suite.ascmhl_generate import (
     DEFAULT_ALGORITHM,
     AscmhlGenerateError,
@@ -38,14 +38,27 @@ from mhl_suite.ascmhl_generate import (
     generate_ascmhl,
     initiate_from_records,
 )
-from mhl_suite.ascmhl_history import ASCMHL_FOLDER, HistoryError, NoHistoryError, load_manifest, verify_ascmhl
+from mhl_suite.ascmhl_history import History, HistoryError, load_history, load_manifest, verify_ascmhl
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
-from mhl_suite.cli._common import provenance, run_refactor
+from mhl_suite.cli._common import (
+    add_refactor_parser,
+    add_schema_check_parser,
+    build_parser,
+    combine_selection,
+    dispatch_bare_argument,
+    fail,
+    hint_algorithm_flag,
+    parse_algorithm_list,
+    parse_and_run,
+    parse_selection,
+    print_lines,
+    provenance,
+    run_refactor,
+)
 from mhl_suite.discovery import AscmhlHistory, classify
-from mhl_suite.osutils import to_terminal_sep
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
-from mhl_suite.verify import VerifyReport, render_generate_lines, render_verify_lines
+from mhl_suite.verify import VERIFY_ALL, VerifyReport, render_generate_lines, render_verify_lines
 from mhl_suite.xsd_check import ascmhl_schema_report
 
 # -----------------------------------------------------------------------------
@@ -54,22 +67,13 @@ from mhl_suite.xsd_check import ascmhl_schema_report
 
 
 def parse_asc_algorithms(value: str) -> list[str]:
-    """
-    argparse type= for `-a`: a comma-separated list of hash format names,
-    canonicalised to the closed XSD set and de-duplicated in order.
-    """
-    raw_names = [raw.strip() for raw in value.split(",") if raw.strip()]
-    if not raw_names:
-        raise argparse.ArgumentTypeError("no algorithm given")
-    names = []
-    for raw in raw_names:
-        name = asc_canonical_name(raw)
-        if name is None:
-            raise argparse.ArgumentTypeError(
-                f"unsupported algorithm '{raw.lower()}' (choose from {', '.join(sorted(ASC_FORMATS))})"
-            )
-        names.append(name)
-    return list(dict.fromkeys(names))
+    """argparse type= for `generate -a`: canonical ASC format names."""
+    return parse_algorithm_list(value, resolve=asc_canonical_name, choices=ASC_NAMES)
+
+
+def parse_check_algorithms(value: str) -> "str | list[str]":
+    """argparse type= for `check -a`: the names, or `all` (VERIFY_ALL - every recorded format)."""
+    return parse_selection(value, resolve=asc_canonical_name, choices=[*ASC_NAMES, VERIFY_ALL])
 
 
 def combine_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
@@ -89,9 +93,12 @@ def history_path(value: str) -> str:
     directory carrying the history - given directly, or by any of its
     generation files (`.../ascmhl/NNNN_*.mhl` resolves to `...`, as mhlver
     does; which generation is named makes no difference). A file that is not
-    a generation of an ASC MHL history is a usage error; a directory, or a
-    path that does not exist, is left to the engine.
+    a generation of an ASC MHL history, or a path that does not exist, is a
+    usage error; a directory is left to the engine (30 when it carries no
+    history).
     """
+    if not os.path.exists(value):
+        raise argparse.ArgumentTypeError(f"'{value}' not found")
     if not os.path.isfile(value):
         return value
     item = classify(Path(value))
@@ -109,18 +116,23 @@ def gather_ignore_patterns(patterns: "list[str] | None", spec_file: "str | None"
             with open(spec_file, encoding="utf-8") as fh:
                 out.extend(line.rstrip("\n") for line in fh if line.strip())
         except OSError as exc:
-            sys.stderr.write(f"Error: cannot read ignore spec '{spec_file}': {exc.strerror or exc}\n")
+            sys.stderr.write(f"Error: '{spec_file}' cannot be read: {exc.strerror or exc}\n")
             sys.exit(2)
     return tuple(out)
 
 
-def _fail(error: Exception) -> "int":
-    """Map an engine exception to (stderr text, exit code)."""
-    if isinstance(error, HistoryError):
-        sys.stderr.write(f"{error}\n")
-        return int(error.code)
-    sys.stderr.write(f"{error}\n")
-    return 2
+def _load(path: str) -> History:
+    """
+    The History under `path` for a read-only verb, or exit: a broken History is
+    the CLI's to present.
+    """
+    try:
+        return load_history(path)
+    except HistoryError as exc:
+        sys.exit(fail(exc))
+    except OSError as exc:
+        sys.stderr.write(f"Error: '{path}' cannot be read: {exc.strerror or exc}\n")
+        sys.exit(ExitCode.ERROR)
 
 
 # -----------------------------------------------------------------------------
@@ -129,13 +141,11 @@ def _fail(error: Exception) -> "int":
 
 
 def _print_report(report: VerifyReport, verbose: bool) -> None:
-    for line in render_verify_lines(report, verbose):
-        print(to_terminal_sep(line))
+    print_lines(render_verify_lines(report, verbose))
 
 
 def _print_generate_result(result: GenerateResult, verbose: bool) -> None:
-    for line in render_generate_lines(result.report, verbose):
-        print(to_terminal_sep(line))
+    print_lines(render_generate_lines(result.report, verbose))
     if verbose:
         for manifest in result.manifests_written:
             print(f"Created new generation: {manifest}")
@@ -149,7 +159,7 @@ def generate(
     try:
         result = generate_ascmhl(path, options)
     except (AscmhlGenerateError, HistoryError) as e:
-        sys.exit(_fail(e))
+        sys.exit(fail(e))
     _print_generate_result(result, verbose)
     if result.write_failures and result.generate_code == ExitCode.OK:
         sys.exit(ExitCode.ERROR)
@@ -158,7 +168,7 @@ def generate(
 
 def check(
     path: str,
-    algorithms: "tuple[str, ...] | None",
+    selection: "str | list[str] | None",
     size_only: bool,
     verbose: bool,
     manifest: "str | None" = None,
@@ -189,25 +199,23 @@ def check(
         try:
             history = load_manifest(manifest, path)
         except HistoryError as exc:
-            sys.exit(_fail(exc))
+            sys.exit(fail(exc))
         except etree.XMLSyntaxError as exc:
-            sys.stderr.write(f"Error: manifest '{manifest}' is not well-formed XML: {exc}\n")
+            sys.stderr.write(f"Error: '{manifest}' is not well-formed XML: {exc}\n")
             sys.exit(ExitCode.MALFORMED_XML)
         except OSError as exc:
-            sys.stderr.write(f"Error: cannot read manifest '{manifest}': {exc.strerror or exc}\n")
+            sys.stderr.write(f"Error: '{manifest}' cannot be read: {exc.strerror or exc}\n")
             sys.exit(2)
-    elif not os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
-        sys.exit(_fail(NoHistoryError(os.path.abspath(path))))
-    report = verify_ascmhl(
-        path, size_only=size_only, selection=list(algorithms) if algorithms else None, history=history
-    )
+    else:
+        history = _load(path)
+    report = verify_ascmhl(path, size_only=size_only, selection=selection, history=history)
     _print_report(report, verbose)
     sys.exit(int(report.code))
 
 
 def diff(path: str, verbose: bool) -> None:
     """Report unknown and missing files; no hashing, nothing written."""
-    report = diff_ascmhl(path)
+    report = diff_ascmhl(path, history=_load(path))
     _print_report(report, verbose)
     sys.exit(int(report.code))
 
@@ -221,7 +229,7 @@ def rename(old: str, new: str, verbose: bool) -> None:
     try:
         manifest, report = rename_ascmhl(old, new)
     except (AscmhlGenerateError, HistoryError) as e:
-        sys.exit(_fail(e))
+        sys.exit(fail(e))
     _print_report(report, verbose)
     if verbose and manifest is not None:
         print(f"Created new generation: {manifest}")
@@ -233,7 +241,7 @@ def flatten(path: str, destination: str, verbose: bool) -> None:
     try:
         packinglist, collection = flatten_ascmhl(path, destination)
     except (AscmhlGenerateError, HistoryError) as e:
-        sys.exit(_fail(e))
+        sys.exit(fail(e))
     print(f"Created packing list: {packinglist}")
     if verbose:
         print(f"Updated collection: {collection}")
@@ -252,7 +260,7 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
     def write(report: TransferReport, resolved: ResolvedRoot) -> int:
         if not resolved.formats:
             sys.stderr.write(
-                f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))}).\n"
+                f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))})\n"
             )
             sys.exit(2)  # the same report for every destination: no point going on
         records = [
@@ -270,24 +278,13 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
                 comment=provenance(report, resolved, creation_date=True, **derived),
             )
         except AscmhlGenerateError as e:
-            return _fail(e)
+            return fail(e)
         if verbose:
-            for f in resolved.files:
-                print(to_terminal_sep(f"[NEW] {f.rel_path}"))
+            print_lines(f"[NEW] {f.rel_path}" for f in resolved.files)
             print(f"Created new generation: {manifest}")
         return 0
 
     run_refactor(report_paths, verbose, write)
-
-
-def validate_schema(file_path: str) -> None:
-    """Validate a manifest (.mhl) or chain/collection (.xml) file against the bundled XSD."""
-    directory_file = file_path.lower().endswith(".xml")
-    code, lines = ascmhl_schema_report(file_path, directory_file=directory_file)
-    for line in lines:
-        sys.stderr.write(line + "\n")
-    if code:
-        sys.exit(code)
 
 
 # -----------------------------------------------------------------------------
@@ -295,30 +292,11 @@ def validate_schema(file_path: str) -> None:
 # -----------------------------------------------------------------------------
 
 _SUBCOMMANDS = {"generate", "check", "diff", "rename", "flatten", "refactor", "xsd-schema-check"}
-_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
 
 
 def main() -> None:
     """Console-script entry point: the CLI body runs inside the PyPI update check."""
     run_with_update_check("mhl-suite", __version__, _main)
-
-
-def _dispatch_bare_argument() -> None:
-    """
-    Smart dispatch: `advanced-mhl <dir>` and `advanced-mhl <generation.mhl>`
-    generate a new generation - creating the history when there is none and
-    verifying-and-appending when one already exists (spec 5.6.4), the .mhl
-    standing for its history as in mhlver. Use `check` for a read-only
-    verification. sys.argv is rewritten before argparse sees it, so all normal
-    validation still applies.
-    """
-    raw = sys.argv[1:]
-    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
-    if at == len(raw) or raw[at] in _SUBCOMMANDS or raw[at].startswith("-"):
-        return
-    if os.path.isdir(raw[at]) or raw[at].lower().endswith(".mhl"):
-        sys.argv[at + 1 : at + 1] = ["generate"]
-    # Anything else falls through to argparse's normal "invalid choice".
 
 
 def _add_generate_options(parser: argparse.ArgumentParser) -> None:
@@ -329,10 +307,7 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=(
-            f"hash format: {', '.join(sorted(ASC_FORMATS))}\n"
-            f"(default: the history's own; {DEFAULT_ALGORITHM} for a new history)"
-        ),
+        help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM})",
     )
     parser.add_argument(
         "--no-directory-hashes",
@@ -357,24 +332,11 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _main() -> None:
-    _dispatch_bare_argument()
+    # Bare invocation: `advanced-mhl <dir>` and `advanced-mhl <generation.mhl>`
+    # both generate.
+    dispatch_bare_argument(_SUBCOMMANDS, "generate", "generate")
 
-    global_opts = argparse.ArgumentParser(add_help=False)
-    global_opts.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="display detailed logs",
-    )
-
-    parser = argparse.ArgumentParser(
-        prog="advanced-mhl",
-        description="Modern tool for generating and verifying ASC MHL",
-        parents=[global_opts],
-    )
-    parser.add_argument("--version", action="version", version=__version__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser, subparsers, global_opts = build_parser("advanced-mhl", "Modern tool for generating and verifying ASC MHL")
 
     generate_p = subparsers.add_parser(
         "generate", help="verify data and write a new ASC MHL history generation", parents=[global_opts]
@@ -400,11 +362,11 @@ def _main() -> None:
     check_p.add_argument(
         "-a",
         "--algorithm",
-        type=parse_asc_algorithms,
+        type=parse_check_algorithms,
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"recorded hash format(s) to check against: {', '.join(sorted(ASC_FORMATS))} (default: the original)",
+        help=f"hash algorithm: {', '.join(ASC_NAMES)}, all (default: fastest)",
     )
     check_p.add_argument(
         "-S",
@@ -422,7 +384,7 @@ def _main() -> None:
     check_p.set_defaults(
         func=lambda a: check(
             a.path,
-            combine_algorithms(a.algorithm) if a.algorithm else None,
+            combine_selection(a.algorithm),
             a.size_only,
             a.verbose,
             a.manifest,
@@ -447,15 +409,11 @@ def _main() -> None:
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
     flatten_p.set_defaults(func=lambda a: flatten(a.path, a.destination, a.verbose))
 
-    refactor_p = subparsers.add_parser(
-        "refactor",
-        help="refactor a transfer report into an ASC MHL history",
-        parents=[global_opts],
-    )
-    refactor_p.add_argument(
-        "report",
-        nargs="+",
-        help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
+    refactor_p = add_refactor_parser(
+        subparsers,
+        global_opts,
+        verb_help="refactor a transfer report into an ASC MHL history",
+        report_help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
     )
     refactor_p.add_argument(
         "--no-directory-hashes",
@@ -465,16 +423,26 @@ def _main() -> None:
     )
     refactor_p.set_defaults(func=lambda a: refactor(a.report, a.directory_hashes, a.verbose))
 
-    xsd_p = subparsers.add_parser(
-        "xsd-schema-check", help="validate against the XML Schema Definition", parents=[global_opts]
+    add_schema_check_parser(
+        subparsers,
+        global_opts,
+        path_help="path to a .mhl manifest or ascmhl_chain/collection .xml",
+        report=_schema_report,
     )
-    xsd_p.add_argument("path", help="path to a .mhl manifest or ascmhl_chain/collection .xml")
-    xsd_p.set_defaults(func=lambda a: validate_schema(a.path))
 
-    args = parser.parse_args()
-    if not hasattr(args, "verbose"):
-        args.verbose = False
-    args.func(args)
+    hint_algorithm_flag(
+        {"generate": (generate_p, _is_asc_format), "check": (check_p, lambda n: n == VERIFY_ALL or _is_asc_format(n))}
+    )
+    parse_and_run(parser)
+
+
+def _is_asc_format(name: str) -> bool:
+    return asc_canonical_name(name) is not None
+
+
+def _schema_report(file_path: str) -> "tuple[int, list[str]]":
+    """A manifest (.mhl) against the manifest XSD, a chain/collection (.xml) against the directory XSD."""
+    return ascmhl_schema_report(file_path, directory_file=file_path.lower().endswith(".xml"))
 
 
 if __name__ == "__main__":  # pragma: no cover

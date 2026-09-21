@@ -22,7 +22,7 @@ from typing import BinaryIO
 from lxml import etree
 
 from mhl_suite import __version__, hashing
-from mhl_suite.algorithms import NULL_TAG, classic_seal_algorithm, classic_seal_tag
+from mhl_suite.algorithms import CLASSIC_NAMES, NULL_TAG, classic_seal_algorithm, classic_seal_tag
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
     colliding_identity_groups,
@@ -144,9 +144,10 @@ def _resolve_seal_algorithms(algorithms: "list[str]") -> list[str]:
             try:
                 classic_seal_tag(algorithm)
             except KeyError:
-                raise SealError(f"Error: unsupported algorithm '{algorithm}'") from None
+                choices = ", ".join([*CLASSIC_NAMES, NULL_TAG])
+                raise SealError(f"'{algorithm}' is not a supported algorithm (choose from {choices})") from None
     if NULL_TAG in algorithms and any(a != NULL_TAG for a in algorithms):
-        raise SealError("Error: 'null' cannot be combined with other algorithms")
+        raise SealError("'null' cannot be combined with other algorithms")
     seen_tags: set[str] = set()
     resolved: list[str] = []
     for a in algorithms:
@@ -172,9 +173,9 @@ def _resolve_output_dir(root: str, output_dir: "str | None") -> str:
         return root
     output_dir = os.path.abspath(output_dir)
     if not os.path.isdir(output_dir):
-        raise SealError(f"Error: output directory '{output_dir}' is not a directory")
+        raise SealError(f"'{output_dir}' is not a directory")
     if root != output_dir and not root.startswith(output_dir + os.sep):
-        raise SealError(f"Error: output directory '{output_dir}' must be the sealed directory or a parent directory")
+        raise SealError(f"'{output_dir}' is not the sealed directory or one of its parents")
     return output_dir
 
 
@@ -194,7 +195,7 @@ def _reject_empty_files(entries: "list[tuple[str, os.stat_result]]", root: str, 
     os.close(fd)
     os.unlink(mhl_path)
 
-    lines = [f"[ERROR] cannot seal empty file: {_relative_posix(fp, root)}" for fp in empty]
+    lines = [f"'{_relative_posix(fp, root)}' is empty and cannot be sealed" for fp in empty]
     lines.append("  Remove or exclude any empty files and retry.")
     raise SealError("\n".join(lines))
 
@@ -214,7 +215,7 @@ def _reject_name_collisions(entries: "list[tuple[str, os.stat_result]]", root: s
 
     lines = []
     for group in groups:
-        lines.append(f"[ERROR] cannot seal: {len(group)} names are Unicode-equivalent forms of the same name:")
+        lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
         lines.extend(f"    {rel}  ({rel.encode('utf-8')!r})" for rel in group)
     lines.append("  Rename the files so no two names are equivalent, and retry.")
     raise SealError("\n".join(lines))
@@ -423,7 +424,7 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
     root = os.path.abspath(root)
     if not os.path.isdir(root):
-        msg = f"Error: '{root}' is not a directory"
+        msg = f"'{root}' is not a directory"
         variant = normalization_variant_on_disk(root)
         if variant is not None and os.path.isdir(variant):
             msg += f"\n  A directory with a different Unicode normalization exists - did you mean:\n    {variant}"
@@ -536,9 +537,9 @@ def seal_classic_records(
     """
     root = os.path.abspath(root)
     if not os.path.isdir(root):
-        raise SealError(f"Error: '{root}' is not a directory")
+        raise SealError(f"'{root}' is not a directory")
     if not records:
-        raise SealError("Error: nothing to record")
+        raise SealError("nothing to record")
     output_dir = _resolve_output_dir(root, output_dir)
 
     op_start = datetime.now(UTC)
