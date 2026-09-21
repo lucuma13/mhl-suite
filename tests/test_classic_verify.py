@@ -640,6 +640,43 @@ class TestVerifyManifestOutcomes:
         assert report.malformed is True
         assert report.entries == []
 
+    @pytest.mark.parametrize(
+        "xml",
+        [
+            "<x/>",  # no records at all
+            "<x><hash><file>a</file><md5>0</md5></hash></x>",  # records under a foreign root
+            "<x><hashlist><hash><file>a</file><md5>0</md5></hash></hashlist></x>",  # hashlist nested, not root
+        ],
+    )
+    def test_xml_that_is_no_manifest_is_exit_1_not_a_vacuous_pass(self, mhl_cli, tmp_path, xml):
+        """Well-formed XML whose root is not <hashlist> is refused; zero records must never verify clean."""
+        mhl = tmp_path / "junk.mhl"
+        mhl.write_text(xml)
+        with pytest.raises(classic_verify.NotManifestError):
+            classic_verify.verify_classic(str(mhl))
+        rc, out, err = mhl_cli(["verify", str(mhl)])
+        assert (rc, out) == (1, "")
+        assert err == f"Error: '{mhl}' is not an MHL manifest\n"
+
+    def test_empty_hashlist_is_a_valid_manifest(self, tmp_path):
+        """A sealed empty directory: right root, no records, exit 0."""
+        mhl = tmp_path / "empty.mhl"
+        mhl.write_text('<?xml version="1.0"?><hashlist version="1.1"></hashlist>')
+        report = classic_verify.verify_classic(str(mhl))
+        assert (report.code, report.entries, report.notices) == (0, [], [])
+
+    @pytest.mark.parametrize("xml", ["<:/>", "<hashlist><:/></hashlist>"])
+    def test_namespace_error_is_malformed_wherever_it_sits(self, tmp_path, xml):
+        """
+        libxml2 logs `<:>` (not a QName) but keeps parsing, and lxml raises only
+        once the parse completes; the root peek reads the log instead, so a bad
+        root is 40 like a bad child.
+        """
+        mhl = tmp_path / "colon.mhl"
+        mhl.write_text(xml)
+        report = classic_verify.verify_classic(str(mhl))
+        assert (report.code, report.malformed) == (40, True)
+
 
 class TestVerifyNullAndHashEdgeCases:
     """Null-tag, hash-element, and uncomputable-hash edge cases for classic_verify.

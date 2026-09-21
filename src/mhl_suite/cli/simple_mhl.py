@@ -31,7 +31,7 @@ from mhl_suite.algorithms import (
     classic_seal_tag,
 )
 from mhl_suite.classic_seal import SealError, SealRecord, seal_classic, seal_classic_records
-from mhl_suite.classic_verify import verify_classic
+from mhl_suite.classic_verify import NotManifestError, verify_classic
 from mhl_suite.cli._common import provenance, run_refactor
 from mhl_suite.discovery import is_ascmhl_v2
 from mhl_suite.osutils import normalization_variant_on_disk, to_terminal_sep
@@ -122,6 +122,9 @@ def verify(
     except ValueError as e:
         sys.stderr.write(f"Error: {e}\n")
         sys.exit(2)
+    except NotManifestError:
+        sys.stderr.write(f"Error: '{mhl_file}' is not an MHL manifest\n")
+        sys.exit(ExitCode.ERROR)
     for line in render_verify_lines(report, verbose):
         # Paths are stored forward-slash internally; the terminal is the one
         # place we show the native separator.

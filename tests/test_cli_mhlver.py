@@ -1669,6 +1669,21 @@ class TestMain:
             assert rc == 2, name
             assert "is not an MHL file" in err, name
 
+    def test_walk_refuses_a_non_manifest_mhl(self, mhlver_cli, tmp_path):
+        """A .mhl that is not an MHL fails the run (exit 1) instead of contributing a vacuous pass."""
+        (tmp_path / "junk.mhl").write_text("<x/>")
+        rc, _, err = mhlver_cli([str(tmp_path)])
+        assert rc == 1
+        assert "🚨 Not an MHL manifest: junk.mhl" in err
+
+    def test_root_probe_uses_the_parser_verdict(self, mhlver_cli, tmp_path):
+        """`<:/>`: libxml2 logs a namespace error and carries on; the v2 probe reads the log, and the file is 40."""
+        colon = tmp_path / "colon.mhl"
+        colon.write_text("<:/>")
+        rc, _, err = mhlver_cli([str(colon)])
+        assert rc == 40
+        assert "Malformed XML" in err
+
     def test_exit_code_propagated_from_run(self, mhlver_cli, monkeypatch, tmp_path):
         """The exit code returned by _run becomes mhlver's exit code."""
         monkeypatch.setattr(mhlver, "_run", lambda *a, **kw: (40, [], True))

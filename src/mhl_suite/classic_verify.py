@@ -30,6 +30,12 @@ class MalformedManifestError(Exception):
     """The manifest is not well-formed / readable XML."""
 
 
+class NotManifestError(Exception):
+    """
+    Well-formed XML whose root element is not <hashlist> is not an MHL manifest.
+    """
+
+
 def _localname(tag: object) -> str:
     """
     Return the local-name part of a possibly-namespaced XML tag.
@@ -73,7 +79,8 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     """
     Stream `mhl_file` (iterparse, one <hash> element in memory at a time) into
     FileRecords. Raises MalformedManifestError when the file cannot be read or
-    parsed as XML - the caller maps that to ExitCode.MALFORMED_XML.
+    parsed as XML - the caller maps that to ExitCode.MALFORMED_XML - and
+    NotManifestError when it parses but it's not an MHL manifest.
 
     Per entry: the <file> path as recorded (forward slashes), every recognised
     hash element as a HashCheck (unrecognised formats are skipped exactly as if
@@ -86,6 +93,8 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     records: list[FileRecord] = []
     hash_bytes = 0
     try:
+        if _root_localname(mhl_file) != "hashlist":
+            raise NotManifestError(mhl_file)
         for _, h in etree.iterparse(mhl_file, events=("end",), tag="{*}hash"):
             file_el = h.find("{*}file")
             if file_el is None or file_el.text is None:
@@ -128,6 +137,18 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     except (etree.XMLSyntaxError, OSError) as exc:
         raise MalformedManifestError(str(exc)) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)
+
+
+def _root_localname(mhl_file: str) -> str:
+    """
+    The local name of the document's root element, from its start tag alone.
+    """
+    events = etree.iterparse(mhl_file, events=("start",))
+    for _, element in events:
+        if events.error_log:
+            raise MalformedManifestError(str(events.error_log[0]))
+        return _localname(element.tag)
+    return ""  # unreachable for well-formed XML: libxml2 rejects an empty document
 
 
 def _resolve_selection(algorithm: "str | list[str] | None") -> "str | list[str] | None":
@@ -204,9 +225,10 @@ def verify_classic(
     """
     Verify each file listed in `mhl_file` against its stored hash and return a
     structured VerifyReport. Never prints and never calls sys.exit - the caller
-    decides how to present the result (see the shared renderer (mhl_suite.verify)). `parsed` lets a
-    caller that already parsed the manifest (mhl_suite.discovery, for progress
-    weights) hand it over instead of parsing twice.
+    decides how to present the result (see the shared renderer
+    (mhl_suite.verify)). `parsed` lets a caller that already parsed the manifest
+    (mhl_suite.discovery, for progress weights) hand it over instead of parsing
+    twice.
 
     `algorithm` selects which recorded hash(es) to check: None (the fastest
     recorded), "all" (every recorded hash), or a list of canonical manifest
@@ -217,7 +239,8 @@ def verify_classic(
 
     Report codes (see _exit_codes.ExitCode): 0 clean, 40 malformed XML, 10
     missing only, 11 hash-mismatch/error (wins over missing); size-only mode
-    reports 13 for any size mismatch or per-file error.
+    reports 13 for any size mismatch or per-file error. Well-formed XML that is
+    not an MHL manifest raises NotManifestError for the caller to present.
     """
     selection = _resolve_selection(algorithm)
 

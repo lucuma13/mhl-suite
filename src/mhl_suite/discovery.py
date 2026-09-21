@@ -78,7 +78,10 @@ def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
     """
     try:
         with open(mhl_file, "rb") as f:
-            for _, root in etree.iterparse(f, events=("start",)):
+            events = etree.iterparse(f, events=("start",))
+            for _, root in events:
+                if events.error_log:  # libxml2's verdict on what it has read so far (see classic_verify)
+                    return False
                 ns = etree.QName(root).namespace
                 return ns == "urn:ASC:MHL:v2.0" or _is_newer_than_classic(root.get("version", ""))
     except (etree.XMLSyntaxError, OSError):
@@ -108,7 +111,7 @@ class ClassicManifest:
         if self._parsed is None and not self._load_failed:
             try:
                 self._parsed = classic_verify.parse_classic_manifest(str(self.path))
-            except classic_verify.MalformedManifestError:
+            except (classic_verify.MalformedManifestError, classic_verify.NotManifestError):
                 self._load_failed = True
         return self._parsed
 
@@ -282,10 +285,7 @@ def _emit(
 
 _CLASSICMHL_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("✅ MHL verified: {target}", "success"),
-    ExitCode.ERROR: (
-        "🚨 Verification Error: {target} - file not found or invalid argument (not an MHL file).",
-        "warning",
-    ),
+    ExitCode.ERROR: ("🚨 Not an MHL manifest: {target}", "warning"),
     ExitCode.MISSING: ("❌ Verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ Verification failed: {target}", "error"),
     ExitCode.SIZE_MISMATCH: ("❌ Verification failed: {target}", "error"),
@@ -405,7 +405,11 @@ def _verify_classic_item(
         _emit(emit, _CLASSICMHL_SCHEMA_RESULTS, code, item.label, "\n".join(lines))
         return code, None
 
-    report = verify_classic(str(item.path), size_only=size_only, on_progress=on_bytes, parsed=item.try_parsed())
+    try:
+        report = verify_classic(str(item.path), size_only=size_only, on_progress=on_bytes, parsed=item.try_parsed())
+    except classic_verify.NotManifestError:
+        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.ERROR, item.label, "")
+        return ExitCode.ERROR, None
     output = "\n".join(render_verify_lines(report, verbose))
     _emit(emit, _CLASSICMHL_RESULTS, report.code, item.label, output)
     return report.code, _manifest_result(item, report, _CLASSICMHL_RESULTS)
