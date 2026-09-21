@@ -17,7 +17,8 @@ from pathlib import Path
 from hypothesis import HealthCheck, assume, given, settings, strategies
 
 from mhl_suite import discovery
-from mhl_suite.discovery import AscmhlHistory, ClassicManifest
+from mhl_suite.ascmhl_ops import flatten_ascmhl
+from mhl_suite.discovery import AscmhlHistory, ClassicManifest, StandaloneManifest
 from mhl_suite.verify import VerifyReport
 
 from .helpers import make_mhl_with_size, make_package, make_tree
@@ -380,6 +381,67 @@ class TestVerifyItemDispatch:
         assert code == 11
         assert mr is not None
         assert mr.manifest_status == "error"
+
+
+class TestStandaloneManifestItem:
+    """
+    A standalone manifest paired with its root: never discovered, verified
+    read-only, schema-checked as a file.
+    """
+
+    def _item(self, tmp_path):
+        pkg = make_package(tmp_path / "pkg", {"a.bin": b"x" * 30, "sub/b.bin": b"y" * 20})
+        flatten_ascmhl(pkg, tmp_path / "out")
+        return StandaloneManifest(path=next((tmp_path / "out").glob("packinglist__*.mhl")), root=pkg)
+
+    def test_verifies_the_root_against_the_manifest(self, tmp_path):
+        item = self._item(tmp_path)
+        code, mr = discovery.verify_item(item, verbose=False, schema=False)
+        assert code == 0
+        assert mr is not None
+        assert mr.manifest_path == item.path
+        assert sorted(e.path for e in mr.file_results) == ["a.bin", "sub/b.bin"]
+
+    def test_loads_once(self, tmp_path):
+        item = self._item(tmp_path)
+        assert item.try_history() is item.load()
+
+    def test_weight_is_the_recorded_bytes(self, tmp_path):
+        item = self._item(tmp_path)
+        assert item.weight(size_only=False) == 50
+        assert item.weight(size_only=True) == 1
+
+    def test_unloadable_manifest_weighs_nothing_and_is_the_verify_verdict(self, tmp_path):
+        bad = tmp_path / "list.mhl"
+        bad.write_text("<x/>")
+        item = StandaloneManifest(path=bad, root=tmp_path)
+        assert item.weight(size_only=False) == 0
+        assert item.try_history() is None
+        code, mr = discovery.verify_item(item, verbose=False, schema=False)
+        assert code == 1
+        assert mr is not None
+        assert mr.manifest_status == "error"
+
+    def test_unreadable_manifest_is_an_error_with_the_reason(self, tmp_path, monkeypatch):
+        item = self._item(tmp_path)
+        emitted = []
+
+        def _boom(*_a, **_k):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(discovery.ascmhl_history, "load_manifest", _boom)
+        code, _mr = discovery.verify_item(item, verbose=False, schema=False, emit=emitted.append)
+        assert code == 1
+        (line,) = emitted
+        assert line.output == f"'{item.path}' cannot be read: Permission denied"
+
+    def test_schema_mode_validates_the_manifest_file(self, tmp_path):
+        item = self._item(tmp_path)
+        emitted = []
+        code, mr = discovery.verify_item(item, verbose=False, schema=True, emit=emitted.append)
+        assert code == 0
+        assert mr is None
+        assert emitted[0].label == item.path.name
 
 
 class TestItemWeights:

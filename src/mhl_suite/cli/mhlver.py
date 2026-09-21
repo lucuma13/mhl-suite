@@ -9,10 +9,11 @@ is the terminal front end - argument parsing, the rich progress bar, colour
 output, and the report file. It drives discovery.verify_item per manifest and
 renders each returned StatusLine to the terminal via _report_via_table.
 
-Verifying an ASC MHL History appends a new generation recording the results,
-as spec 5.6.4 requires; -R/--read-only keeps the check from writing anything
-(for locked/WORM media - it does not update the chain of custody). Classic MHL
-verification never writes either way.
+Verifying an ASC MHL History appends a new generation recording the results, as
+spec 5.6.4 requires; -R/--read-only keeps the check from writing anything (for
+locked/WORM media - it does not update the chain of custody). Classic MHL
+verification never writes either way, nor does `--manifest FILE`, which verifies
+the directory against a standalone ASC MHL manifest instead of walking it.
 
 Exit code policy: the first non-zero backend exit code becomes mhlver's exit
 code, so an automation script gets a meaningful signal even when many rolls
@@ -32,7 +33,15 @@ from rich.progress import BarColumn, Progress, TextColumn
 from rich.text import Text
 
 from mhl_suite import __version__
-from mhl_suite.discovery import AscmhlHistory, DiscoveredItem, StatusLine, discover, schema_check_file, verify_item
+from mhl_suite.discovery import (
+    AscmhlHistory,
+    DiscoveredItem,
+    StandaloneManifest,
+    StatusLine,
+    discover,
+    schema_check_file,
+    verify_item,
+)
 from mhl_suite.osutils import normalization_variant_on_disk, supports_color, to_terminal_sep
 from mhl_suite.report import (
     ManifestResult,
@@ -332,7 +341,10 @@ def _main() -> None:
 
     parser = argparse.ArgumentParser(
         prog="mhlver",
-        usage=f"mhlver [-h] [-r] [-R] [-S] [-v] [--version] [path]\n       mhlver {_SCHEMA_CHECK} [-h] [-v] [path]",
+        usage=(
+            f"mhlver [-h] [-r] [-R] [-S] [-v] [--version] [--manifest FILE] [path]\n"
+            f"       mhlver {_SCHEMA_CHECK} [-h] [-v] [path]"
+        ),
         description="One tool to verify them all: find and verify MHL files or directories.",
         epilog=f"subcommands:\n  {_SCHEMA_CHECK}      validate against the XML Schema Definition",
         formatter_class=argparse.RawTextHelpFormatter,
@@ -358,25 +370,35 @@ def _main() -> None:
         action="store_true",
         help="check file sizes only (skip hashing, records nothing)",
     )
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        metavar="FILE",
+        type=manifest_path,
+        help=("verify the directory against this standalone ASC MHL manifest"),
+    )
     _add_common_arguments(parser)
     parser.add_argument("--version", action="version", version=__version__)
 
     args = parser.parse_args()
     src = args.path
+    manifest = args.manifest
+    if manifest is not None and not src.is_dir():
+        parser.error(f"'{src}' is not a directory\n  --manifest verifies a directory against the manifest")
 
     # Write a report only if requested. Verify first, then open the file
     # (opening up front would leave an empty log behind when a directory turns
     # up no MHL files).
     if args.report:
         started_at = datetime.now().astimezone()
-        exit_status, manifest_results, found = _run(src, args.verbose, False, args.size_only, args.read_only)
+        exit_status, manifest_results, found = _run(src, args.verbose, False, args.size_only, args.read_only, manifest)
         finished_at = datetime.now().astimezone()
         if found:
             with _open_report(src) as (rf, rp):
                 _render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
             print(f"report saved to: {rp}")
     else:
-        exit_status, _, _ = _run(src, args.verbose, False, args.size_only, args.read_only)
+        exit_status, _, _ = _run(src, args.verbose, False, args.size_only, args.read_only, manifest)
 
     sys.exit(exit_status)
 
@@ -411,16 +433,7 @@ def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
     what = "a .mhl manifest or a chain/collection .xml" if schema else "a .mhl manifest"
 
     def vet(value: str) -> Path:
-        src = Path(value).resolve()
-        if not src.exists():
-            msg = f"'{src}' not found"
-            # On a normalization-sensitive filesystem the typed path may differ
-            # from the on-disk name only in Unicode form; suggest the real
-            # spelling rather than silently failing.
-            variant = normalization_variant_on_disk(str(src))
-            if variant is not None:
-                msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
-            raise argparse.ArgumentTypeError(msg)
+        src = _existing(value)
         if src.is_file() and src.suffix.lower() not in accepted:
             raise argparse.ArgumentTypeError(
                 f"'{src}' is not an MHL file\n  mhlver takes {what}, or a directory to search"
@@ -428,6 +441,32 @@ def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
         return src
 
     return vet
+
+
+def _existing(value: str) -> Path:
+    """
+    `value` resolved absolute, or the usage error for a path that does not
+    exist.
+    """
+    src = Path(value).resolve()
+    if not src.exists():
+        msg = f"'{src}' not found"
+        # On a normalization-sensitive filesystem the typed path may differ
+        # from the on-disk name only in Unicode form; suggest the real
+        # spelling rather than silently failing.
+        variant = normalization_variant_on_disk(str(src))
+        if variant is not None:
+            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
+        raise argparse.ArgumentTypeError(msg)
+    return src
+
+
+def manifest_path(value: str) -> Path:
+    """argparse type= for --manifest: an existing file, resolved absolute (its kind is the loader's call)."""
+    src = _existing(value)
+    if not src.is_file():
+        raise argparse.ArgumentTypeError(f"'{src}' is not a file")
+    return src
 
 
 def _item_display_name(item: DiscoveredItem) -> str:
@@ -519,10 +558,17 @@ def _verify_with_progress(
 
 
 def _run(
-    src: Path, verbose: bool, schema: bool, size_only: bool = False, read_only: bool = False
+    src: Path,
+    verbose: bool,
+    schema: bool,
+    size_only: bool = False,
+    read_only: bool = False,
+    manifest: "Path | None" = None,
 ) -> "tuple[int, list[ManifestResult], bool]":
     """
-    Execute the verification pass on `src`.
+    Execute the verification pass on `src` - or, with `manifest`, verify the
+    directory `src` against that standalone ASC MHL manifest, the one item of
+    the pass (nothing under `src` is discovered or written).
 
     Returns (exit_status, manifest_results, found).
 
@@ -561,7 +607,10 @@ def _run(
     # the result, so the weights below and the verify pass share one parse.
     # The schema check of a named file is the exception: that file, whatever
     # it is, is validated - not the History it may belong to.
-    items = [] if schema and src.is_file() else discover(src)
+    if manifest is not None:
+        items: list[DiscoveredItem] = [StandaloneManifest(path=manifest, root=src)]
+    else:
+        items = [] if schema and src.is_file() else discover(src)
     if src.is_dir() and not items:
         log_warning(f"No MHL files found under '{src}'")
 

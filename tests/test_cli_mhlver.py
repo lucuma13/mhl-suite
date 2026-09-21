@@ -29,7 +29,7 @@ from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.cli import mhlver
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
 
-from .helpers import make_package
+from .helpers import make_package, make_tree
 
 # -----------------------------------------------------------------------------
 # Module-level helpers
@@ -1612,7 +1612,7 @@ class TestMain:
         """Omitting the path argument defaults to the current directory."""
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with["src"] = src
             return 0, [], True
 
@@ -1626,7 +1626,7 @@ class TestMain:
         """An explicit path is resolved and forwarded to _run."""
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with["src"] = src
             return 0, [], True
 
@@ -1641,7 +1641,7 @@ class TestMain:
         """--verbose is passed through to _run."""
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with["verbose"] = verbose
             return 0, [], True
 
@@ -1655,7 +1655,7 @@ class TestMain:
         """-R/--read-only is passed through to _run."""
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with["read_only"] = read_only
             return 0, [], True
 
@@ -1669,7 +1669,7 @@ class TestMain:
         """`mhlver xsd-schema-check <path>` runs _run in schema mode, -v allowed on either side."""
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with.update(src=src, verbose=verbose, schema=schema)
             return 0, [], True
 
@@ -1685,7 +1685,7 @@ class TestMain:
         monkeypatch.chdir(tmp_path)
         called_with = {}
 
-        def _stub_run(src, verbose, schema, size_only=False, read_only=False):
+        def _stub_run(src, verbose, schema, size_only=False, read_only=False, manifest=None):
             called_with["src"] = src
             return 0, [], True
 
@@ -1718,15 +1718,17 @@ class TestMain:
     def test_flattened_packing_list_is_not_verified_vacuously(self, mhlver_cli, tmp_path):
         """
         A packing list is a standalone ASC MHL manifest: routed to the classic
-        reader it is identified and rejected.
+        reader it is identified and rejected, with the way to verify it.
         """
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
         dest = tmp_path / "flat"
         flatten_ascmhl(pkg, dest)
-        rc, _, err = mhlver_cli([str(dest)])
-        assert rc == 1
-        assert "Standalone ASC MHL manifest" in err
-        assert "MHL verified" not in err
+        for target in (dest, next(dest.glob("packinglist__*.mhl"))):
+            rc, _, err = mhlver_cli([str(target)])
+            assert rc == 1
+            assert "Standalone ASC MHL manifest" in err
+            assert "mhlver <dir> --manifest <file>" in err
+            assert "MHL verified" not in err
 
     def test_root_probe_uses_the_parser_verdict(self, mhlver_cli, tmp_path):
         """
@@ -1834,6 +1836,119 @@ _fuzz_size_attr = strategies.one_of(
 _fuzz_action = strategies.sampled_from(["original", "verified", "failed", "bogus", "", "ORIGINAL"])
 # (path_text, size_attr, action, digest, is_directoryhash)
 _asc_entry = strategies.tuples(_fuzz_text, _fuzz_size_attr, _fuzz_action, _fuzz_text, strategies.booleans())
+
+
+class TestManifestVerify:
+    """
+    `mhlver <dir> --manifest <file>`: the directory against a standalone ASC MHL
+    manifest, read-only.
+    """
+
+    def _packing_list(self, tmp_path):
+        pkg = make_package(tmp_path / "pkg", {"a.txt": b"x", "sub/b.txt": b"yy"})
+        flatten_ascmhl(pkg, tmp_path / "out")
+        return pkg, next((tmp_path / "out").glob("packinglist__*.mhl"))
+
+    def test_delivery_copy_verifies_against_the_packing_list(self, mhlver_cli, tmp_path):
+        """
+        The media carries no history of its own: the packing list is the record,
+        the root is given.
+        """
+        _, packing_list = self._packing_list(tmp_path)
+        copy = tmp_path / "delivery"
+        make_tree(copy, {"a.txt": b"x", "sub/b.txt": b"yy"})
+        rc, out, _ = mhlver_cli([str(copy), "--manifest", str(packing_list), "-v"])
+        assert rc == 0
+        assert f"ASC MHL verified: {packing_list.name}" in out
+        assert "[OK] a.txt" in out
+        assert "[OK] sub/b.txt" in out
+        assert "All MHL manifests have been successfully verified" in out
+        assert not (copy / "ascmhl").exists()  # nothing written
+
+    def test_mismatch_missing_and_unknown_files_keep_their_codes(self, mhlver_cli, tmp_path):
+        root, packing_list = self._packing_list(tmp_path)
+        (root / "a.txt").write_bytes(b"X")
+        rc, _, err = mhlver_cli([str(root), "--manifest", str(packing_list)])
+        assert rc == 11
+        assert "hash mismatch: a.txt" in err
+        (root / "a.txt").write_bytes(b"x")
+        (root / "extra.txt").write_bytes(b"")
+        assert mhlver_cli([str(root), "--manifest", str(packing_list)])[0] == 21
+        (root / "extra.txt").unlink()
+        (root / "sub" / "b.txt").unlink()
+        assert mhlver_cli([str(root), "--manifest", str(packing_list)])[0] == 10
+
+    def test_size_only_works_against_a_packing_list(self, mhlver_cli, tmp_path):
+        root, packing_list = self._packing_list(tmp_path)
+        rc, out, _ = mhlver_cli(["-S", str(root), "--manifest", str(packing_list)])
+        assert rc == 0
+        assert "size-only" in out
+
+    def test_the_history_on_disk_is_neither_consulted_nor_appended(self, mhlver_cli, tmp_path):
+        """
+        An unchained generation would be exit 34 through the history; the
+        manifest route never loads it - and, unlike a bare walk, writes no
+        generation either.
+        """
+        root, packing_list = self._packing_list(tmp_path)
+        manifest = next((root / "ascmhl").glob("*.mhl"))
+        manifest.with_name(manifest.name.replace("0001", "0002", 1)).write_bytes(manifest.read_bytes())
+        before = sorted((root / "ascmhl").iterdir())
+        assert mhlver_cli([str(root)])[0] == 34
+        assert mhlver_cli([str(root), "--manifest", str(packing_list)])[0] == 0
+        assert sorted((root / "ascmhl").iterdir()) == before
+
+    def test_report_covers_the_manifest_verify(self, mhlver_cli, tmp_path):
+        root, packing_list = self._packing_list(tmp_path)
+        rc, out, _ = mhlver_cli(["-r", str(root), "--manifest", str(packing_list)])
+        assert rc == 0
+        assert "report saved to:" in out
+        report = next(root.glob("mhlver_report_*.log")).read_text()
+        assert packing_list.name in report
+
+    @pytest.mark.parametrize(
+        ("content", "code", "status", "text"),
+        [
+            ("<x/>", 1, "ASC MHL verification error", "is not an ASC MHL manifest"),
+            (
+                '<hashlist version="1.1"><hash><file>a.txt</file><md5>0</md5></hash></hashlist>',
+                1,
+                "ASC MHL verification error",
+                "is not an ASC MHL manifest",
+            ),
+            ("<hashlist", 40, "Malformed XML", "not well-formed"),
+        ],
+    )
+    def test_a_manifest_that_is_no_asc_manifest_is_refused(self, mhlver_cli, tmp_path, content, code, status, text):
+        """
+        Zero records read out of the wrong kind of file must not become a
+        verdict about the media.
+        """
+        root, _ = self._packing_list(tmp_path)
+        bad = tmp_path / "list.mhl"
+        bad.write_text(content)
+        rc, _, err = mhlver_cli([str(root), "--manifest", str(bad)])
+        assert rc == code
+        assert f"{status}: list.mhl" in err
+        assert text in err
+        assert "Verification failed" in err
+
+    def test_missing_manifest_is_a_usage_error(self, mhlver_cli, tmp_path):
+        root, _ = self._packing_list(tmp_path)
+        rc, _, err = mhlver_cli([str(root), "--manifest", str(tmp_path / "nope.mhl")])
+        assert rc == 2
+        assert "not found" in err
+
+    def test_path_must_be_a_directory(self, mhlver_cli, tmp_path):
+        """The manifest names no root; only a directory can stand in for one."""
+        root, packing_list = self._packing_list(tmp_path)
+        generation = next((root / "ascmhl").glob("*.mhl"))
+        rc, _, err = mhlver_cli([str(generation), "--manifest", str(packing_list)])
+        assert rc == 2
+        assert "is not a directory" in err
+        rc, _, err = mhlver_cli([str(root), "--manifest", str(root)])
+        assert rc == 2
+        assert "is not a file" in err
 
 
 def _build_ascmhl_fuzz(entries) -> bytes:

@@ -24,8 +24,6 @@ import os
 import sys
 from pathlib import Path
 
-from lxml import etree
-
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_canonical_name
@@ -200,9 +198,6 @@ def check(
             history = load_manifest(manifest, path)
         except HistoryError as exc:
             sys.exit(fail(exc))
-        except etree.XMLSyntaxError as exc:
-            sys.stderr.write(f"Error: '{manifest}' is not well-formed XML: {exc}\n")
-            sys.exit(ExitCode.MALFORMED_XML)
         except OSError as exc:
             sys.stderr.write(f"Error: '{manifest}' cannot be read: {exc.strerror or exc}\n")
             sys.exit(2)
@@ -379,7 +374,7 @@ def _main() -> None:
         "--manifest",
         default=None,
         metavar="FILE",
-        help="verify against this standalone manifest (e.g. a flattened packing list), not the directory's history",
+        help="verify against this standalone manifest",
     )
     check_p.set_defaults(
         func=lambda a: check(

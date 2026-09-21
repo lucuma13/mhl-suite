@@ -349,13 +349,18 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
     Load one standalone ASC MHL Manifest - a flattened packing list (spec
     5.6.7), or a manifest created in place without a history (5.6.2). The
     manifest cannot say where its data set lives, so the caller names the root.
+    Not an ASC MHL manifest (a classic MHL, a stray XML) is NotAscManifestError
+    (1); unparsable XML is MalformedHistoryError (40), as for load_history.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     manifest = Path(os.path.abspath(os.fspath(manifest_path)))
-    top = xsd_check.root_element(manifest)
-    if _local(top.tag) != "hashlist" or not xsd_check.is_asc_root(top):
-        raise NotAscManifestError(manifest)
-    return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
+    try:
+        top = xsd_check.root_element(manifest)
+        if _local(top.tag) != "hashlist" or not xsd_check.is_asc_root(top):
+            raise NotAscManifestError(manifest)
+        return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
+    except etree.XMLSyntaxError as exc:
+        raise MalformedHistoryError(manifest, exc.msg or str(exc)) from exc
 
 
 def load_history(root_path: "str | Path") -> History:
