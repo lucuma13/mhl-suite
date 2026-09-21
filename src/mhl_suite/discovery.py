@@ -319,6 +319,7 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.MODIFIED_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NO_CHAIN: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.MISSING_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.UNCHAINED_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
 }
 

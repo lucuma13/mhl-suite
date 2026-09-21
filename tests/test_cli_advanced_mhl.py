@@ -132,6 +132,20 @@ class TestCheck:
         assert rc == 30
         assert "Missing ASC MHL history" in err
 
+    def test_unchained_generation_is_exit_34_for_check_and_generate(self, ascmhl_cli, tmp_path):
+        """
+        Neither verb proceeds over a generation file the chain does not list;
+        generate writes nothing.
+        """
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
+        manifest = next((root / "ascmhl").glob("*.mhl"))
+        manifest.with_name(manifest.name.replace("0001", "0002", 1)).write_bytes(manifest.read_bytes())
+        for verb in ("check", "generate"):
+            rc, out, err = ascmhl_cli([verb, root])
+            assert rc == 34, verb
+            assert "not recorded in the chain" in out + err, verb
+        assert generation_count(root) == 2  # the orphan and 0001; no 0003 was written
+
     def test_missing_file_exit_10(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x", "b.txt": b"y"})
         (root / "b.txt").unlink()

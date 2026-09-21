@@ -669,6 +669,19 @@ class TestAscMhlSizeOnly:
         assert mr.manifest_status == "failed"
         assert mr.n_mismatch == 1
 
+    def test_unchained_generation_is_a_gate_failure(self, tmp_path):
+        """
+        A generation file the chain never recorded fails the load like a
+        tampered one.
+        """
+        pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
+        manifest = self._manifest(pkg)
+        manifest.with_name(manifest.name.replace("0001", "0002", 1)).write_bytes(manifest.read_bytes())
+        rc, mr = discovery.verify_item(discovery.classify(manifest), verbose=False, schema=False, read_only=True)
+        assert rc == 34
+        assert mr is not None
+        assert mr.manifest_status == "error"
+
     def test_tampered_manifest_gate_failure_is_manifest_error(self, tmp_path):
         """
         A corrupted generation manifest fails the history load (the gate), so

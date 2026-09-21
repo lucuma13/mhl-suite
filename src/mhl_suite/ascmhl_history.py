@@ -109,6 +109,13 @@ class MissingManifestError(HistoryError):
         super().__init__(f"Missing ASC MHL manifest in history at path {path}")
 
 
+class UnchainedManifestError(HistoryError):
+    code = ExitCode.UNCHAINED_MANIFEST
+
+    def __init__(self, path: "str | Path") -> None:
+        super().__init__(f"ASC MHL manifest not recorded in the chain: {path}")
+
+
 # -----------------------------------------------------------------------------
 # History model
 # -----------------------------------------------------------------------------
@@ -294,15 +301,18 @@ def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
     return entries
 
 
-def _validate_chain(ascmhl_dir: Path) -> None:
+def _validate_chain(ascmhl_dir: Path) -> set[str]:
     """
     The history integrity gate (spec 5.4): the chain file must exist alongside
     the generation manifests, and every generation it references must be
-    present with its recorded hash unchanged.
+    present with its recorded hash unchanged. Returns the filenames the chain
+    lists - the History's table of contents, which the caller holds the
+    folder against.
     """
     chain_path = ascmhl_dir / CHAIN_FILENAME
     if ascmhl_dir.exists() and not chain_path.exists():
         raise NoChainError(chain_path)
+    listed: set[str] = set()
     for filename, hash_format, digest in parse_chain(chain_path):
         manifest = ascmhl_dir / filename
         if not manifest.exists():
@@ -313,6 +323,8 @@ def _validate_chain(ascmhl_dir: Path) -> None:
         computed = hashing.get_hashes(str(manifest), [check.algorithm.factory])[0]
         if not check.matches(computed):
             raise ModifiedManifestError(manifest)
+        listed.add(filename)
+    return listed
 
 
 def load_history(root_path: "str | Path") -> History:
@@ -322,14 +334,14 @@ def load_history(root_path: "str | Path") -> History:
 
     Raises a HistoryError subclass for the history-integrity failures
     (missing history 30 / modified manifest 31 / missing chain 32 / missing
-    manifest 33); malformed XML raises lxml's XMLSyntaxError for the caller to
-    map. No media files are read - only the chain gate re-hashes the (small)
-    manifest files themselves.
+    manifest 33 / unchained manifest 34); malformed XML raises lxml's
+    XMLSyntaxError for the caller to map. No media files are read - only the
+    chain gate re-hashes the (small) manifest files themselves.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     ascmhl_dir = root / ASCMHL_FOLDER
 
-    _validate_chain(ascmhl_dir)
+    listed = _validate_chain(ascmhl_dir)
 
     numbered: list[tuple[int, Path]] = []
     if ascmhl_dir.is_dir():
@@ -341,6 +353,9 @@ def load_history(root_path: "str | Path") -> History:
                 numbered.append((int(match.group(1)), entry))
     if not numbered:
         raise NoHistoryError(root)
+    for _, entry in sorted(numbered):
+        if entry.name not in listed:
+            raise UnchainedManifestError(entry)
 
     generations = [parse_generation_manifest(path, number) for number, path in sorted(numbered)]
 

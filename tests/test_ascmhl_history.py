@@ -125,6 +125,20 @@ class TestLoadHistory:
         report = verify.verify_ascmhl(package)
         assert report.code == 33
 
+    def test_generation_file_absent_from_chain_is_exit_34(self, package):
+        """
+        The chain is the History's table of contents (spec 5.4): a well-formed
+        generation file it never recorded must not join the record set silently.
+        """
+        manifest = Path(glob.glob(str(package / "ascmhl" / "*.mhl"))[0])
+        orphan = manifest.with_name(manifest.name.replace("0001", "0002", 1))
+        orphan.write_bytes(manifest.read_bytes())
+        report = verify.verify_ascmhl(package)
+        assert report.code == 34
+        assert any(orphan.name in n for n in report.notices)
+        with pytest.raises(verify.UnchainedManifestError):
+            verify.load_history(package)
+
     def test_malformed_generation_manifest_is_exit_40(self, package):
         # Truncate the manifest AND rewrite the chain entry's digest to match,
         # so the parse failure (not the chain gate) is what surfaces.

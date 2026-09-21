@@ -35,6 +35,7 @@ class ExitCode(IntEnum):
     MODIFIED_MANIFEST = 31  # PINNED (ascmhl ModifiedMHLManifestFileException)
     NO_CHAIN = 32  # PINNED (ascmhl NoMHLChainException)
     MISSING_MANIFEST = 33  # PINNED (ascmhl MissingMHLManifestException)
+    UNCHAINED_MANIFEST = 34  # a generation file the chain does not list
 
     # --- 4x: the manifest document itself is invalid -------------------------
     MALFORMED_XML = 40  # manifest is not well-formed / unparsable XML
