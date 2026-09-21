@@ -417,6 +417,9 @@ def _verify_classic_item(
     except classic_verify.NotManifestError:
         _emit(emit, _CLASSICMHL_RESULTS, ExitCode.ERROR, item.label, "")
         return ExitCode.ERROR, None
+    except classic_verify.MalformedManifestError as exc:
+        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.MALFORMED_XML, item.label, str(exc))
+        return ExitCode.MALFORMED_XML, None
     output = "\n".join(render_verify_lines(report, verbose))
     _emit(emit, _CLASSICMHL_RESULTS, report.code, item.label, output)
     return report.code, _manifest_result(item, report, _CLASSICMHL_RESULTS)

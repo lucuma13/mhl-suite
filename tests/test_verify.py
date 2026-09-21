@@ -15,10 +15,10 @@ import pytest
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport, render_verify_lines
 
 
-def _report(kinds, *, code=0, malformed=False):
+def _report(kinds, *, code=0):
     """A VerifyReport whose entries carry the given per-file statuses."""
     entries = [VerifyEntry(path=f"f{i}", status=s) for i, s in enumerate(kinds)]
-    return VerifyReport(entries=entries, code=code, malformed=malformed)
+    return VerifyReport(entries=entries, code=code)
 
 
 class TestOk:

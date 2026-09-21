@@ -375,9 +375,7 @@ class TestVerifyItemDispatch:
         """A non-zero report carrying no per-file entries (and not the malformed-XML
         case) is classified as a manifest-level 'error', not 'failed'."""
         manifest = make_mhl_with_size(tmp_path, "clip.mov", b"hello world")
-        monkeypatch.setattr(
-            discovery, "verify_classic", lambda *a, **kw: VerifyReport(entries=[], code=11, malformed=False)
-        )
+        monkeypatch.setattr(discovery, "verify_classic", lambda *a, **kw: VerifyReport(entries=[], code=11))
         code, mr = discovery.verify_item(discovery.classify(manifest), verbose=False, schema=False)
         assert code == 11
         assert mr is not None

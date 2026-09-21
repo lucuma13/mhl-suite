@@ -117,6 +117,15 @@ class NotAscManifestError(HistoryError):
         super().__init__(f"Not an ASC MHL manifest: {path}")
 
 
+class MalformedHistoryError(HistoryError):
+    """A file of the history - a generation manifest or the chain - is not well-formed XML."""
+
+    code = ExitCode.MALFORMED_XML
+
+    def __init__(self, path: "str | Path", reason: str) -> None:
+        super().__init__(f"Malformed XML in ASC MHL history: {path}: {reason}")
+
+
 class UnchainedManifestError(HistoryError):
     code = ExitCode.UNCHAINED_MANIFEST
 
@@ -351,14 +360,27 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
 
 def load_history(root_path: "str | Path") -> History:
     """
+    Load the ASC MHL history rooted at `root_path` (see _load_history).
+    Unparsable XML anywhere in it - a generation manifest or the chain - is
+    MalformedHistoryError (40) naming the file and libxml2's reason, so every
+    caller that handles HistoryError presents it; only OSError passes through.
+    """
+    try:
+        return _load_history(root_path)
+    except etree.XMLSyntaxError as exc:
+        raise MalformedHistoryError(exc.filename or root_path, exc.msg or str(exc)) from exc
+
+
+def _load_history(root_path: "str | Path") -> History:
+    """
     Load the ASC MHL history rooted at `root_path` (the folder the manifests
     describe, parent of `ascmhl/`), including nested child histories.
 
     Raises a HistoryError subclass for the history-integrity failures
     (missing history 30 / modified manifest 31 / missing chain 32 / missing
     manifest 33 / unchained manifest 34); malformed XML raises lxml's
-    XMLSyntaxError for the caller to map. No media files are read - only the
-    chain gate re-hashes the (small) manifest files themselves.
+    XMLSyntaxError, which load_history maps. No media files are read - only
+    the chain gate re-hashes the (small) manifest files themselves.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     ascmhl_dir = root / ASCMHL_FOLDER
@@ -812,9 +834,9 @@ def verify_ascmhl(
     parent of the `ascmhl/` folder) and return a structured VerifyReport. Never
     prints and never exits.
 
-    Loading the history is the integrity gate: a broken chain or modified
-    manifest surfaces as its pinned 3x code (with the reason as a notice) and
-    unparsable XML as MALFORMED_XML, before any media is read. `selection` picks
+    Loading the history is the integrity gate: a broken chain, modified
+    manifest or unparsable XML surfaces as its code (3x, or 40) with the
+    reason as a notice, before any media is read. `selection` picks
     which recorded hash(es) to check: None checks a single hash per file,
     VERIFY_ALL checks every recorded format, and a list of format names checks
     exactly those (an unrecorded one is a hash-not-stored error). `size_only`
@@ -838,8 +860,9 @@ def verify_ascmhl(
             history = load_history(root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)], size_only_mode=size_only)
-    except (etree.XMLSyntaxError, OSError):
-        return VerifyReport(code=ExitCode.MALFORMED_XML, malformed=True, size_only_mode=size_only)
+    except OSError as err:
+        notice = f"Cannot read ASC MHL history: {err}"
+        return VerifyReport(code=ExitCode.ERROR, notices=[notice], size_only_mode=size_only)
 
     ignore = build_ignore_spec(history)
     recorded = collect_recorded(history, ignore)

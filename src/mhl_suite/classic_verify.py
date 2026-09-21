@@ -239,18 +239,15 @@ def verify_classic(
     is forwarded to the engine (per-chunk byte counts; may fire from worker
     threads, so it must be thread-safe).
 
-    Report codes (see _exit_codes.ExitCode): 0 clean, 40 malformed XML, 10
+    Report codes (see _exit_codes.ExitCode): 0 clean, 10
     missing only, 11 hash-mismatch/error (wins over missing); size-only mode
     reports 13 for any size mismatch or per-file error. Well-formed XML that is
     not an MHL manifest raises NotManifestError for the caller to present.
     """
     selection = _resolve_selection(algorithm)
 
-    try:
-        if parsed is None:
-            parsed = parse_classic_manifest(mhl_file)
-    except MalformedManifestError:
-        return VerifyReport(code=ExitCode.MALFORMED_XML, malformed=True, size_only_mode=size_only)
+    if parsed is None:
+        parsed = parse_classic_manifest(mhl_file)
 
     # All file references in the manifest are relative to the directory the
     # manifest lives in - that directory is the engine's traversal jail.

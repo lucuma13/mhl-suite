@@ -25,8 +25,6 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
-from lxml import etree
-
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
@@ -84,8 +82,8 @@ def diff_ascmhl(root_path: "str | Path") -> VerifyReport:
         history = load_history(root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
-    except (etree.XMLSyntaxError, OSError):
-        return VerifyReport(code=ExitCode.MALFORMED_XML, malformed=True)
+    except OSError as err:
+        return VerifyReport(code=ExitCode.ERROR, notices=[f"Cannot read ASC MHL history: {err}"])
 
     ignore = build_ignore_spec(history)
     recorded = collect_recorded(history, ignore)

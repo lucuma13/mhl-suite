@@ -149,7 +149,11 @@ class TestLoadHistory:
         chain.write_text(re.sub(r"<c4>[^<]+</c4>", f"<c4>{new_c4}</c4>", chain.read_text()))
         report = verify.verify_ascmhl(package)
         assert report.code == 40
-        assert report.malformed
+        (notice,) = report.notices
+        assert notice.startswith(f"Malformed XML in ASC MHL history: {manifest}: ")
+        assert "line 1, column" in notice  # libxml2's reason, with its location
+        with pytest.raises(verify.MalformedHistoryError):
+            verify.load_history(package)
 
 
 class TestVerifyPackage:

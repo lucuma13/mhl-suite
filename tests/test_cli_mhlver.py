@@ -989,22 +989,17 @@ class TestClassicMhlDispatch:
     def _stub_verify(monkeypatch, report):
         monkeypatch.setattr(discovery, "verify_classic", lambda *a, **kw: report)
 
-    @pytest.mark.parametrize("exit_code", [0, 40, 10, 11, 13])
+    @pytest.mark.parametrize("exit_code", [0, 10, 11, 13])
     def test_verify_classicmhl_exit_code_propagates(self, classic_mhl, monkeypatch, exit_code):
         """The engine's report code is returned unchanged by _verify_classicmhl."""
-        if exit_code == 40:
-            report = VerifyReport(code=40, malformed=True)
-        else:
-            entries = (
-                []
-                if exit_code == 0
-                else [
-                    VerifyEntry(
-                        path="f.mxf", status=Status.MISMATCH, hashes=[HashComparison("md5", "aa", "bb", ok=False)]
-                    )
-                ]
-            )
-            report = VerifyReport(entries=entries, code=exit_code)
+        entries = (
+            []
+            if exit_code == 0
+            else [
+                VerifyEntry(path="f.mxf", status=Status.MISMATCH, hashes=[HashComparison("md5", "aa", "bb", ok=False)])
+            ]
+        )
+        report = VerifyReport(entries=entries, code=exit_code)
         self._stub_verify(monkeypatch, report)
         rc, _mr = discovery.verify_item(discovery.classify(classic_mhl), verbose=False, schema=False)
         assert rc == exit_code
@@ -1021,13 +1016,20 @@ class TestClassicMhlDispatch:
         assert mr is not None
         assert mr.manifest_status == "failed"
 
-    def test_manifest_status_is_error_on_malformed(self, classic_mhl, monkeypatch):
-        """Malformed XML (no per-file outcomes) yields manifest_status 'error'."""
-        self._stub_verify(monkeypatch, VerifyReport(code=40, malformed=True))
-        rc, mr = discovery.verify_item(discovery.classify(classic_mhl), verbose=False, schema=False)
+    def test_malformed_xml_is_40_with_the_reason(self, classic_mhl):
+        """
+        Malformed XML is raised by the engine; the item reports 40 with
+        libxml2's reason as the detail line.
+        """
+        classic_mhl.write_text("<hashlist><hash>")
+        emitted = []
+        rc, mr = discovery.verify_item(
+            discovery.classify(classic_mhl), verbose=False, schema=False, emit=emitted.append
+        )
         assert rc == 40
-        assert mr is not None
-        assert mr.manifest_status == "error"
+        assert mr is None
+        assert emitted[0].code == 40
+        assert "Premature end of data" in emitted[0].output
 
     def test_size_only_is_passed_through_and_flagged(self, classic_mhl, monkeypatch):
         """size_only reaches verify_classic and OK results carry the size-only flag."""
@@ -1736,6 +1738,7 @@ class TestMain:
         rc, _, err = mhlver_cli([str(colon)])
         assert rc == 40
         assert "Malformed XML" in err
+        assert "QName" in err
 
     def test_schema_check_validates_exactly_the_named_file(self, mhlver_cli, tmp_path):
         """

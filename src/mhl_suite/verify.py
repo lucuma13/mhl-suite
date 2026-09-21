@@ -140,7 +140,6 @@ class VerifyReport:
 
     entries: list[VerifyEntry] = field(default_factory=list)
     code: int = 0
-    malformed: bool = False
     notices: list[str] = field(default_factory=list)
     size_only_mode: bool = False
 

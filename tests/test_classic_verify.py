@@ -213,11 +213,13 @@ class TestVerify:
         assert ".mhl" in err.lower()
 
     def test_verify_malformed_xml(self, mhl_cli, tmp_path):
-        """Malformed XML should produce exit 40."""
+        """Malformed XML is exit 40 with the parser's reason on stderr."""
         bad = tmp_path / "bad.mhl"
         bad.write_text("<not valid xml")
-        rc, _, _ = mhl_cli(["verify", str(bad)])
-        assert rc == 40
+        rc, out, err = mhl_cli(["verify", str(bad)])
+        assert (rc, out) == (40, "")
+        assert err.startswith(f"Error: '{bad}' is not well-formed XML: ")
+        assert "line 1" in err
 
     def test_verify_path_traversal_blocked(self, mhl_cli, tmp_path):
         """A manifest with ../ paths must NOT escape the manifest's directory."""
@@ -632,13 +634,12 @@ class TestVerifyManifestOutcomes:
         assert by_path["e.bin"].existence_only is True
         assert report.notices  # the "Verified with … checks" notice fired
 
-    def test_malformed_xml_sets_code_40(self, tmp_path):
+    def test_malformed_xml_is_raised_not_reported(self, tmp_path):
+        """Unparsable XML is the file's problem: the parser's reason travels up."""
         mhl = tmp_path / "bad.mhl"
         mhl.write_text("<hashlist><hash><file>x</file>")  # truncated
-        report = classic_verify.verify_classic(str(mhl))
-        assert report.code == 40
-        assert report.malformed is True
-        assert report.entries == []
+        with pytest.raises(classic_verify.MalformedManifestError, match="Premature end of data"):
+            classic_verify.verify_classic(str(mhl))
 
     @pytest.mark.parametrize(
         "xml",
@@ -692,8 +693,8 @@ class TestVerifyManifestOutcomes:
         """
         mhl = tmp_path / "colon.mhl"
         mhl.write_text(xml)
-        report = classic_verify.verify_classic(str(mhl))
-        assert (report.code, report.malformed) == (40, True)
+        with pytest.raises(classic_verify.MalformedManifestError, match="QName"):
+            classic_verify.verify_classic(str(mhl))
 
 
 class TestVerifyNullAndHashEdgeCases:
