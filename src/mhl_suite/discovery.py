@@ -318,7 +318,7 @@ _CLASSICMHL_RESULTS: dict[int, tuple[str, str]] = {
 _STANDALONE_ASC_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 Standalone ASC MHL manifest, not verifiable on its own: {target}", "warning"),
 }
-_STANDALONE_ASC_HINT = "verify it against the directory it describes: mhlver <dir> --manifest <file>"
+_STANDALONE_ASC_HINT = "Use: mhlver <root_directory> --manifest <file>"
 
 # Schema-check uses the same codes but with a different success message.
 _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {

@@ -1727,7 +1727,7 @@ class TestMain:
             rc, _, err = mhlver_cli([str(target)])
             assert rc == 1
             assert "Standalone ASC MHL manifest" in err
-            assert "mhlver <dir> --manifest <file>" in err
+            assert "Use: mhlver <root_directory> --manifest <file>" in err
             assert "MHL verified" not in err
 
     def test_root_probe_uses_the_parser_verdict(self, mhlver_cli, tmp_path):

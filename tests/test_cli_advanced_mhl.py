@@ -380,8 +380,21 @@ class TestSmartDispatch:
         classic.write_text('<?xml version="1.0"?><hashlist version="1.1"></hashlist>')
         rc, _, err = ascmhl_cli(["check", classic])
         assert rc == 2
-        assert "not a generation of an ASC MHL history" in err
-        assert "simple-mhl" in err
+        assert f"'{classic}' is not an ASC MHL manifest\n  Use: simple-mhl verify <file>" in err
+
+    def test_standalone_manifest_is_a_usage_error_pointing_at_check_manifest(self, ascmhl_cli, tmp_path):
+        """A packing list is ASC MHL, so the classic hint would mislead; the way in is `check --manifest`."""
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
+        assert ascmhl_cli(["flatten", root, tmp_path / "out"])[0] == 0
+        packing_list = next((tmp_path / "out").glob("packinglist__*.mhl"))
+        for verb in ([], ["generate"], ["check"]):
+            rc, _, err = ascmhl_cli([*verb, packing_list])
+            assert rc == 2
+            assert (
+                f"'{packing_list}' is not a generation of an ASC MHL history"
+                "\n  Use: advanced-mhl check <root_directory> --manifest <file>"
+            ) in err
+            assert "simple-mhl" not in err
 
     def test_version_flag(self, ascmhl_cli):
         rc, out, _ = ascmhl_cli(["--version"])

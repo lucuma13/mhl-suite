@@ -24,6 +24,8 @@ import os
 import sys
 from pathlib import Path
 
+from lxml import etree
+
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_canonical_name
@@ -57,7 +59,7 @@ from mhl_suite.discovery import AscmhlHistory, classify
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, VerifyReport, render_generate_lines, render_verify_lines
-from mhl_suite.xsd_check import ascmhl_schema_report
+from mhl_suite.xsd_check import ascmhl_schema_report, is_asc_root, root_element
 
 # -----------------------------------------------------------------------------
 # Shared argument handling
@@ -88,12 +90,11 @@ def combine_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
 def history_path(value: str) -> str:
     """
     argparse type= for the `path` of generate/check/diff/flatten: the media
-    directory carrying the history - given directly, or by any of its
-    generation files (`.../ascmhl/NNNN_*.mhl` resolves to `...`, as mhlver
-    does; which generation is named makes no difference). A file that is not
-    a generation of an ASC MHL history, or a path that does not exist, is a
-    usage error; a directory is left to the engine (30 when it carries no
-    history).
+    directory carrying the history - given directly, or by any of its generation
+    files (`.../ascmhl/NNNN_*.mhl` resolves to `...`, as mhlver does; which
+    generation is named makes no difference). A file that is not a generation of
+    an ASC MHL history, or a path that does not exist, is a usage error. A
+    directory is left to the engine (30 when it carries no history).
     """
     if not os.path.exists(value):
         raise argparse.ArgumentTypeError(f"'{value}' not found")
@@ -102,8 +103,18 @@ def history_path(value: str) -> str:
     item = classify(Path(value))
     if isinstance(item, AscmhlHistory):
         return str(item.root)
-    hint = " - a classic MHL? use 'simple-mhl' instead" if value.lower().endswith(".mhl") else ""
-    raise argparse.ArgumentTypeError(f"'{value}' is not a generation of an ASC MHL history{hint}")
+    try:
+        top = root_element(value)
+    except (etree.XMLSyntaxError, OSError):
+        top = None
+    if top is not None and etree.QName(top).localname == "hashlist":
+        if is_asc_root(top):
+            raise argparse.ArgumentTypeError(
+                f"'{value}' is not a generation of an ASC MHL history"
+                "\n  Use: advanced-mhl check <root_directory> --manifest <file>"
+            )
+        raise argparse.ArgumentTypeError(f"'{value}' is not an ASC MHL manifest\n  Use: simple-mhl verify <file>")
+    raise argparse.ArgumentTypeError(f"'{value}' is not an ASC MHL manifest")
 
 
 def gather_ignore_patterns(patterns: "list[str] | None", spec_file: "str | None") -> tuple[str, ...]:
