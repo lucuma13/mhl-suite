@@ -32,7 +32,7 @@ from rich.progress import BarColumn, Progress, TextColumn
 from rich.text import Text
 
 from mhl_suite import __version__
-from mhl_suite.discovery import AscmhlHistory, DiscoveredItem, StatusLine, discover, verify_item
+from mhl_suite.discovery import AscmhlHistory, DiscoveredItem, StatusLine, discover, schema_check_file, verify_item
 from mhl_suite.osutils import normalization_variant_on_disk, supports_color, to_terminal_sep
 from mhl_suite.report import (
     ManifestResult,
@@ -551,13 +551,17 @@ def _run(
     # Discovery finds and classifies every manifest once (a single file
     # verifies just itself); each item parses/loads itself lazily and caches
     # the result, so the weights below and the verify pass share one parse.
-    items = discover(src)
+    # The schema check of a named file is the exception: that file, whatever
+    # it is, is validated - not the History it may belong to.
+    items = [] if schema and src.is_file() else discover(src)
     if src.is_dir() and not items:
         log_warning(f"No MHL files found under '{src}'")
 
-    found = bool(items)
+    found = bool(items) or src.is_file()
 
-    if items and sys.stdout.isatty():
+    if schema and src.is_file():
+        exit_status = schema_check_file(src, emit=_render_status)
+    elif items and sys.stdout.isatty():
         # Byte weights for an accurate ETA come from the items' own parsed
         # manifests (XML parse only, no hashing). Classic MHL requires a <size>
         # on every entry (MediaHashList_v1_1.xsd), so a zero weight there means

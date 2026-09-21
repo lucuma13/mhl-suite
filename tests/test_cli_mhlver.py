@@ -750,6 +750,23 @@ class TestAscMhlDispatch:
         assert rc == 11
         assert calls["n"] == 2  # the chain is still checked even when the manifest fails
 
+    def test_schema_check_covers_every_generation(self, tmp_path, monkeypatch):
+        """A History validates each generation file and the chain."""
+        pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
+        ascdir = pkg / "ascmhl"
+        first = next(ascdir.glob("*.mhl"))
+        second = ascdir / first.name.replace("0001", "0002")
+        second.write_bytes(first.read_bytes())
+        checked = []
+        monkeypatch.setattr(
+            xsd_check,
+            "ascmhl_schema_report",
+            lambda f, *, directory_file=False: (checked.append(Path(f).name), (0, []))[1],
+        )
+        rc, _ = discovery.verify_item(discovery.classify(second), verbose=False, schema=True)
+        assert rc == 0
+        assert checked == [first.name, second.name, "ascmhl_chain.xml"]
+
     def test_dispatch_table_covers_all_known_codes(self):
         """
         The ASC MHL verify dispatch table must cover every verify exit code
@@ -1661,7 +1678,10 @@ class TestMain:
         assert called_with["src"] == tmp_path.resolve()
 
     def test_file_argument_must_be_a_manifest(self, mhlver_cli, tmp_path):
-        """A file is verified only when it is a .mhl; any other file is a usage error, never a vacuous pass."""
+        """
+        A file is verified only when it is a .mhl; any other file is a usage
+        error, never a vacuous pass.
+        """
         for name in ("foo.xml", "ascmhl_chain.xml", "notes.txt"):
             f = tmp_path / name
             f.write_text("<x/>")
@@ -1670,19 +1690,49 @@ class TestMain:
             assert "is not an MHL file" in err, name
 
     def test_walk_refuses_a_non_manifest_mhl(self, mhlver_cli, tmp_path):
-        """A .mhl that is not an MHL fails the run (exit 1) instead of contributing a vacuous pass."""
+        """
+        A .mhl that is not an MHL fails the run (exit 1) instead of contributing
+        a vacuous pass.
+        """
         (tmp_path / "junk.mhl").write_text("<x/>")
         rc, _, err = mhlver_cli([str(tmp_path)])
         assert rc == 1
         assert "🚨 Not an MHL manifest: junk.mhl" in err
 
     def test_root_probe_uses_the_parser_verdict(self, mhlver_cli, tmp_path):
-        """`<:/>`: libxml2 logs a namespace error and carries on; the v2 probe reads the log, and the file is 40."""
+        """
+        `<:/>`: libxml2 logs a namespace error and carries on; the v2 probe
+        reads the log, and the file is 40.
+        """
         colon = tmp_path / "colon.mhl"
         colon.write_text("<:/>")
         rc, _, err = mhlver_cli([str(colon)])
         assert rc == 40
         assert "Malformed XML" in err
+
+    def test_schema_check_validates_exactly_the_named_file(self, mhlver_cli, tmp_path):
+        """
+        A named file is validated on its own, by its kind - not the History it
+        belongs to.
+        """
+        pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
+        chain = pkg / "ascmhl" / "ascmhl_chain.xml"
+        rc, out, _ = mhlver_cli(["xsd-schema-check", str(chain)])
+        assert rc == 0
+        assert out.count("schema valid") == 1
+        assert "ascmhl_chain.xml" in out
+        generation = next((pkg / "ascmhl").glob("*.mhl"))
+        rc, out, _ = mhlver_cli(["xsd-schema-check", str(generation)])
+        assert rc == 0
+        assert out.count("schema valid") == 1
+        assert generation.name in out
+
+    def test_schema_check_reports_a_stray_xml_as_non_compliant(self, mhlver_cli, tmp_path):
+        stray = tmp_path / "foo.xml"
+        stray.write_text("<x/>")
+        rc, _, err = mhlver_cli(["xsd-schema-check", str(stray)])
+        assert rc == 41
+        assert "non-compliant" in err
 
     def test_exit_code_propagated_from_run(self, mhlver_cli, monkeypatch, tmp_path):
         """The exit code returned by _run becomes mhlver's exit code."""

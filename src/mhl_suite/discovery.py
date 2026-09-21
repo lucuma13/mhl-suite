@@ -391,6 +391,25 @@ def verify_item(
     return _verify_classic_item(item, verbose, schema, size_only, emit, on_bytes)
 
 
+def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -> int:
+    """
+    Validate exactly `path` against the XSD its kind calls for - a classic or
+    ASC MHL manifest by its root element, a chain/collection .xml against the
+    directory schema - and emit one StatusLine.
+    """
+    if path.suffix.lower() == ".xml":
+        code, lines = xsd_check.ascmhl_schema_report(path, directory_file=True)
+        table = _ASCMHL_SCHEMA_RESULTS
+    elif is_ascmhl_v2(path):
+        code, lines = xsd_check.ascmhl_schema_report(path)
+        table = _ASCMHL_SCHEMA_RESULTS
+    else:
+        code, lines = xsd_check.classic_schema_report(path)
+        table = _CLASSICMHL_SCHEMA_RESULTS
+    _emit(emit, table, code, str(path), "\n".join(lines))
+    return code
+
+
 def _verify_classic_item(
     item: ClassicManifest,
     verbose: bool,
@@ -425,17 +444,20 @@ def _verify_ascmhl_item(
     on_bytes: "Callable[[int], None] | None",
     on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
-    """ASC MHL History: schema mode (latest manifest + chain) or verify via the shared engine."""
+    """
+    ASC MHL History: schema mode (every generation + chain) or verify via the
+    shared engine.
+    """
     if schema:
-        # Both halves of the History are always checked; the worst exit code
-        # (preferring the manifest's) is returned so the caller has one signal.
-        mhl_code, mhl_lines = xsd_check.ascmhl_schema_report(item.latest)
-        _emit(emit, _ASCMHL_SCHEMA_RESULTS, mhl_code, str(item.latest), "\n".join(mhl_lines))
-
-        chain_file = item.latest.parent / "ascmhl_chain.xml"
-        chain_code, chain_lines = xsd_check.ascmhl_schema_report(chain_file, directory_file=True)
-        _emit(emit, _ASCMHL_SCHEMA_RESULTS, chain_code, str(chain_file), "\n".join(chain_lines))
-        return (mhl_code if mhl_code != 0 else chain_code), None
+        # Schema validity is a per-file property, so every generation and the
+        # chain are checked; the first failure's code is the signal returned.
+        code = 0
+        chain_file = item.latest.parent / ascmhl_history.CHAIN_FILENAME
+        for file, directory_file in [*((m, False) for m in item.manifests), (chain_file, True)]:
+            file_code, lines = xsd_check.ascmhl_schema_report(file, directory_file=directory_file)
+            _emit(emit, _ASCMHL_SCHEMA_RESULTS, file_code, str(file), "\n".join(lines))
+            code = code or file_code
+        return code, None
 
     if size_only or read_only:
         report = verify_ascmhl(item.root, size_only=size_only, on_progress=on_bytes, history=item.try_history())
