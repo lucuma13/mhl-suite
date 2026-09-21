@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import xxhash
 from ascmhl import commands
 from click.testing import CliRunner
 from lxml import etree
@@ -33,7 +34,7 @@ from mhl_suite.ascmhl_generate import (
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
 
-from .helpers import make_asc_package, make_tree
+from .helpers import asc_hash_record, make_asc_package, make_tree
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):
@@ -408,6 +409,19 @@ class TestSealAppend:
         assert "junk.tmp" not in generate_statuses(result)  # recorded pattern still governs
         text = manifest_of(result, root).read_text()
         assert "<pattern>*.tmp</pattern>" in text  # the list only grows
+
+    def test_seed_is_never_imposed_on_an_existing_history(self, tmp_path):
+        # Another tool's recorded list is that history's contract: a fork it
+        # would record stays recorded, and nothing beyond the mandatory defaults
+        # is appended.
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x", "._a.txt": b"fork"})
+        make_asc_package(root, [[asc_hash_record("a.txt", xxhash.xxh64(b"x").hexdigest(), "original", size=1)]])
+        # the hand-written gen 1 is not schema-valid, so the package check is skipped
+        result = generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",)))
+
+        assert generate_statuses(result) == {"a.txt": Status.OK, "._a.txt": Status.NEW}
+        assert ascmhl_history.load_history(root).latest_ignore_patterns() == [".DS_Store", "ascmhl", "ascmhl/"]
 
     def test_directory_hashes_are_recorded_unlabeled_and_never_fail(self, tmp_path):
         # A directory's pair is a function of the files beneath it, so it moves

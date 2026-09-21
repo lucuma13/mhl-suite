@@ -581,6 +581,7 @@ class TestRefactor:
         assert (digest.text, digest.get("action")) == (xxhash.xxh64(b"data of Clips/a.mov").hexdigest(), "original")
         assert digest.get("hashdate") is not None
         assert tree.find(f".//{self.NS}roothash") is not None
+        assert "Thumbs.db" in [p.text for p in tree.findall(f".//{self.NS}pattern")]
 
     @pytest.mark.parametrize(
         ("fmt", "directories"), [(("shotput", "csv"), ["Clips", "Clips/empty"]), (("offshoot", "txt"), ["Clips"])]

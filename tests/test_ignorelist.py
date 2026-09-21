@@ -6,7 +6,9 @@ seal) or real user content (sealed). Its use by the seal walker is covered in
 test_classic_seal; here we pin the classification itself.
 """
 
+import pathspec
 import pytest
+from pathspec.patterns.gitwildmatch import GitWildMatchPattern
 
 from mhl_suite import ignorelist
 
@@ -57,3 +59,27 @@ class TestIsOsJunk:
     )
     def test_is_os_junk(self, name, is_junk):
         assert ignorelist.is_os_junk(name) is is_junk
+
+
+class TestOsJunkPatterns:
+    """
+    The same list as gitignore patterns (what a fresh ASC MHL history records)
+    must classify exactly as is_os_junk does, at any depth.
+    """
+
+    spec = pathspec.PathSpec.from_lines(GitWildMatchPattern, ignorelist.OS_JUNK_PATTERNS)
+
+    @pytest.mark.parametrize("name", [*sorted(ignorelist.OS_JUNK_NAMES), "._MyClip.mov", ".disk_label_2x"])
+    def test_every_junk_name_matches_at_any_depth(self, name):
+        assert self.spec.match_file(name)
+        assert self.spec.match_file(f"Clips/Day01/{name}")
+
+    @pytest.mark.parametrize("name", ["Icon", "lost+found2", ".hidden.bin", "x._y", "clip.mxf", "ICONS"])
+    def test_user_content_does_not_match(self, name):
+        assert not self.spec.match_file(name)
+
+    def test_trailing_cr_names_are_bracketed(self):
+        # gitignore strips unescaped trailing whitespace, so a bare 'Icon\r'
+        # would ignore a real file named 'Icon' instead of the Finder marker.
+        assert "Icon[\r]" in ignorelist.OS_JUNK_PATTERNS
+        assert not any(p.endswith("\r") for p in ignorelist.OS_JUNK_PATTERNS)

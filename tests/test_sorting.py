@@ -62,9 +62,6 @@ class TestLevelOrder:
 
 
 class TestNaturalOrder:
-    def test_digit_runs_compare_numerically(self):
-        assert order(["take10.mov", "take2.mov", "take1.mov"]) == ["take1.mov", "take2.mov", "take10.mov"]
-
     def test_digit_runs_compare_numerically_mid_name(self):
         assert order(["A001_C010.mov", "A001_C002.mov", "A001_C003.mov"]) == [
             "A001_C002.mov",
@@ -72,8 +69,28 @@ class TestNaturalOrder:
             "A001_C010.mov",
         ]
 
-    def test_case_is_ignored_when_ordering(self):
-        assert order(["Banana.mov", "apple.mov", "Cherry.mov"]) == ["apple.mov", "Banana.mov", "Cherry.mov"]
+    def test_letters_and_numbers_decide_before_accents_and_case(self):
+        assert order(
+            [
+                "resumeb.mov",
+                "résumé2.mov",
+                "resume10.mov",
+                "Resume.mov",
+                "resume2.mov",
+                "résumé.mov",
+                "resume-2.mov",
+                "resume.mov",
+            ]
+        ) == [
+            "resume-2.mov",
+            "resume.mov",
+            "Resume.mov",
+            "résumé.mov",
+            "resume2.mov",
+            "résumé2.mov",
+            "resume10.mov",
+            "resumeb.mov",
+        ]
 
     def test_accents_file_with_their_base_letter(self):
         # 'Ö' carries the primary weight of 'O', so 'Ötzi' files among the O's
@@ -101,9 +118,6 @@ class TestTotalOrder:
 
     def test_leading_zero_collision_is_ordered_deterministically(self):
         assert order(["take007.mov", "take7.mov"]) == order(["take7.mov", "take007.mov"])
-
-    def test_case_collision_is_ordered_deterministically(self):
-        assert order(["Shot.mov", "shot.mov"]) == order(["shot.mov", "Shot.mov"])
 
     def test_composed_and_decomposed_spellings_are_ordered_deterministically(self):
         assert order([NFC_ROSE, NFD_ROSE]) == order([NFD_ROSE, NFC_ROSE])

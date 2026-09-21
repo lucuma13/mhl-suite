@@ -53,3 +53,15 @@ OS_JUNK_PREFIXES = ("._", ".disk_label")
 def is_os_junk(name: str) -> bool:
     """True if `name` is OS-generated metadata that should never be sealed."""
     return name.startswith(OS_JUNK_PREFIXES) or name in OS_JUNK_NAMES
+
+
+def _as_pattern(name: str) -> str:
+    """
+    A junk name as a gitignore pattern that matches it at any depth. Names
+    ending in the literal '\\r' byte carry it in a bracket expression: gitignore
+    strips unescaped trailing whitespace.
+    """
+    return f"{name[:-1]}[\r]" if name.endswith("\r") else name
+
+
+OS_JUNK_PATTERNS = (*(_as_pattern(name) for name in sorted(OS_JUNK_NAMES)), *(f"{p}*" for p in OS_JUNK_PREFIXES))

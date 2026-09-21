@@ -39,23 +39,43 @@ def _collator() -> pyuca.Collator:
 
 def _collation_key(text: str) -> tuple[int, ...]:
     """
-    Unicode Collation Algorithm key.
-
-    Case is a tertiary weight in the UCA, so ordering is case-insensitive - with
-    case only separating names that are otherwise identical.
+    Unicode Collation Algorithm key of a whole name, all levels: letters, then
+    accents, then case.
     """
     return tuple(_collator().sort_key(text))
 
 
-def _name_key(name: str) -> tuple[tuple[int, Any], ...]:
+def _primary_weights(text: str) -> tuple[int, ...]:
     """
-    One path component as alternating text and number chunks, so digit runs
-    compare numerically ('take2' before 'take10', not the codepoint order that
-    puts 'take10' first).
+    The primary weights alone - what letters a chunk spells, ignoring accents
+    and case. pyuca lays the levels out flat with a 0 between them, so the
+    primaries are everything ahead of the first separator.
+    """
+    key = _collator().sort_key(text)
+    return key[: key.index(0)]
 
-    Chunks are tagged 0/1 by kind, which keeps a collation key from ever being
-    compared against an int, and NFC-normalised so a name decomposed by macOS
-    sorts identically to the same name composed elsewhere.
+
+@lru_cache(maxsize=1)
+def _digit_weight() -> int:
+    """
+    The primary weight of a decimal digit, the slot a digit run occupies among
+    the letters and punctuation around it: after punctuation and before
+    letters, as the UCA places digits, so 'a.mov' < 'a2.mov' < 'ab.mov'.
+    """
+    (weight,) = _primary_weights("0")
+    return weight
+
+
+def _name_key(name: str) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]]:
+    """
+    One path component as a flat sequence of units - one per primary weight of
+    the text, one per digit run - so digit runs compare numerically ('take2'
+    before 'take10', not the codepoint order that puts 'take10' first) and,
+    being units in the same sequence as the characters around them, compare
+    against those characters where they stand.
+
+    The name is NFC-normalised so a name decomposed by macOS sorts identically
+    to the same name composed elsewhere.
 
     Which chunks are numbers is decided by the split itself - splitting on a
     capture group alternates text and captured digits, so the odd indices are
@@ -63,8 +83,14 @@ def _name_key(name: str) -> tuple[tuple[int, Any], ...]:
     agree with the regex: it is true of characters \\d never captures ('²', for
     one), and int() then rejects them.
     """
-    chunks = _DIGIT_RUN.split(unicodedata.normalize("NFC", name))
-    return tuple((1, int(chunk)) if index % 2 else (0, _collation_key(chunk)) for index, chunk in enumerate(chunks))
+    normalized = unicodedata.normalize("NFC", name)
+    units: list[tuple[int, int]] = []
+    for index, chunk in enumerate(_DIGIT_RUN.split(normalized)):
+        if index % 2:
+            units.append((_digit_weight(), int(chunk)))
+        else:
+            units.extend((weight, 0) for weight in _primary_weights(chunk))
+    return (tuple(units), _collation_key(normalized))
 
 
 def sort_key(path: str, is_dir: bool = False) -> tuple[Any, ...]:

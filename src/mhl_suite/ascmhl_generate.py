@@ -54,6 +54,7 @@ from mhl_suite.ascmhl_history import (
     load_history,
     parse_chain,
 )
+from mhl_suite.ignorelist import OS_JUNK_PATTERNS
 from mhl_suite.osutils import (
     colliding_identity_groups,
     current_username,
@@ -453,6 +454,16 @@ def _load_root_history(root: Path) -> History:
     return History(root=root, generations=[], children=children)
 
 
+def _inherited_ignores(history: History) -> "list[str]":
+    """
+    The patterns a generation starts from: the latest recorded list, or - for a
+    history being initiated - the mandatory defaults plus the OS-junk names.
+    """
+    if history.generations:
+        return history.latest_ignore_patterns()
+    return [*DEFAULT_IGNORE_PATTERNS, *OS_JUNK_PATTERNS]
+
+
 def _level_view(history: History, merged_ignores: "list[str]") -> History:
     """
     This level's records viewed in isolation (no children - nested histories
@@ -498,9 +509,7 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
 
 def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Level:
     """Walk one level's scope (stopping at nested history roots) and collect its recorded set."""
-    merged = list(
-        dict.fromkeys([*history.latest_ignore_patterns(), *options.ignore_patterns, *DEFAULT_IGNORE_PATTERNS])
-    )
+    merged = list(dict.fromkeys([*_inherited_ignores(history), *options.ignore_patterns, *DEFAULT_IGNORE_PATTERNS]))
     view = _level_view(history, merged)
     matcher = build_ignore_spec(view)
     recorded = collect_recorded(view, matcher)
@@ -1005,8 +1014,8 @@ def initiate_from_records(
         )
 
     history = History(root=root, generations=[])
-    matcher = build_ignore_spec(history)
-    merged_ignores = list(DEFAULT_IGNORE_PATTERNS)
+    merged_ignores = _inherited_ignores(history)
+    matcher = build_ignore_spec(_level_view(history, merged_ignores))
 
     # The directory tree the directory hashes fold over, built from the
     # recorded paths (files and explicit directories).
