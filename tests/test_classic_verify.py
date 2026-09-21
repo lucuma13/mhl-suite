@@ -658,6 +658,24 @@ class TestVerifyManifestOutcomes:
         assert (rc, out) == (1, "")
         assert err == f"Error: '{mhl}' is not an MHL manifest\n"
 
+    @pytest.mark.parametrize(
+        "root",
+        [
+            '<hashlist xmlns="urn:ASC:MHL:v2.0" version="2.0">',  # as written
+            '<hashlist version="2.0">',  # namespace dropped, version still says v2
+            '<hashlist version="3.1.4">',  # a future major
+        ],
+    )
+    def test_asc_hashlist_is_refused_by_the_classic_reader(self, tmp_path, root):
+        """
+        Both dialects use a <hashlist> root; an ASC one carries <path> records the
+        classic reader cannot see, so it must refuse rather than pass on zero records.
+        """
+        mhl = tmp_path / "packing.mhl"
+        mhl.write_text(f'<?xml version="1.0"?>{root}<hash><path size="1">a</path><md5>0</md5></hash></hashlist>')
+        with pytest.raises(classic_verify.AscManifestError):
+            classic_verify.parse_classic_manifest(str(mhl))
+
     def test_empty_hashlist_is_a_valid_manifest(self, tmp_path):
         """A sealed empty directory: right root, no records, exit 0."""
         mhl = tmp_path / "empty.mhl"

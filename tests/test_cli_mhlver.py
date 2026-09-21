@@ -25,6 +25,7 @@ from rich.progress import Progress
 from rich.text import Text
 
 from mhl_suite import ascmhl_history, discovery, xsd_check
+from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.cli import mhlver
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
 
@@ -1711,6 +1712,19 @@ class TestMain:
         rc, _, err = mhlver_cli([str(tmp_path)])
         assert rc == 1
         assert "🚨 Not an MHL manifest: junk.mhl" in err
+
+    def test_flattened_packing_list_is_not_verified_vacuously(self, mhlver_cli, tmp_path):
+        """
+        A packing list is a standalone ASC MHL manifest: routed to the classic
+        reader it is identified and rejected.
+        """
+        pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
+        dest = tmp_path / "flat"
+        flatten_ascmhl(pkg, dest)
+        rc, _, err = mhlver_cli([str(dest)])
+        assert rc == 1
+        assert "Standalone ASC MHL manifest" in err
+        assert "MHL verified" not in err
 
     def test_root_probe_uses_the_parser_verdict(self, mhlver_cli, tmp_path):
         """

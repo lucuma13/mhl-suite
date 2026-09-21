@@ -11,7 +11,7 @@ mhl_suite.verify) and maps them to exit codes.
 Subcommands (ASC MHL Specification v1.0 operations):
 
     advanced-mhl generate <directory>   - create/verify and append a generation (5.6.2/5.6.4/5.6.5)
-    advanced-mhl check <directory>      - verify read-only, writes nothing
+    advanced-mhl check <directory>      - verify read-only, writes nothing (--manifest: against a standalone manifest)
     advanced-mhl diff <directory>       - unknown/missing files, no hashing (5.6.3)
     advanced-mhl rename <old> <new>     - rename and record previousPath (5.6.6)
     advanced-mhl flatten <dir> <dest>   - packing list + collection (5.6.7)
@@ -23,6 +23,8 @@ import argparse
 import os
 import sys
 from pathlib import Path
+
+from lxml import etree
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
@@ -36,7 +38,7 @@ from mhl_suite.ascmhl_generate import (
     generate_ascmhl,
     initiate_from_records,
 )
-from mhl_suite.ascmhl_history import ASCMHL_FOLDER, HistoryError, NoHistoryError, verify_ascmhl
+from mhl_suite.ascmhl_history import ASCMHL_FOLDER, HistoryError, NoHistoryError, load_manifest, verify_ascmhl
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
 from mhl_suite.cli._common import provenance, run_refactor
 from mhl_suite.discovery import AscmhlHistory, classify
@@ -159,10 +161,18 @@ def check(
     algorithms: "tuple[str, ...] | None",
     size_only: bool,
     verbose: bool,
+    manifest: "str | None" = None,
 ) -> None:
     """
     Verify data but read-only rather than writing a new generation on disk:
     check recorded hashes (or recorded sizes with --size-only).
+
+    With `manifest`, the data set under `path` is verified against that
+    standalone manifest instead of its own history (spec 5.6.4, Manifest
+    Verify; the reference tool's `verify -pl`): a flattened packing list that
+    travelled with a delivery, or a manifest created in place without a
+    History, checked against the media it describes. The history on disk, if
+    any, is not consulted and nothing is written.
 
     Spec 5.6.4 requires a History Verify to append a generation recording the
     results, so read-only checking is as a composition of two spec operations:
@@ -174,9 +184,23 @@ def check(
     verify_ascmhl resolves it. Use `generate` to record the verification as a
     new generation.
     """
-    if not os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
+    history = None
+    if manifest is not None:
+        try:
+            history = load_manifest(manifest, path)
+        except HistoryError as exc:
+            sys.exit(_fail(exc))
+        except etree.XMLSyntaxError as exc:
+            sys.stderr.write(f"Error: manifest '{manifest}' is not well-formed XML: {exc}\n")
+            sys.exit(ExitCode.MALFORMED_XML)
+        except OSError as exc:
+            sys.stderr.write(f"Error: cannot read manifest '{manifest}': {exc.strerror or exc}\n")
+            sys.exit(2)
+    elif not os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
         sys.exit(_fail(NoHistoryError(os.path.abspath(path))))
-    report = verify_ascmhl(path, size_only=size_only, selection=list(algorithms) if algorithms else None)
+    report = verify_ascmhl(
+        path, size_only=size_only, selection=list(algorithms) if algorithms else None, history=history
+    )
     _print_report(report, verbose)
     sys.exit(int(report.code))
 
@@ -389,12 +413,19 @@ def _main() -> None:
         action="store_true",
         help="compare recorded file sizes without hashing",
     )
+    check_p.add_argument(
+        "--manifest",
+        default=None,
+        metavar="FILE",
+        help="verify against this standalone manifest (e.g. a flattened packing list), not the directory's history",
+    )
     check_p.set_defaults(
         func=lambda a: check(
             a.path,
             combine_algorithms(a.algorithm) if a.algorithm else None,
             a.size_only,
             a.verbose,
+            a.manifest,
         )
     )
 

@@ -50,43 +50,20 @@ if TYPE_CHECKING:
 # -----------------------------------------------------------------------------
 
 
-def _is_newer_than_classic(version: str) -> bool:
-    """
-    True if a `version` attribute's major component is newer than classic MHL:
-    classic manifests are 1.x, ASC MHL is 2.0+. Comparing only the major part
-    means minor differences within v1 don't matter and multi-part future
-    versions like 2.1.1 are handled. An empty or unparsable value is treated as
-    not-newer.
-    """
-    try:
-        return int(version.split(".", maxsplit=1)[0]) > 1
-    except ValueError:
-        return False
-
-
 def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
     """
     True if `mhl_file`'s root element declares ASC MHL v2 rather than classic
     MHL.
 
     Reads only the root start-tag (iterparse, stopping at the first element)
-    and checks for the ASC MHL v2 namespace (urn:ASC:MHL:v2.0) or a `version`
-    whose major component is > 1 - so a future 2.x/3.x is recognised even
-    without the namespace. Any parse/read error yields False (treat as
-    not-v2); the malformedness surfaces later where the file is actually
-    verified.
+    and applies xsd_check.is_asc_root. Any parse/read error yields False
+    (treat as not-v2); the malformedness surfaces later where the file is
+    actually verified.
     """
     try:
-        with open(mhl_file, "rb") as f:
-            events = etree.iterparse(f, events=("start",))
-            for _, root in events:
-                if events.error_log:  # libxml2's verdict on what it has read so far (see classic_verify)
-                    return False
-                ns = etree.QName(root).namespace
-                return ns == "urn:ASC:MHL:v2.0" or _is_newer_than_classic(root.get("version", ""))
+        return xsd_check.is_asc_root(xsd_check.root_element(mhl_file))
     except (etree.XMLSyntaxError, OSError):
         return False
-    return False
 
 
 @dataclass(eq=False)
@@ -293,6 +270,13 @@ _CLASSICMHL_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.SCHEMA_NONCOMPLIANT: ("⚠️ Schema non-compliant: {target}", "error"),
 }
 
+# A standalone ASC MHL manifest. It does not say which media it describes, so a
+# walk cannot verify it; `advanced-mhl check <dir> --manifest` takes the
+# root from the user.
+_STANDALONE_ASC_RESULTS: dict[int, tuple[str, str]] = {
+    ExitCode.ERROR: ("🚨 Standalone ASC MHL manifest, not verifiable on its own: {target}", "warning"),
+}
+
 # Schema-check uses the same codes but with a different success message.
 _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
     **_CLASSICMHL_RESULTS,
@@ -427,6 +411,9 @@ def _verify_classic_item(
 
     try:
         report = verify_classic(str(item.path), size_only=size_only, on_progress=on_bytes, parsed=item.try_parsed())
+    except classic_verify.AscManifestError:
+        _emit(emit, _STANDALONE_ASC_RESULTS, ExitCode.ERROR, item.label, "")
+        return ExitCode.ERROR, None
     except classic_verify.NotManifestError:
         _emit(emit, _CLASSICMHL_RESULTS, ExitCode.ERROR, item.label, "")
         return ExitCode.ERROR, None

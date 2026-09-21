@@ -217,6 +217,77 @@ class TestFlatten:
         assert (tmp_path / "out" / "ascmhl_collection.xml").exists()
 
 
+class TestCheckAgainstPackingList:
+    """`check <dir> --manifest <file>`"""
+
+    def _packing_list(self, ascmhl_cli, tmp_path):
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x", "sub/b.txt": b"yy"})
+        assert ascmhl_cli(["flatten", root, tmp_path / "out"])[0] == 0
+        return root, next((tmp_path / "out").glob("packinglist__*.mhl"))
+
+    def test_delivery_copy_verifies_against_the_packing_list(self, ascmhl_cli, tmp_path):
+        """The media may carry no history of its own: the packing list is the record, the root is given."""
+        _, packing_list = self._packing_list(ascmhl_cli, tmp_path)
+        copy = tmp_path / "delivery"
+        make_tree(copy, {"a.txt": b"x", "sub/b.txt": b"yy"})
+        rc, out, _ = ascmhl_cli(["check", copy, "--manifest", packing_list, "-v"])
+        assert rc == 0
+        assert "[OK] a.txt" in out
+        assert "[OK] sub/b.txt" in out
+        assert not (copy / "ascmhl").exists()  # nothing written
+
+    def test_mismatch_missing_and_unknown_files_keep_their_codes(self, ascmhl_cli, tmp_path):
+        root, packing_list = self._packing_list(ascmhl_cli, tmp_path)
+        (root / "a.txt").write_bytes(b"X")
+        rc, out, _ = ascmhl_cli(["check", root, "--manifest", packing_list])
+        assert rc == 11
+        assert "a.txt" in out
+        (root / "a.txt").write_bytes(b"x")
+        (root / "extra.txt").write_bytes(b"")
+        assert ascmhl_cli(["check", root, "--manifest", packing_list])[0] == 21
+        (root / "extra.txt").unlink()
+        (root / "sub" / "b.txt").unlink()
+        assert ascmhl_cli(["check", root, "--manifest", packing_list])[0] == 10
+
+    def test_size_only_works_against_a_packing_list(self, ascmhl_cli, tmp_path):
+        root, packing_list = self._packing_list(ascmhl_cli, tmp_path)
+        assert ascmhl_cli(["check", "-S", root, "--manifest", packing_list])[0] == 0
+
+    def test_the_history_on_disk_is_not_consulted(self, ascmhl_cli, tmp_path):
+        """
+        An unchained generation would be exit 34 through the history; the
+        packing list route never loads it.
+        """
+        root, packing_list = self._packing_list(ascmhl_cli, tmp_path)
+        manifest = next((root / "ascmhl").glob("*.mhl"))
+        manifest.with_name(manifest.name.replace("0001", "0002", 1)).write_bytes(manifest.read_bytes())
+        assert ascmhl_cli(["check", root])[0] == 34
+        assert ascmhl_cli(["check", root, "--manifest", packing_list])[0] == 0
+
+    @pytest.mark.parametrize(
+        ("content", "code", "text"),
+        [
+            ("<x/>", 1, "Not an ASC MHL manifest"),
+            ('<hashlist version="1.1"><hash><file>a.txt</file><md5>0</md5></hash></hashlist>', 1, "Not an ASC MHL"),
+            ("<hashlist", 40, "not well-formed"),
+        ],
+    )
+    def test_a_manifest_that_is_no_asc_manifest_is_refused(self, ascmhl_cli, tmp_path, content, code, text):
+        """Zero records read out of the wrong kind of file must not become a verdict about the media."""
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
+        bad = tmp_path / "list.mhl"
+        bad.write_text(content)
+        rc, _, err = ascmhl_cli(["check", root, "--manifest", bad])
+        assert rc == code
+        assert text in err
+
+    def test_missing_manifest_is_a_usage_error(self, ascmhl_cli, tmp_path):
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})
+        rc, _, err = ascmhl_cli(["check", root, "--manifest", tmp_path / "nope.mhl"])
+        assert rc == 2
+        assert "cannot read manifest" in err
+
+
 class TestSchemaCheck:
     def test_validates_manifest_and_chain(self, ascmhl_cli, tmp_path):
         root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x"})

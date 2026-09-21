@@ -44,7 +44,7 @@ import pathspec
 from lxml import etree
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
-from mhl_suite import hashing
+from mhl_suite import hashing, xsd_check
 from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
@@ -107,6 +107,14 @@ class MissingManifestError(HistoryError):
 
     def __init__(self, path: "str | Path") -> None:
         super().__init__(f"Missing ASC MHL manifest in history at path {path}")
+
+
+class NotAscManifestError(HistoryError):
+    """A file offered as a standalone ASC MHL manifest that is not one (wrong
+    root, or a classic MHL)."""
+
+    def __init__(self, path: "str | Path") -> None:
+        super().__init__(f"Not an ASC MHL manifest: {path}")
 
 
 class UnchainedManifestError(HistoryError):
@@ -325,6 +333,20 @@ def _validate_chain(ascmhl_dir: Path) -> set[str]:
             raise ModifiedManifestError(manifest)
         listed.add(filename)
     return listed
+
+
+def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> History:
+    """
+    Load one standalone ASC MHL Manifest - a flattened packing list (spec
+    5.6.7), or a manifest created in place without a history (5.6.2). The
+    manifest cannot say where its data set lives, so the caller names the root.
+    """
+    root = Path(os.path.abspath(os.fspath(root_path)))
+    manifest = Path(os.path.abspath(os.fspath(manifest_path)))
+    top = xsd_check.root_element(manifest)
+    if _local(top.tag) != "hashlist" or not xsd_check.is_asc_root(top):
+        raise NotAscManifestError(manifest)
+    return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
 
 
 def load_history(root_path: "str | Path") -> History:

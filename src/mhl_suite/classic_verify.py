@@ -21,6 +21,7 @@ from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import CLASSIC_TAGS, NULL_TAG, classic_canonical_tag, classic_check
 from mhl_suite.verify import VERIFY_ALL, ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport
+from mhl_suite.xsd_check import is_asc_root, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,6 +34,14 @@ class MalformedManifestError(Exception):
 class NotManifestError(Exception):
     """
     Well-formed XML whose root element is not <hashlist> is not an MHL manifest.
+    """
+
+
+class AscManifestError(NotManifestError):
+    """
+    An ASC MHL (v2) manifest handed to the classic reader. Both dialects use a
+    <hashlist> root, so the root name alone cannot tell them apart; the
+    classic reader must refuse rather than read zero records out of it.
     """
 
 
@@ -80,7 +89,9 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     Stream `mhl_file` (iterparse, one <hash> element in memory at a time) into
     FileRecords. Raises MalformedManifestError when the file cannot be read or
     parsed as XML - the caller maps that to ExitCode.MALFORMED_XML - and
-    NotManifestError when it parses but it's not an MHL manifest.
+    NotManifestError when it parses but it's not an MHL manifest - or its
+    subclass AscManifestError for an ASC MHL <hashlist>, whose <path> records
+    the classic reader would not see.
 
     Per entry: the <file> path as recorded (forward slashes), every recognised
     hash element as a HashCheck (unrecognised formats are skipped exactly as if
@@ -93,8 +104,11 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     records: list[FileRecord] = []
     hash_bytes = 0
     try:
-        if _root_localname(mhl_file) != "hashlist":
+        root = root_element(mhl_file)
+        if _localname(root.tag) != "hashlist":
             raise NotManifestError(mhl_file)
+        if is_asc_root(root):
+            raise AscManifestError(mhl_file)
         for _, h in etree.iterparse(mhl_file, events=("end",), tag="{*}hash"):
             file_el = h.find("{*}file")
             if file_el is None or file_el.text is None:
@@ -137,18 +151,6 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     except (etree.XMLSyntaxError, OSError) as exc:
         raise MalformedManifestError(str(exc)) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)
-
-
-def _root_localname(mhl_file: str) -> str:
-    """
-    The local name of the document's root element, from its start tag alone.
-    """
-    events = etree.iterparse(mhl_file, events=("start",))
-    for _, element in events:
-        if events.error_log:
-            raise MalformedManifestError(str(events.error_log[0]))
-        return _localname(element.tag)
-    return ""  # unreachable for well-formed XML: libxml2 rejects an empty document
 
 
 def _resolve_selection(algorithm: "str | list[str] | None") -> "str | list[str] | None":
