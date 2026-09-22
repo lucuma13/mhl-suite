@@ -60,6 +60,7 @@ from mhl_suite.osutils import (
     current_username,
     friendly_hostname,
     normalization_variant_on_disk,
+    scan_directory,
     seal_context,
 )
 from mhl_suite.sorting import sort_key
@@ -402,6 +403,7 @@ class _Level:
     recorded: "list[Recorded]"
     children: "list[_Level]"
     unreadable: "list[tuple[str, str]]" = field(default_factory=list)  # (rel dir, os error)
+    skipped: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, reason): not a file, or vanished
     # Outcome, filled during assembly:
     roothash: "dict[str, tuple[str, str]] | None" = None
     manifest_path: "Path | None" = None
@@ -517,39 +519,41 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
 
     files: list[_FileItem] = []
     unreadable: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str]] = []
 
     def walk(abs_dir: str, rel: str, stat_result: "os.stat_result | None") -> _DirItem:
         node = _DirItem(rel=rel, stat=stat_result, child_history=child_roots.get(abs_dir))
         if node.child_history is not None:
             return node
-        try:
-            entries = list(os.scandir(abs_dir))
-        except OSError as exc:
-            unreadable.append((rel or ".", exc.strerror or str(exc)))
-            return node
-        for entry in entries:
+
+        def on_skip(path: str, reason: str, is_warning: bool) -> None:
+            if is_warning:
+                unreadable.append((rel or ".", reason))
+            else:
+                skipped.append((_scope_path(rel, os.path.basename(path)), reason))
+
+        subdirs, dir_files = scan_directory(abs_dir, on_skip)
+        for entry, entry_stat in subdirs:
             entry_rel = _scope_path(rel, entry.name)
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-                if is_dir:
-                    if not matcher.match_file(entry_rel + "/"):
-                        node.subdirs.append(walk(entry.path, entry_rel, entry.stat(follow_symlinks=False)))
-                elif entry.is_file(follow_symlinks=False) and not matcher.match_file(entry_rel):
-                    item = _FileItem(abs_path=entry.path, rel=entry_rel, stat=entry.stat(follow_symlinks=False))
-                    node.files.append(item)
-                    files.append(item)
-            except OSError:
-                continue  # vanished between scandir and stat
+            if not matcher.match_file(entry_rel + "/"):
+                node.subdirs.append(walk(entry.path, entry_rel, entry_stat))
+        for entry, entry_stat in dir_files:
+            entry_rel = _scope_path(rel, entry.name)
+            if not matcher.match_file(entry_rel):
+                item = _FileItem(abs_path=entry.path, rel=entry_rel, stat=entry_stat)
+                node.files.append(item)
+                files.append(item)
         return node
 
     tree = walk(os.fspath(history.root), "", _stat_or_none(history.root))
 
-    # The walk runs in filesystem order; this is where the level's order is
-    # decided, before _hash_all consumes the list, so hashing order and manifest
-    # order are the same one. The _DirItem tree stays unsorted: its only
-    # consumer is the directory hash, which sorts its own child digests.
+    # The walk runs in filesystem order; this is where the level's hashing order
+    # is decided, before _hash_all consumes the list, so hashing order and
+    # manifest order are the same one. Everything else that reaches the report
+    # (unreadable, skipped) is sorted once after the levels merge. The _DirItem
+    # tree stays unsorted: its only consumer is the directory hash, which sorts
+    # its own child digests.
     files.sort(key=lambda item: sort_key(item.rel))
-    unreadable.sort(key=lambda u: sort_key(u[0]))
 
     _reject_walked_collisions(prefix, tree, files)
 
@@ -593,6 +597,7 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
         recorded=recorded,
         children=children,
         unreadable=unreadable,
+        skipped=skipped,
     )
 
 
@@ -938,6 +943,8 @@ def generate_ascmhl(
 
     entries.sort(key=lambda e: sort_key(e.path))
     result.report.entries = entries
+    skipped = [(_scope_path(level.prefix, rel), reason) for level in levels for rel, reason in level.skipped]
+    result.report.skipped = sorted(skipped, key=lambda u: sort_key(u[0]))
     result.report.code = ascmhl_exit_code(entries)
     result.generate_code = _generate_exit_code(entries)
     result.report.notices.extend(f"[WARNING] {failure}" for failure in result.write_failures)

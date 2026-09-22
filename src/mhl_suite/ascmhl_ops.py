@@ -98,7 +98,16 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
     # record are the sole carriers of that identity. Ambiguity on either side
     # degrades to the plain byte-level facts: missing + new.
     recorded_identities = Counter(unicodedata.normalize("NFC", p) for p in recorded_paths)
-    disk_rels = list(walk_disk_files(root, ignore))
+    notices: list[str] = []
+    skipped: list[tuple[str, str]] = []
+
+    def on_skip(rel: str, reason: str, is_warning: bool) -> None:
+        if is_warning:  # nothing beneath an unscannable directory can be diffed
+            notices.append(f"[WARNING] cannot scan directory: {rel} ({reason})")
+        else:
+            skipped.append((rel, reason))
+
+    disk_rels = list(walk_disk_files(root, ignore, on_skip))
     disk_identities = Counter(unicodedata.normalize("NFC", rel) for rel in disk_rels)
 
     dir_index: dict[str, dict[str, str | None]] = {}
@@ -129,7 +138,7 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
         code = ExitCode.MISSING
     else:
         code = ExitCode.OK
-    return VerifyReport(entries=entries, code=code)
+    return VerifyReport(entries=entries, code=code, notices=notices, skipped=skipped)
 
 
 # -----------------------------------------------------------------------------

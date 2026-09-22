@@ -1,5 +1,6 @@
 """
-Tests for mhl_suite.osutils - friendly_hostname, supports_color and resolve_on_disk.
+Tests for mhl_suite.osutils - friendly_hostname, supports_color, scan_directory
+and resolve_on_disk.
 
 The CLI wiring that consumes the resolver (the "did you mean" not-found hint)
 lives with the CLI tests; the resolver tests here pin it against a simulated
@@ -7,6 +8,7 @@ normalization-sensitive filesystem.
 """
 
 import os
+import sys
 import unicodedata
 
 import pytest
@@ -173,6 +175,69 @@ class TestSupportsColor:
         monkeypatch.delenv("NO_COLOR", raising=False)
         monkeypatch.delenv("FORCE_COLOR", raising=False)
         assert osutils.supports_color(FakeStream(isatty_raises=True)) is False
+
+
+class TestScanDirectory:
+    """
+    The classification every walk shares: what a manifest may contain
+    (directories and regular files) and how the rest is reported.
+    """
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks require elevated privileges on Windows")
+    def test_classifies_entries_and_reports_the_rest(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "a.mov").write_bytes(b"x")
+        (tmp_path / "file-link").symlink_to(tmp_path / "a.mov")
+        (tmp_path / "dir-link").symlink_to(tmp_path / "sub")
+        skips = []
+
+        subdirs, files = osutils.scan_directory(str(tmp_path), lambda *args: skips.append(args))
+
+        assert [(e.name, s.st_mode & 0o170000) for e, s in subdirs] == [("sub", 0o040000)]
+        assert [(e.name, s.st_size) for e, s in files] == [("a.mov", 1)]
+        assert sorted(skips) == [
+            (str(tmp_path / "dir-link"), "not a regular file", False),
+            (str(tmp_path / "file-link"), "not a regular file", False),
+        ]
+
+    def test_unreadable_directory_is_a_warning_with_the_os_reason(self, tmp_path, monkeypatch):
+        def denied(path):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(os, "scandir", denied)
+        skips = []
+        assert osutils.scan_directory(str(tmp_path), lambda *args: skips.append(args)) == ([], [])
+        assert skips == [(str(tmp_path), "Permission denied", True)]
+
+    def test_entry_that_vanishes_before_stat_is_skipped(self, tmp_path, monkeypatch):
+        (tmp_path / "gone.mov").write_bytes(b"x")
+        (tmp_path / "kept.mov").write_bytes(b"y")
+        real_scandir = os.scandir
+
+        class _Vanishing:
+            def __init__(self, real):
+                self._real, self.name, self.path = real, real.name, real.path
+
+            def is_dir(self, follow_symlinks=True):
+                return False
+
+            def is_file(self, follow_symlinks=True):
+                return True
+
+            def stat(self, follow_symlinks=True):
+                raise FileNotFoundError(2, "No such file or directory", self.path)
+
+        monkeypatch.setattr(
+            os, "scandir", lambda d: [_Vanishing(e) if e.name == "gone.mov" else e for e in real_scandir(d)]
+        )
+        skips = []
+        _subdirs, files = osutils.scan_directory(str(tmp_path), lambda *args: skips.append(args))
+        assert [e.name for e, _ in files] == ["kept.mov"]
+        assert skips == [(str(tmp_path / "gone.mov"), "vanished", False)]
+
+    def test_without_a_callback_skips_are_silent(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(os, "scandir", lambda d: (_ for _ in ()).throw(PermissionError(13, "denied", d)))
+        assert osutils.scan_directory(str(tmp_path)) == ([], [])
 
 
 class TestResolveOnDisk:

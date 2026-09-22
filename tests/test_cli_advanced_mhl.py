@@ -4,6 +4,7 @@ exit-code contract (generate semantics vs verify semantics, pinned ASC codes).
 """
 
 import os
+import sys
 import unicodedata
 
 import pytest
@@ -194,6 +195,45 @@ class TestDiff:
         assert rc == 21
         assert "unknown file: new.txt" in out
         assert generation_count(root) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks require elevated privileges on Windows")
+class TestSkippedEntries:
+    """
+    What a walk passes over without a finding - a symlink, say - is neither
+    recorded nor an unknown file, but it must not vanish without a trace
+    either: generate, check and diff all list it as "[SKIP] path (reason)"
+    under -v, the line classic seal prints for the same entry.
+    """
+
+    def _card(self, tmp_path):
+        root = tmp_path / "card"
+        make_tree(root, {"Clips/a.mov": b"aa", "Nested/b.mov": b"bb"})
+        (root / "Clips" / "alias.mov").symlink_to(root / "Clips" / "a.mov")
+        return root
+
+    def test_generate_check_and_diff_list_skips_under_verbose_only(self, ascmhl_cli, tmp_path):
+        root = self._card(tmp_path)
+        skip_line = f"[SKIP] {os.path.join('Clips', 'alias.mov')} (not a regular file)"
+
+        rc, out, _ = ascmhl_cli(["generate", "-v", root])
+        assert rc == 0
+        assert skip_line in out
+        assert "alias.mov" not in next((root / "ascmhl").glob("*.mhl")).read_text()
+        for verb in ("check", "diff"):
+            rc, out, _ = ascmhl_cli([verb, "-v", root])
+            assert (rc, skip_line in out) == (0, True), (verb, out)
+            rc, out, _ = ascmhl_cli([verb, root])
+            assert (rc, "[SKIP]" in out) == (0, False), (verb, out)
+
+    def test_skips_inside_a_nested_history_are_scoped_to_the_root(self, ascmhl_cli, tmp_path):
+        root = self._card(tmp_path)
+        assert ascmhl_cli(["generate", root / "Nested"])[0] == 0
+        (root / "Nested" / "link.mov").symlink_to(root / "Nested" / "b.mov")
+
+        rc, out, _ = ascmhl_cli(["generate", "-v", root])
+        assert rc == 0
+        assert f"[SKIP] {os.path.join('Nested', 'link.mov')} (not a regular file)" in out
 
 
 class TestRename:

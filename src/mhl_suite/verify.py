@@ -21,9 +21,9 @@ verify-specific):
   * The renderer - the only place [OK]/[ERROR] terminal lines are built.
     mhl_suite.report reuses failure_label/failure_paren so the --report file and
     the terminal cannot drift. Line order (render_verify_lines): manifest- level
-    notices first, then [OK] lines (verbose only, entry order), then all missing
-    files, then every other failure; verbose adds each failure's indented detail
-    continuation.
+    notices first, then [SKIP] and [OK] lines (verbose only, entry order), then
+    all missing files, then every other failure; verbose adds each failure's
+    indented detail continuation.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
 than tearing down the run, and nothing here maps to "malformed XML" - parse
@@ -133,14 +133,17 @@ class VerifyReport:
 
     `notices` are manifest-level lines shown regardless of verbosity (e.g.
     "Verified with size-only checks …", or an ASC MHL history-integrity
-    message). `size_only_mode` records that the run checked sizes rather than
-    hashes, so renderers can distinguish a size-only *run* from a size-only
-    *entry* (a classic <null> record inside a hash run).
+    message). `skipped` lists (path, reason) for on-disk entries a walk passed
+    over without a finding shown under verbose only. `size_only_mode` records
+    that the run checked sizes rather than hashes, so renderers can distinguish
+    a size-only *run* from a size-only *entry* (a classic <null> record inside a
+    hash run).
     """
 
     entries: list[VerifyEntry] = field(default_factory=list)
     code: int = 0
     notices: list[str] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
     size_only_mode: bool = False
 
     @property
@@ -552,6 +555,7 @@ def render_generate_lines(report: VerifyReport, verbose: bool) -> list[str]:
 def _render_lines(report: VerifyReport, verbose: bool, *, new_files_recorded: bool) -> list[str]:
     out: list[str] = list(report.notices)
     if verbose:
+        out.extend(f"[SKIP] {path} ({reason})" for path, reason in report.skipped)
         out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
         if new_files_recorded:
             out.extend(f"[NEW] {e.path}" for e in report.entries if e.status == Status.NEW)

@@ -8,8 +8,11 @@ simple-mhl and mhlver CLIs.
 
 The concerns that live here:
   * Host identity - friendly_hostname(): the human-facing machine name.
-  * Seal context - seal_context(): the OS and source-volume facts a seal
-    records into its manifest (name-form provenance).
+  * Seal context - seal_context(): the OS and source-volume facts a seal records
+    into its manifest (name-form provenance).
+  * Directory scanning - scan_directory(): the classification of a directory's
+    entries that every manifest walk (classic seal, ASC MHL generate and check)
+    is built on
   * Unicode path resolution - resolve_on_disk() /
     normalization_variant_on_disk() / colliding_identity_groups(): reconciling
     NFC/NFD filenames across normalization-sensitive filesystems.
@@ -28,7 +31,51 @@ import unicodedata
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
+
+    OnSkip = Callable[[str, str, bool], None]
+
+# -----------------------------------------------------------------------------
+# Directory scanning
+# -----------------------------------------------------------------------------
+
+
+def scan_directory(
+    path: str, on_skip: "OnSkip | None" = None
+) -> "tuple[list[tuple[os.DirEntry[str], os.stat_result]], list[tuple[os.DirEntry[str], os.stat_result]]]":
+    """
+    One directory's entries as (subdirectories, regular files), each paired
+    with its lstat, in readdir order - the walkers decide traversal shape and
+    order themselves and share only this: what a manifest may contain and how
+    everything else is reported.
+
+    `on_skip(path, reason, is_warning)` is called for everything not returned:
+      * an unreadable directory (`path` itself; is_warning=True)
+      * an entry that is neither directory nor regular file ("not a regular
+        file": symlinks, sockets, devices)
+      * an entry that vanished between scandir and stat ("vanished")
+    """
+    subdirs: list[tuple[os.DirEntry[str], os.stat_result]] = []
+    files: list[tuple[os.DirEntry[str], os.stat_result]] = []
+    try:
+        entries = list(os.scandir(path))
+    except OSError as exc:
+        if on_skip is not None:
+            on_skip(path, exc.strerror or str(exc), True)
+        return subdirs, files
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append((entry, entry.stat(follow_symlinks=False)))
+            elif entry.is_file(follow_symlinks=False):
+                files.append((entry, entry.stat(follow_symlinks=False)))
+            elif on_skip is not None:
+                on_skip(entry.path, "not a regular file", False)
+        except OSError:
+            if on_skip is not None:
+                on_skip(entry.path, "vanished", False)
+    return subdirs, files
+
 
 # -----------------------------------------------------------------------------
 # Terminal display

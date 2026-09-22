@@ -48,7 +48,7 @@ from mhl_suite import hashing, xsd_check
 from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
-from mhl_suite.osutils import resolve_on_disk
+from mhl_suite.osutils import resolve_on_disk, scan_directory
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport
 
@@ -643,48 +643,40 @@ def history_byte_total(history: History) -> int:
 def scan_disk_files(
     root: Path,
     ignore: IgnoreMatcher,
-    on_unreadable: "Callable[[str, OSError], None] | None" = None,
+    on_skip: "Callable[[str, str, bool], None] | None" = None,
 ) -> "Iterator[tuple[str, str, os.stat_result]]":
     """
     Yield (rel, abs_path, lstat) for every non-ignored file under `root` - the
     media-directory-relative posix path, the real on-disk absolute path, and the
     entry's stat - post-order, each directory's subtree ahead of that
-    directory's own files, names ordered by mhl_suite.sorting. The stat comes
-    from the scandir entry's cache (the type check already paid for it), so the
-    scan costs no extra syscalls. Ignore patterns see directories with a
-    trailing slash, as gitignore matching expects; symlinked directories are not
-    followed.
+    directory's own files, names ordered by mhl_suite.sorting. Ignore patterns
+    see directories with a trailing slash, as gitignore matching expects.
 
-    `on_unreadable`, if given, is called as on_unreadable(rel_dir, exc) for a
-    directory that cannot be scanned ('.' for the root itself) - a silently
-    dropped directory would leave any unknown files inside it undetected, so the
-    caller must be able to surface it.
+    `on_skip`, if given, is called as on_skip(rel, reason, is_warning) for
+    everything the walk passes over: an unreadable directory ('.' for the root
+    itself; is_warning=True, the reason being the OS error) - a silently dropped
+    directory would leave any unknown files inside it undetected, so the caller
+    must be able to surface it.
     """
 
     def walk(dir_path: str, rel_prefix: str) -> "Iterator[tuple[str, str, os.stat_result]]":
-        try:
-            entries = sorted(os.scandir(dir_path), key=lambda e: sort_key(e.name))
-        except OSError as exc:
-            if on_unreadable is not None:
-                on_unreadable(rel_prefix.rstrip("/") or ".", exc)
-            return
-        files: list[tuple[str, str, os.stat_result]] = []
-        subdirs: list[tuple[str, str]] = []
-        for entry in entries:
+        def report(path: str, reason: str, is_warning: bool) -> None:
+            if on_skip is None:
+                return
+            if is_warning:  # the directory itself
+                on_skip(rel_prefix.rstrip("/") or ".", reason, True)
+            else:
+                on_skip(f"{rel_prefix}{os.path.basename(path)}", reason, False)
+
+        subdirs, files = scan_directory(dir_path, report)
+        for entry, _stat in sorted(subdirs, key=lambda e: sort_key(e[0].name)):
             rel = f"{rel_prefix}{entry.name}"
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                continue
-            if ignore.match_file(rel + "/" if is_dir else rel):
-                continue
-            if is_dir:
-                subdirs.append((entry.path, rel))
-            elif entry.is_file(follow_symlinks=False):
-                files.append((rel, entry.path, entry.stat(follow_symlinks=False)))
-        for sub_path, sub_rel in subdirs:
-            yield from walk(sub_path, sub_rel + "/")
-        yield from files
+            if not ignore.match_file(rel + "/"):
+                yield from walk(entry.path, rel + "/")
+        for entry, stat_result in sorted(files, key=lambda e: sort_key(e[0].name)):
+            rel = f"{rel_prefix}{entry.name}"
+            if not ignore.match_file(rel):
+                yield rel, entry.path, stat_result
 
     yield from walk(str(root), "")
 
@@ -692,10 +684,10 @@ def scan_disk_files(
 def walk_disk_files(
     root: Path,
     ignore: IgnoreMatcher,
-    on_unreadable: "Callable[[str, OSError], None] | None" = None,
+    on_skip: "Callable[[str, str, bool], None] | None" = None,
 ) -> "Iterator[str]":
     """The rel paths of scan_disk_files, for callers that need no stat data."""
-    yield from (rel for rel, _path, _stat in scan_disk_files(root, ignore, on_unreadable))
+    yield from (rel for rel, _path, _stat in scan_disk_files(root, ignore, on_skip))
 
 
 class _DiskScan:
@@ -713,18 +705,19 @@ class _DiskScan:
         self.files: dict[str, tuple[str, int]] = {}  # rel as on disk → (abs path, size)
         self._nfc: dict[str, tuple[str, int] | None] = {}
         self.unreadable: list[VerifyEntry] = []
+        self.skipped: list[tuple[str, str]] = []  # (rel, reason), walk order
 
-        def on_unreadable(rel_dir: str, exc: OSError) -> None:
-            self.unreadable.append(
-                VerifyEntry(
-                    path=rel_dir,
-                    status=Status.ERROR,
-                    error=ErrorKind.IO,
-                    detail=f"cannot scan directory: {exc.strerror or exc}",
+        def on_skip(rel: str, reason: str, is_warning: bool) -> None:
+            if is_warning:
+                self.unreadable.append(
+                    VerifyEntry(
+                        path=rel, status=Status.ERROR, error=ErrorKind.IO, detail=f"cannot scan directory: {reason}"
+                    )
                 )
-            )
+            else:
+                self.skipped.append((rel, reason))
 
-        for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_unreadable):
+        for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_skip):
             info = (abs_path, stat_result.st_size)
             self.files[rel] = info
             identity = unicodedata.normalize("NFC", rel)
@@ -911,4 +904,4 @@ def verify_ascmhl(
     verifiable_paths = {r.path for r in verifiable}
     entries.extend(_completeness_entries(root, recorded, verifiable_paths, disk))
 
-    return VerifyReport(entries=entries, code=ascmhl_exit_code(entries))
+    return VerifyReport(entries=entries, code=ascmhl_exit_code(entries), skipped=disk.skipped)

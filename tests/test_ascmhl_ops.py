@@ -8,7 +8,9 @@ packing list with a collection entry (spec 5.6.7 + 5.5). Interop: the
 reference `ascmhl` library must keep verifying packages after our renames.
 """
 
+import os
 import re
+import sys
 
 import pytest
 from ascmhl import commands
@@ -66,6 +68,21 @@ class TestDiff:
         root = generated_tree(tmp_path, {"a.txt": b"x"})
         (root / "a.txt").unlink()
         assert diff_ascmhl(root).code == 10
+
+    @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")
+    def test_unreadable_directory_is_a_notice_not_silence(self, tmp_path):
+        # Whatever is inside it can be neither unknown nor present: diff has
+        # no hashing failure to raise, so it warns regardless of verbosity.
+        root = generated_tree(tmp_path, {"a.txt": b"x"})
+        locked = root / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        try:
+            report = diff_ascmhl(root)
+        finally:
+            locked.chmod(0o755)
+        assert (report.code, report.entries) == (0, [])
+        assert report.notices == ["[WARNING] cannot scan directory: locked (Permission denied)"]
 
     def test_history_integrity_failures_surface_like_verify(self, tmp_path):
         root = generated_tree(tmp_path, {"a.txt": b"x"})

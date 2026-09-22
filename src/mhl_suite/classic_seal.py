@@ -29,6 +29,7 @@ from mhl_suite.osutils import (
     current_username,
     friendly_hostname,
     normalization_variant_on_disk,
+    scan_directory,
     seal_context,
 )
 from mhl_suite.sorting import sort_key
@@ -69,57 +70,36 @@ def _iter_files_for_seal(
       * OS-generated metadata (see mhl_suite.ignorelist), which the system
         rewrites on its own and would break re-verification
       * the manifest file itself (so we don't hash what we're writing)
-      * entries that disappear or stat-fail mid-walk
+      * whatever scan_directory skips: unreadable directories, entries that
+        are not regular files, entries that vanish mid-walk
 
     `on_skip`, if given, is called as on_skip(path, reason, is_warning) for each
     skipped entry (except the manifest itself). is_warning is True for an
     unreadable directory - a silently-dropped directory means media missing from
     the manifest, so the caller surfaces it regardless of verbosity.
 
-    Implementation note: os.scandir rather than os.walk because DirEntry caches
-    the stat() info from getdents64, saving a syscall per file (~13% faster on a
-    1000-file tree). Structured iteratively (stack-based) to avoid Python's
-    recursion limit on deeply nested shoots.
+    Structured iteratively (stack-based) to avoid Python's recursion limit on
+    deeply nested shoots.
     """
+
+    def _report(path: str, reason: str, is_warning: bool) -> None:
+        if on_skip is not None:
+            on_skip(path, f"unreadable: {reason}" if is_warning else reason, is_warning)
+
     pending = [root]
 
     while pending:
-        current = pending.pop()
-        try:
-            entries = list(os.scandir(current))
-        except OSError as exc:
-            # Permission or vanished-directory. Unlike os.walk's silent
-            # onerror=None, we report it: a dropped directory means its files
-            # are absent from the manifest and therefore unprotected.
-            if on_skip is not None:
-                on_skip(current, f"unreadable: {exc.strerror or exc}", True)
-            continue
-
-        subdirs: list[str] = []
-        for entry in entries:
+        subdirs, files = scan_directory(pending.pop(), _report)
+        for entry, _stat in subdirs:
             if is_os_junk(entry.name):
-                if on_skip is not None:
-                    on_skip(entry.path, "OS metadata", False)
-                continue
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    subdirs.append(entry.path)
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    if on_skip is not None:
-                        on_skip(entry.path, "not a regular file", False)
-                    continue
-                # Skip the manifest we're currently writing.
-                if entry.path == mhl_path:
-                    continue
-                yield entry.path, entry.stat(follow_symlinks=False)
-            except OSError:
-                # File vanished between scandir and stat - skip it.
-                if on_skip is not None:
-                    on_skip(entry.path, "vanished", False)
-                continue
-
-        pending.extend(subdirs)
+                _report(entry.path, "OS metadata", False)
+            else:
+                pending.append(entry.path)
+        for entry, stat_result in files:
+            if is_os_junk(entry.name):
+                _report(entry.path, "OS metadata", False)
+            elif entry.path != mhl_path:  # never hash the manifest being written
+                yield entry.path, stat_result
 
 
 # -----------------------------------------------------------------------------
