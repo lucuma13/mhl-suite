@@ -18,10 +18,9 @@ from typing import TYPE_CHECKING
 from lxml import etree
 
 from mhl_suite import verify as verify_core
-from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import CLASSIC_TAGS, NULL_TAG, classic_canonical_tag, classic_check
-from mhl_suite.verify import VERIFY_ALL, ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport
-from mhl_suite.xsd_check import is_asc_root, root_element
+from mhl_suite.verify import VERIFY_ALL, ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport, verify_exit_code
+from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,34 +42,6 @@ class AscManifestError(NotManifestError):
     <hashlist> root, so the root name alone cannot tell them apart; the
     classic reader must refuse rather than read zero records out of it.
     """
-
-
-def _localname(tag: object) -> str:
-    """
-    Return the local-name part of a possibly-namespaced XML tag.
-
-    lxml stores namespaced tags as '{uri}localname'. rpartition('}')[2] gives
-    'localname' if the brace exists and the whole tag if it doesn't. Non-string
-    tags (lxml Comment and ProcessingInstruction nodes carry a callable as
-    their .tag attribute) are returned as an empty string so callers can safely
-    match them against element names.
-    """
-    if not isinstance(tag, str):
-        return ""
-    return tag.rpartition("}")[2] if "}" in tag else tag
-
-
-def _free_processed(h: "etree._Element") -> None:
-    """
-    Release `h` and every already-processed sibling during iterparse, keeping
-    peak DOM memory proportional to a single element regardless of manifest
-    size.
-    """
-    h.clear()
-    parent = h.getparent()
-    if parent is not None:
-        while h.getprevious() is not None:
-            del parent[0]
 
 
 @dataclass
@@ -105,20 +76,20 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     hash_bytes = 0
     try:
         root = root_element(mhl_file)
-        if _localname(root.tag) != "hashlist":
+        if localname(root.tag) != "hashlist":
             raise NotManifestError(mhl_file)
         if is_asc_root(root):
             raise AscManifestError(mhl_file)
         for _, h in etree.iterparse(mhl_file, events=("end",), tag="{*}hash"):
             file_el = h.find("{*}file")
             if file_el is None or file_el.text is None:
-                _free_processed(h)
+                release_processed(h)
                 continue
 
             checks = []
             has_null = False
             for child in h:
-                name = _localname(child.tag).lower()
+                name = localname(child.tag).lower()
                 if name == NULL_TAG:
                     has_null = True
                     continue
@@ -147,7 +118,7 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
             )
             if checks and recorded_size is not None:
                 hash_bytes += recorded_size
-            _free_processed(h)
+            release_processed(h)
     except (etree.XMLSyntaxError, OSError) as exc:
         raise MalformedManifestError(str(exc)) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)
@@ -261,16 +232,6 @@ def verify_classic(
     )
 
     notices = [] if size_only else _weak_check_notices(parsed.records, entries)
-
-    n_missing = sum(1 for e in entries if e.status == Status.MISSING)
-    n_fail = sum(1 for e in entries if e.status in (Status.MISMATCH, Status.ERROR))
-    # Mismatch wins over missing everywhere - a run with both reports the
-    # mismatch code. size_only failures are size mismatches, never hash ones.
-    if n_fail:
-        code = ExitCode.SIZE_MISMATCH if size_only else ExitCode.HASH_MISMATCH
-    elif n_missing:
-        code = ExitCode.MISSING
-    else:
-        code = ExitCode.OK
-
-    return VerifyReport(entries=entries, code=code, notices=notices, size_only_mode=size_only)
+    return VerifyReport(
+        entries=entries, code=verify_exit_code(entries, size_only=size_only), notices=notices, size_only_mode=size_only
+    )

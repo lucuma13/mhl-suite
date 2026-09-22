@@ -21,16 +21,14 @@ from lxml import etree
 from mhl_suite import ascmhl_history
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
-    DirEntryOut,
-    FileEntryOut,
     GenerateOptions,
-    HashEntryOut,
     ManifestOut,
     generate_ascmhl,
     manifest_filename,
     write_directory_file,
     write_manifest,
 )
+from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
 
@@ -81,15 +79,15 @@ class TestWriters:
             process="in-place",
             ignore_patterns=[".DS_Store", "ascmhl"],
             root_hash=(
-                [HashEntryOut("xxh64", "7680e5f98f4a80fd")],
-                [HashEntryOut("xxh64", "8f4a80fd7680e5f9")],
+                [HashEntry("xxh64", "7680e5f98f4a80fd")],
+                [HashEntry("xxh64", "8f4a80fd7680e5f9")],
             ),
             references=[("A001/ascmhl/0001_A001_2026-01-01_000000Z.mhl", "c4" + "1" * 88)],
         )
-        manifest.files.append(
+        manifest.records.append(
             _file_entry("Clips/a.mov", [("md5", "0" * 32), ("c4", "c4" + "1" * 88)], previous_path="Clips/old.mov")
         )
-        manifest.directories.append(_dir_entry("Clips", [("md5", "0" * 32)], [("md5", "1" * 32)]))
+        manifest.records.append(_dir_entry("Clips", [("md5", "0" * 32)], [("md5", "1" * 32)]))
         path = tmp_path / "0001_x_2026-01-01_000000Z.mhl"
         write_manifest(path, manifest)
         code, lines = ascmhl_schema_report(str(path))
@@ -98,7 +96,7 @@ class TestWriters:
     def test_hash_format_children_follow_xsd_order(self, tmp_path):
         # c4 must precede md5 regardless of the order entries were provided in.
         manifest = ManifestOut(creation_date="2026-01-01T00:00:00Z", process="in-place")
-        manifest.files.append(_file_entry("a", [("md5", "0" * 32), ("c4", "c4" + "1" * 88)]))
+        manifest.records.append(_file_entry("a", [("md5", "0" * 32), ("c4", "c4" + "1" * 88)]))
         path = tmp_path / "m.mhl"
         write_manifest(path, manifest)
         hash_element = find(etree.parse(str(path)), "{*}hashes/{*}hash")
@@ -115,9 +113,9 @@ class TestWriters:
         """
         manifest = ManifestOut(creation_date="2026-01-01T00:00:00Z", process="in-place")
         for path in ("notes.txt", "Alpha/a1.mov", "Alpha/sub/deep.mov", "Bravo/b1.mov"):
-            manifest.files.append(_file_entry(path, [("md5", "0" * 32)]))
+            manifest.records.append(_file_entry(path, [("md5", "0" * 32)]))
         for path in ("Bravo", "Alpha", "Alpha/sub"):
-            manifest.directories.append(_dir_entry(path, [("md5", "0" * 32)], [("md5", "1" * 32)]))
+            manifest.records.append(_dir_entry(path, [("md5", "0" * 32)], [("md5", "1" * 32)]))
         path = tmp_path / "m.mhl"
         write_manifest(path, manifest)
 
@@ -209,8 +207,11 @@ class TestSealInitiate:
     def test_rejects_unknown_algorithm_and_missing_directory(self, tmp_path):
         with pytest.raises(AscmhlGenerateError, match="is not a supported algorithm"):
             generate_ascmhl(tmp_path, GenerateOptions(algorithms=("xxh32",)))
-        with pytest.raises(AscmhlGenerateError, match="is not a directory"):
+        with pytest.raises(AscmhlGenerateError, match="not found"):
             generate_ascmhl(tmp_path / "absent", GenerateOptions())
+        (tmp_path / "file.bin").write_bytes(b"x")
+        with pytest.raises(AscmhlGenerateError, match="is not a directory"):
+            generate_ascmhl(tmp_path / "file.bin", GenerateOptions())
 
     def test_directory_hashes_can_be_disabled(self, tmp_path):
         root = tmp_path / "card"
@@ -550,19 +551,20 @@ class TestReferenceToolInterop:
 
 
 def _file_entry(path, hashes, previous_path=None):
-    return FileEntryOut(
+    return MediaRecord(
         path=path,
-        entries=[HashEntryOut(fmt, digest, "original", "2026-01-01T00:00:00Z") for fmt, digest in hashes],
         size=2,
+        previous_path=previous_path,
         creation_date="2026-01-01T00:00:00Z",
         last_modification_date="2026-01-01T00:00:00Z",
-        previous_path=previous_path,
+        entries=[HashEntry(fmt, digest, "original", "2026-01-01T00:00:00Z") for fmt, digest in hashes],
     )
 
 
 def _dir_entry(path, content, structure):
-    return DirEntryOut(
+    return MediaRecord(
         path=path,
-        content=[HashEntryOut(fmt, digest, "original") for fmt, digest in content],
-        structure=[HashEntryOut(fmt, digest, "original") for fmt, digest in structure],
+        is_directory=True,
+        dir_content=[HashEntry(fmt, digest, "original") for fmt, digest in content],
+        dir_structure=[HashEntry(fmt, digest, "original") for fmt, digest in structure],
     )

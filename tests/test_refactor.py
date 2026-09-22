@@ -14,17 +14,18 @@ from pathlib import Path
 import pytest
 import xxhash
 
+from mhl_suite.algorithms import asc_canonical_name
 from mhl_suite.refactor import (
     DATES_FROM_DISK_AMBIGUOUS,
     DATES_FROM_DISK_NONE,
     DATES_FROM_REPORT,
     ReportError,
-    checksum_algorithm,
     load_job,
     parse_local_datetime,
     parse_report,
     resolve_root,
 )
+from mhl_suite.xmlutil import file_dates
 
 from .helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
 
@@ -177,8 +178,8 @@ class TestLabels:
             ("CRC-32", None),
         ],
     )
-    def test_checksum_algorithm(self, label, name):
-        assert checksum_algorithm(label) == name
+    def test_asc_canonical_name(self, label, name):
+        assert asc_canonical_name(label) == name
 
 
 class TestResolve:
@@ -188,7 +189,7 @@ class TestResolve:
         make_tree(dst, {"Clips/a.mov": b"aaa", "Clips/empty": None, "b.txt": b"b", "added-later.txt": b"x"})
         report = make_offshoot_report(tmp_path / "log.txt", src, dst, ["Clips/a.mov", "b.txt"])
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert [f.rel_path for f in resolved.files] == ["Clips/a.mov", "b.txt"]
+        assert [f.path for f in resolved.files] == ["Clips/a.mov", "b.txt"]
         assert resolved.files[0].digests == {"xxh64": xxhash.xxh64(b"aaa").hexdigest()}
         assert (resolved.directories, resolved.missing, resolved.formats) == ([], [], ["xxh64"])
 
@@ -200,8 +201,8 @@ class TestResolve:
             tmp_path / "r.csv", src, [dst], ["Clips/a.mov", "Clips/empty", "b.txt", ".DS_Store"]
         )
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert [f.rel_path for f in resolved.files] == ["Clips/a.mov", "b.txt"]
-        assert resolved.files[0].stat.st_size == 3
+        assert [f.path for f in resolved.files] == ["Clips/a.mov", "b.txt"]
+        assert resolved.files[0].size == 3
         assert resolved.files[0].digests == {"md5": hashlib.md5(b"aaa").hexdigest()}
         assert resolved.directories == ["Clips", "Clips/empty"]
         assert resolved.skipped == [(".DS_Store", "OS metadata")]
@@ -214,7 +215,7 @@ class TestResolve:
         report = make_shotput_report(tmp_path / "r.txt", src, [dst], ["a.bin", "b.bin"])
         (dst / "b.bin").unlink()
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert [f.rel_path for f in resolved.files] == ["a.bin"]
+        assert [f.path for f in resolved.files] == ["a.bin"]
         assert resolved.missing == ["b.bin"]
 
     def test_normalization_variant_on_disk_is_adopted(self, tmp_path, monkeypatch):
@@ -234,7 +235,7 @@ class TestResolve:
         monkeypatch.setattr(os.path, "lexists", lambda p: p != str(dst / nfc) and real_lexists(p))
         resolved = resolve_root(parse_report(str(report)), str(dst))
         assert resolved.missing == []
-        assert [f.rel_path for f in resolved.files] == [nfd]
+        assert [f.path for f in resolved.files] == [nfd]
 
     def test_inconsistent_columns_are_an_error(self, tmp_path):
         src, dst = tmp_path / "card", tmp_path / "copy"
@@ -249,6 +250,12 @@ class TestResolve:
         )
         with pytest.raises(ReportError, match="inconsistent checksum columns"):
             resolve_root(parse_report(str(report)), str(dst))
+
+
+def disk_dates(path):
+    """(modified, created) as the record carries them when taken from disk."""
+    created, modified = file_dates(os.lstat(path))
+    return modified, created
 
 
 class TestDates:
@@ -283,7 +290,10 @@ class TestDates:
         make_tree(dst, {"a.mov": b"a"})
         report = make_shotput_report(tmp_path / "job.csv", src, [dst], ["a.mov"])
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert (resolved.files[0].modified, resolved.files[0].created) == (REPORT_MODIFIED, REPORT_CREATED)
+        assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == (
+            REPORT_MODIFIED,
+            REPORT_CREATED,
+        )
         assert resolved.date_source == DATES_FROM_REPORT
 
     @pytest.mark.parametrize("day_first", [True, False])
@@ -296,7 +306,10 @@ class TestDates:
         make_tree(dst, {"a.mov": b"a"})
         report = make_shotput_report(tmp_path / "job.txt", src, [dst], ["a.mov"], day_first=day_first)
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert (resolved.files[0].modified, resolved.files[0].created) == ("2026-09-15T19:33:00", "2026-09-15T14:29:00")
+        assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == (
+            "2026-09-15T19:33:00",
+            "2026-09-15T14:29:00",
+        )
         assert resolved.date_source == DATES_FROM_REPORT
 
     def test_header_date_settles_ambiguous_dates(self, tmp_path):
@@ -317,7 +330,7 @@ class TestDates:
         finished = datetime(2026, 9, 6, 12, 0).astimezone()  # 6 Sep - the day the report was written
         os.utime(report, (finished.timestamp(), finished.timestamp()))
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert resolved.files[0].modified == "2026-09-05T19:33:00"
+        assert resolved.files[0].last_modification_date == "2026-09-05T19:33:00"
         assert resolved.date_source == DATES_FROM_REPORT
 
     def test_txt_ambiguous_dates_fall_back_to_disk(self, tmp_path):
@@ -327,7 +340,7 @@ class TestDates:
         report = make_shotput_report(tmp_path / "job.txt", src, [dst], ["a.mov"], header_dates=False)
         report.write_text(report.read_text().replace("15/09/2026", "05/09/2026"))
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert (resolved.files[0].modified, resolved.files[0].created) == (None, None)
+        assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == disk_dates(dst / "a.mov")
         assert resolved.date_source == DATES_FROM_DISK_AMBIGUOUS
 
     def test_offshoot_has_no_dates(self, tmp_path):
@@ -335,7 +348,7 @@ class TestDates:
         make_tree(dst, {"a.mov": b"a"})
         report = make_offshoot_report(tmp_path / "log.txt", src, dst, ["a.mov"])
         resolved = resolve_root(parse_report(str(report)), str(dst))
-        assert (resolved.files[0].modified, resolved.files[0].created) == (None, None)
+        assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == disk_dates(dst / "a.mov")
         assert resolved.date_source == DATES_FROM_DISK_NONE
 
 
@@ -396,5 +409,8 @@ class TestJob:
         txt = make_shotput_report(tmp_path / "job.txt", src, [dst], ["a.mov"], header_dates=False)
         csv = make_shotput_report(tmp_path / "job.csv", src, [dst], ["a.mov"])
         resolved = resolve_root(load_job([str(txt), str(csv)]), str(dst))
-        assert (resolved.files[0].modified, resolved.files[0].created) == (REPORT_MODIFIED, REPORT_CREATED)
+        assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == (
+            REPORT_MODIFIED,
+            REPORT_CREATED,
+        )
         assert resolved.date_source == DATES_FROM_REPORT

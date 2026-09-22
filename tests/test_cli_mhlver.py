@@ -24,7 +24,7 @@ from rich.live import Live
 from rich.progress import Progress
 from rich.text import Text
 
-from mhl_suite import ascmhl_history, discovery, xsd_check
+from mhl_suite import ascmhl_history, discovery, osutils, xsd_check
 from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.cli import mhlver
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
@@ -1073,7 +1073,7 @@ class TestClassicMhlDispatch:
 
 
 class TestLogHelpers:
-    """Unit tests for _log and _emit_step_output."""
+    """Unit tests for _log and _render_status."""
 
     def test_log_routes_through_console(self, capsys):
         """
@@ -1108,96 +1108,53 @@ class TestLogHelpers:
         mhlver.log_warning("careful")
         assert "\033[" not in capsys.readouterr().err
 
-    def test_emit_step_output_success_prints_to_stdout(self, capsys):
-        """On exit_code==0 with show_on_terminal, output goes to stdout."""
-        mhlver._emit_step_output("OK: file.bin", 0, show_on_terminal=True)
-        captured = capsys.readouterr()
-        assert "OK: file.bin" in captured.out
+    def test_status_output_success_prints_to_stdout(self, capsys):
+        """On exit 0 the per-file output goes to stdout, uncoloured."""
+        mhlver._render_status(_status(0, "OK: file.bin"))
+        assert "OK: file.bin" in capsys.readouterr().out
 
-    def test_emit_step_output_success_via_console(self, capsys):
-        """On exit_code==0, a console object is used instead of print()."""
+    def test_status_output_success_via_console(self, capsys):
+        """On exit 0, a console object is used instead of print()."""
         console = FakeConsole()
-        mhlver._emit_step_output("OK: file.bin", 0, show_on_terminal=True, console=console)
+        mhlver._render_status(_status(0, "OK: file.bin"), console=console)
         assert "OK: file.bin" in console.getvalue()
 
-    def test_emit_step_output_failure_via_console(self, capsys):
-        """On exit_code!=0, a console object is used for the error output."""
+    def test_status_output_failure_via_console(self, capsys):
+        """On a non-zero exit, a console object is used for the error output."""
         console = FakeConsole()
-        mhlver._emit_step_output("ERR: file.bin", 1, show_on_terminal=True, console=console)
+        mhlver._render_status(_status(11, "ERR: file.bin"), console=console)
         assert "ERR: file.bin" in console.getvalue()
         # Nothing should have leaked to real stderr.
         assert "ERR: file.bin" not in capsys.readouterr().err
 
-    def test_emit_step_output_empty_is_noop(self, capsys):
-        """Empty output string produces no output at all."""
-        mhlver._emit_step_output("", 1, show_on_terminal=True)
+    def test_status_output_empty_is_only_the_status_line(self, capsys):
+        """Empty per-file output adds nothing below the status line."""
+        mhlver._render_status(_status(11, ""))
         captured = capsys.readouterr()
         assert captured.out == ""
-        assert captured.err == ""
+        assert captured.err.strip().splitlines() == ["❌ Verification failed: manifest.mhl"]
 
-    def test_emit_step_output_suppressed_is_silent(self, capsys):
-        """show_on_terminal=False produces no terminal output."""
-        mhlver._emit_step_output("detail", 0, show_on_terminal=False)
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert captured.err == ""
-
-    def test_report_via_table_shown_success_logs_to_terminal(self, capsys):
-        """
-        With show_status_on_terminal=True an exit-0 entry surfaces its success
-        line (the inverse of test_suppressed_success_is_silent).
-        """
-        mhlver._report_via_table(
-            discovery._CLASSICMHL_RESULTS,
-            0,
-            "manifest.mhl",
-            "",
-            show_backend_output=False,
-            show_status_on_terminal=True,
-        )
+    def test_status_success_logs_to_stdout(self, capsys):
+        """An exit-0 entry surfaces its success line on stdout."""
+        mhlver._render_status(_status(0, ""))
         assert "manifest.mhl" in capsys.readouterr().out
 
+    def test_status_error_logs_to_stderr(self, capsys):
+        """A failing entry surfaces its status line on stderr."""
+        mhlver._render_status(_status(40, ""))
+        assert "manifest.mhl" in capsys.readouterr().err
 
-# ---------------------------------------------------------------------------
-# TestReportViaTable
-# ---------------------------------------------------------------------------
-
-
-class TestReportViaTable:
-    """Tests for _report_via_table edge cases."""
-
-    def test_suppressed_success_is_silent(self, capsys):
+    def test_status_unknown_code_is_marked_unexpected(self, capsys):
         """
-        When show_status_on_terminal=False and exit=0, the success line is
-        suppressed entirely (the silent-progress-bar path).
+        A code the table does not know is surfaced with the raw code rather than
+        swallowed.
         """
-        mhlver._report_via_table(
-            discovery._CLASSICMHL_RESULTS,
-            0,
-            "manifest.mhl",
-            "",
-            show_backend_output=False,
-            show_status_on_terminal=False,
-        )
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert captured.err == ""
+        mhlver._render_status(_status(77, ""))
+        assert "Unexpected backend exit 77" in capsys.readouterr().err
 
-    def test_errors_always_shown_on_terminal_regardless_of_suppression(self, capsys):
-        """
-        Errors must always appear on the terminal regardless of
-        show_status_on_terminal, because operators need immediate visibility.
-        """
-        mhlver._report_via_table(
-            discovery._CLASSICMHL_RESULTS,
-            40,
-            "bad.mhl",
-            "",
-            show_backend_output=False,
-            show_status_on_terminal=False,
-        )
-        captured = capsys.readouterr()
-        assert "bad.mhl" in captured.err
+
+def _status(code, output):
+    return discovery.StatusLine(discovery._CLASSICMHL_RESULTS, code, "manifest.mhl", output)
 
 
 # ---------------------------------------------------------------------------
@@ -1289,7 +1246,7 @@ class TestOpenReport:
 
     def test_creates_report_file_with_header(self, tmp_path):
         """Report file is created, is writable inside the block, and closed after."""
-        with mhlver._open_report(tmp_path) as (fh, rp):
+        with mhlver.open_report(tmp_path) as (fh, rp):
             assert rp.exists()
             assert not fh.closed
             fh.write("mhlver\n")
@@ -1301,7 +1258,7 @@ class TestOpenReport:
 
     def test_report_path_uses_src_name(self, tmp_path):
         """The report filename contains the source directory name."""
-        with mhlver._open_report(tmp_path) as (_fh, rp):
+        with mhlver.open_report(tmp_path) as (_fh, rp):
             pass
         assert tmp_path.name in rp.name
 
@@ -1309,7 +1266,7 @@ class TestOpenReport:
         """When src is a file, the report is created in src's parent directory."""
         src_file = tmp_path / "manifest.mhl"
         src_file.write_text("")
-        with mhlver._open_report(src_file) as (_fh, rp):
+        with mhlver.open_report(src_file) as (_fh, rp):
             pass
         assert rp.parent == tmp_path
 
@@ -1444,7 +1401,7 @@ class TestRun:
         (tmp_path / "a.mhl").write_text("")
         rc, mrs, _ = mhlver._run(tmp_path, verbose=False, schema=False)
         buf = io.StringIO()
-        mhlver._render_report(buf, tmp_path, mhlver.datetime.now(), mhlver.datetime.now(), mrs, rc)
+        mhlver.render_report(buf, tmp_path, mhlver.datetime.now(), mhlver.datetime.now(), mrs, rc)
         report = buf.getvalue()
         assert "VERIFIED" in report
         assert "---" in report
@@ -1565,7 +1522,7 @@ class TestRunWithProgress:
         (tmp_path / "a.mhl").write_text("")
         rc, mrs, _ = mhlver._run(tmp_path, verbose=False, schema=False)
         buf = io.StringIO()
-        mhlver._render_report(buf, tmp_path, mhlver.datetime.now(), mhlver.datetime.now(), mrs, rc)
+        mhlver.render_report(buf, tmp_path, mhlver.datetime.now(), mhlver.datetime.now(), mrs, rc)
         assert "---" in buf.getvalue()
 
 
@@ -1589,10 +1546,10 @@ class TestMain:
         """
         When the typed path is missing but a Unicode-normalization variant
         exists, mhlver appends a 'did you mean' hint - parity with simple-mhl
-        via the shared osutils helper. The helper is stubbed here; its own
-        resolution logic is covered by the simple-mhl test suite.
+        via the shared osutils wording. The resolver is stubbed here; its own
+        logic is covered by the osutils and simple-mhl test suites.
         """
-        monkeypatch.setattr(mhlver, "normalization_variant_on_disk", lambda p: "/vol/rosé_nfd.mhl")
+        monkeypatch.setattr(osutils, "normalization_variant_on_disk", lambda p: "/vol/rosé_nfd.mhl")
         rc, _, err = mhlver_cli(["/vol/rosé_nfc.mhl"])
         assert rc == 2
         assert "did you mean" in err.lower()
@@ -1603,7 +1560,7 @@ class TestMain:
         A genuine typo (no normalization variant) gives the plain error, no
         hint.
         """
-        monkeypatch.setattr(mhlver, "normalization_variant_on_disk", lambda p: None)
+        monkeypatch.setattr(osutils, "normalization_variant_on_disk", lambda p: None)
         rc, _, err = mhlver_cli(["/vol/ghost.mhl"])
         assert rc == 2
         assert "did you mean" not in err.lower()

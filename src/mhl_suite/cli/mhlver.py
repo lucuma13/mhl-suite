@@ -7,7 +7,7 @@ it (classic and ASC MHL alike), and report. The cross-dialect verification
 engine lives in mhl_suite.discovery (the print-free orchestrator); this module
 is the terminal front end - argument parsing, the rich progress bar, colour
 output, and the report file. It drives discovery.verify_item per manifest and
-renders each returned StatusLine to the terminal via _report_via_table.
+renders each returned StatusLine to the terminal via _render_status.
 
 Verifying an ASC MHL History appends a new generation recording the results, as
 spec 5.6.4 requires; -R/--read-only keeps the check from writing anything (for
@@ -33,6 +33,7 @@ from rich.progress import BarColumn, Progress, TextColumn
 from rich.text import Text
 
 from mhl_suite import __version__
+from mhl_suite.cli._common import GLOBAL_FLAGS
 from mhl_suite.discovery import (
     AscmhlHistory,
     DiscoveredItem,
@@ -42,12 +43,8 @@ from mhl_suite.discovery import (
     schema_check_file,
     verify_item,
 )
-from mhl_suite.osutils import normalization_variant_on_disk, supports_color, to_terminal_sep
-from mhl_suite.report import (
-    ManifestResult,
-    _open_report,
-    _render_report,
-)
+from mhl_suite.osutils import not_found_message, supports_color, to_terminal_sep
+from mhl_suite.report import ManifestResult, open_report, render_report
 from mhl_suite.update_checker import run_with_update_check
 
 if TYPE_CHECKING:
@@ -138,132 +135,36 @@ def log_error(
     _log(msg, colour=RED, stream=sys.stderr, console=console)
 
 
-# The report model (ManifestResult over VerifyEntries) and the report renderer
-# live in mhl_suite.report; the names this module uses are imported up top.
-
-
-def _emit_step_output(
-    out: str,
-    exit_code: int,
-    *,
-    show_on_terminal: bool,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    """
-    Write captured backend output to the terminal when show_on_terminal is True.
-
-    The terminal-suppression flag exists to avoid duplicating mhlver's own
-    status line. mhlver translates each exit code into a clear human-readable
-    message via the dispatch tables; for many ascmhl errors the backend's raw
-    output is a near-restatement of that translation, so showing it twice just
-    clutters the operator's terminal.
-
-    Callers pass show_on_terminal=True for simple-mhl (whose per-file output is
-    structured complementary info we want operators to see) and for any backend
-    invocation when --verbose was requested.
-
-    Colour: red on failure, no colour on success. Verbose `OK:` lines shouldn't
-    look like errors just because they go through this same path.
-    """
-    if not out:
-        return
-    if show_on_terminal:
-        # Internally every path is the canonical forward-slash form. The
-        # terminal is the one place we show the platform's native separator.
-        out = to_terminal_sep(out)
-        if exit_code != 0:
-            _log(out, colour=RED, stream=sys.stderr, console=console)
-        else:
-            _log(out, colour="", stream=sys.stdout, console=console)
-
-
 # -----------------------------------------------------------------------------
-# Exit-code dispatch tables
+# Per-manifest status
 # -----------------------------------------------------------------------------
-# We map exit_code -> (template, severity) and dispatch through a small helper.
-# severity is "success" / "warning" / "error" and selects the logger.
-#
-# Templates use {target} which we .format() with the manifest's name or its
-# package directory depending on the action.
-#
+# mhlver gives a single short status line per manifest - the orchestrator's
+# dispatch table maps the exit code to (template, severity), and the severity
+# picks the logger - followed by the per-file detail (which file mismatched,
+# which manifest is missing) from the structured VerifyReport, rendered by
+# mhl_suite.verify's renderer.
+
+_LOGGERS = {"success": log_success, "warning": log_warning}  # anything else is an error
 
 
-# mhlver gives a single short status line per manifest; the per-file detail
-# (which file mismatched, which manifest is missing) comes from the structured
-# VerifyReport, rendered by mhl_suite.verify's renderer. The exit code preserves the
-# precise failure category.
-def _log_by_severity(
-    severity: str,
-    msg: str,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    """Dispatch a message to the right logger based on its severity label."""
-    if severity == "success":
-        log_success(msg, console=console)
-    elif severity == "warning":
-        log_warning(msg, console=console)
-    else:  # "error"
-        log_error(msg, console=console)
-
-
-def _report_via_table(
-    table: dict[int, tuple[str, str]],
-    exit_code: int,
-    target_label: str,
-    output: str,
-    *,
-    show_backend_output: bool,
-    show_status_on_terminal: bool = True,
-    console: "_ConsoleLike | None" = None,
-) -> None:
+def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> None:
     """
-    Look up exit_code in `table`, log the appropriate message, and emit any
-    captured backend output. Falls back to a clearly-marked 'unexpected' message
-    for codes not in the table - surfaces the raw exit code so the operator can
-    investigate.
-
-    `show_backend_output` controls whether the backend's captured stdout/ stderr
-    is replayed to the terminal.
-
-    `show_status_on_terminal` suppresses the per-manifest status line on the
-    terminal when a progress bar is active (the bar communicates progress
-    visually; the status lines are noise). Errors and warnings are always shown
-    regardless.
+    Render one orchestrator StatusLine to the terminal. A code the table does
+    not know gets a clearly-marked 'unexpected' line carrying the raw code, so
+    the operator can investigate. The per-file output follows, red on failure
+    and plain on success.
     """
-    template, severity = table.get(
-        exit_code,
-        (f"🚨 Unexpected backend exit {exit_code} for {{target}}", "warning"),
-    )
-    msg = template.format(target=target_label)
-    if show_status_on_terminal or severity != "success":
-        _log_by_severity(severity, msg, console=console)
-    _emit_step_output(
-        output,
-        exit_code,
-        show_on_terminal=show_backend_output,
-        console=console,
-    )
+    template, severity = sl.table.get(sl.code, (f"🚨 Unexpected backend exit {sl.code} for {{target}}", "warning"))
+    _LOGGERS.get(severity, log_error)(template.format(target=sl.label), console=console)
+    if sl.output and sl.code:
+        _log(to_terminal_sep(sl.output), colour=RED, stream=sys.stderr, console=console)
+    elif sl.output:
+        _log(to_terminal_sep(sl.output), colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
 # Progress bar helpers
 # -----------------------------------------------------------------------------
-
-
-def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> None:
-    """
-    Render one orchestrator StatusLine to the terminal - the `emit` sink that
-    discovery.verify_item calls per manifest, routed through _report_via_table
-    so the message colour and backend output match the rest of mhlver's output.
-    """
-    _report_via_table(
-        sl.table,
-        sl.code,
-        sl.label,
-        sl.output,
-        show_backend_output=True,
-        console=console,
-    )
 
 
 def _build_live() -> "tuple[Live, Progress, Text, Console]":
@@ -319,7 +220,6 @@ def main() -> None:
 
 
 _SCHEMA_CHECK = "xsd-schema-check"
-_GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
 
 
 def _main() -> None:
@@ -328,7 +228,7 @@ def _main() -> None:
     # `path` positional with subparsers, so the first token that is not a global
     # flag decides which parser sees argv.
     raw = sys.argv[1:]
-    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
+    at = next((i for i, t in enumerate(raw) if t not in GLOBAL_FLAGS), len(raw))
     if at < len(raw) and raw[at] == _SCHEMA_CHECK:
         parser = argparse.ArgumentParser(
             prog=f"mhlver {_SCHEMA_CHECK}",
@@ -394,8 +294,8 @@ def _main() -> None:
         exit_status, manifest_results, found = _run(src, args.verbose, False, args.size_only, args.read_only, manifest)
         finished_at = datetime.now().astimezone()
         if found:
-            with _open_report(src) as (rf, rp):
-                _render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
+            with open_report(src) as (rf, rp):
+                render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
             print(f"report saved to: {rp}")
     else:
         exit_status, _, _ = _run(src, args.verbose, False, args.size_only, args.read_only, manifest)
@@ -450,14 +350,7 @@ def _existing(value: str) -> Path:
     """
     src = Path(value).resolve()
     if not src.exists():
-        msg = f"'{src}' not found"
-        # On a normalization-sensitive filesystem the typed path may differ
-        # from the on-disk name only in Unicode form; suggest the real
-        # spelling rather than silently failing.
-        variant = normalization_variant_on_disk(str(src))
-        if variant is not None:
-            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {variant}"
-        raise argparse.ArgumentTypeError(msg)
+        raise argparse.ArgumentTypeError(not_found_message(str(src)))
     return src
 
 
@@ -503,7 +396,6 @@ def _verify_with_progress(
     # the rich Live display (auto-refreshing on its own timer, see _build_live)
     # animates the bar without any manual poll/refresh thread.
     with live:
-        con = stdout_console
         for f in items:
             label.plain = ""
             label.append("🔎 Verifying… ", style="bold")
@@ -541,7 +433,7 @@ def _verify_with_progress(
                 schema,
                 size_only,
                 read_only,
-                emit=lambda sl: _render_status(sl, con),
+                emit=lambda sl: _render_status(sl, stdout_console),
                 on_bytes=_advance,
                 on_total=_set_total,
             )

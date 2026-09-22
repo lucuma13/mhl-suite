@@ -14,8 +14,8 @@ from pathlib import Path
 from lxml import etree
 
 from mhl_suite._exit_codes import ExitCode
+from mhl_suite.osutils import unreadable_message
 
-ASC_NAMESPACE = "urn:ASC:MHL:v2.0"
 CLASSIC_SCHEMA = "MediaHashList_v1_1.xsd"
 ASCMHL_SCHEMA = "ASCMHL.xsd"
 ASCMHL_DIRECTORY_SCHEMA = "ASCMHLDirectory__combined.xsd"
@@ -67,7 +67,7 @@ def _validate(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str
     except etree.XMLSyntaxError as exc:
         return ExitCode.MALFORMED_XML, [f"Error: '{file_path}' is not well-formed XML: {exc}"]
     except OSError as exc:
-        return ExitCode.ERROR, [f"Error: '{file_path}' cannot be read: {exc.strerror or exc}"]
+        return ExitCode.ERROR, [f"Error: {unreadable_message(file_path, exc)}"]
 
     if not xsd.validate(tree):
         return ExitCode.SCHEMA_NONCOMPLIANT, [
@@ -91,35 +91,3 @@ def ascmhl_schema_report(file_path: "str | Path", *, directory_file: bool = Fals
     """
     schema = ASCMHL_DIRECTORY_SCHEMA if directory_file else ASCMHL_SCHEMA
     return _validate(file_path, schema)
-
-
-# -----------------------------------------------------------------------------
-# Dialect by root element
-# -----------------------------------------------------------------------------
-
-
-def root_element(file_path: "str | Path") -> "etree._Element":
-    """
-    The document's root element from its start tag alone, for callers that only
-    need to know what kind of manifest they hold.
-    """
-    events = etree.iterparse(file_path, events=("start",))
-    _, root = next(iter(events))
-    if events.error_log:
-        for _ in events:  # libxml2 has already objected; finishing the parse raises its verdict
-            pass
-    return root
-
-
-def is_asc_root(root: "etree._Element") -> bool:
-    """
-    True when a manifest's root element is ASC MHL rather than classic: the ASC
-    namespace, or a `version` whose major component is > 1.
-    """
-    tag = root.tag
-    if tag.startswith("{") and tag[1 : tag.index("}")] == ASC_NAMESPACE:
-        return True
-    try:
-        return int(root.get("version", "").split(".", maxsplit=1)[0]) > 1
-    except ValueError:
-        return False

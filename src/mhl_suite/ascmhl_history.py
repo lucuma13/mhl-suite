@@ -36,7 +36,7 @@ import os
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,16 +44,26 @@ import pathspec
 from lxml import etree
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
-from mhl_suite import hashing, xsd_check
+from mhl_suite import hashing
 from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
-from mhl_suite.osutils import resolve_on_disk, scan_directory
+from mhl_suite.osutils import resolve_on_disk, scan_directory, unreadable_message
+from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
-from mhl_suite.verify import ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport
+from mhl_suite.verify import (
+    FileRecord,
+    Status,
+    VerifyEntry,
+    VerifyReport,
+    unscannable_directory_entry,
+    unusable_hash_entry,
+    verify_exit_code,
+)
+from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 ASCMHL_FOLDER = "ascmhl"
 CHAIN_FILENAME = "ascmhl_chain.xml"
@@ -68,6 +78,22 @@ GENERATION_RE = re.compile(r"^(\d{4,})(?:_(.+))?$")
 # history is appended, so no records for them can exist and they must never be
 # flagged as new.
 DEFAULT_IGNORE_PATTERNS = (".DS_Store", "ascmhl", "ascmhl/")
+
+
+def merged_ignore_patterns(*groups: "Iterable[str]") -> list[str]:
+    """
+    One ignore list from `groups` in order, de-duplicated, with the mandatory
+    defaults always present - the list every generation the suite writes
+    records, and every matcher applies.
+    """
+    return list(dict.fromkeys([*(p for group in groups for p in group), *DEFAULT_IGNORE_PATTERNS]))
+
+
+def scope_path(prefix: str, rel: str) -> str:
+    """Join a history's media-directory-relative prefix ('' at the root) and a history-relative posix path."""
+    if not rel:
+        return prefix
+    return f"{prefix}/{rel}" if prefix else rel
 
 
 # -----------------------------------------------------------------------------
@@ -138,32 +164,8 @@ class UnchainedManifestError(HistoryError):
 # -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class HashEntry:
-    """One hash-format element of a <hash> / <directoryhash> record."""
-
-    fmt: str
-    digest: str
-    action: "str | None" = None
-    hashdate: "str | None" = None
-
-
-@dataclass
-class MediaRecord:
-    """One <hash> / <directoryhash> element of a generation manifest."""
-
-    path: str  # posix, relative to the owning history's root
-    size: "int | None" = None
-    previous_path: "str | None" = None
-    is_directory: bool = False
-    # The <path> element's optional date attributes, as recorded.
-    creation_date: "str | None" = None
-    last_modification_date: "str | None" = None
-    # File hash entries in document order (empty for a <directoryhash>).
-    entries: "list[HashEntry]" = field(default_factory=list)
-    # A <directoryhash>'s <content>/<structure> hash entries (files have none).
-    dir_content: "list[HashEntry]" = field(default_factory=list)
-    dir_structure: "list[HashEntry]" = field(default_factory=list)
+# HashEntry and MediaRecord - the record IR every reader and writer exchanges -
+# live in mhl_suite.record; the loader reads <hash>/<directoryhash> into them.
 
 
 @dataclass
@@ -201,7 +203,7 @@ class History:
         for child in self.children:
             prefix = child.root.relative_to(self.root).as_posix()
             for sub_prefix, sub in child.walk():
-                yield (f"{prefix}/{sub_prefix}" if sub_prefix else prefix), sub
+                yield scope_path(prefix, sub_prefix), sub
 
     def latest_ignore_patterns(self) -> list[str]:
         """The ignore patterns of the latest generation (empty when none were recorded)."""
@@ -213,26 +215,11 @@ class History:
 # -----------------------------------------------------------------------------
 
 
-def _local(tag: object) -> str:
-    """Local name of a possibly-namespaced lxml tag ('' for comments/PIs)."""
-    if not isinstance(tag, str):
-        return ""
-    return tag.rpartition("}")[2] if "}" in tag else tag
-
-
-def _free(element: "etree._Element") -> None:
-    """Release a processed iterparse element and its preceding siblings."""
-    element.clear()
-    parent = element.getparent()
-    while parent is not None and element.getprevious() is not None:
-        del parent[0]
-
-
 def _hash_entries(container: "etree._Element") -> "list[HashEntry]":
     """The recognised hash-format children of `container`, in document order."""
     entries: list[HashEntry] = []
     for child in container:
-        name = _local(child.tag)
+        name = localname(child.tag)
         if name in ASC_FORMATS and child.text:
             entries.append(HashEntry(name, child.text.strip(), child.get("action"), child.get("hashdate")))
     return entries
@@ -248,7 +235,7 @@ def _parse_media_element(element: "etree._Element", *, is_directory: bool) -> "M
     """
     record = MediaRecord(path="", is_directory=is_directory)
     for child in element:
-        name = _local(child.tag)
+        name = localname(child.tag)
         if name == "path" and not record.path:
             if child.text:
                 record.path = child.text.strip()
@@ -280,14 +267,14 @@ def parse_generation_manifest(file_path: Path, number: int) -> Generation:
     ignore_patterns: list[str] = []
     with open(file_path, "rb") as fh:
         for _, element in etree.iterparse(fh, events=("end",), tag=("{*}hash", "{*}directoryhash", "{*}ignore")):
-            name = _local(element.tag)
+            name = localname(element.tag)
             if name == "ignore":
                 ignore_patterns.extend(p.text.strip() for p in element.iterfind("{*}pattern") if p.text)
             else:
                 record = _parse_media_element(element, is_directory=(name == "directoryhash"))
                 if record is not None:
                     records.append(record)
-            _free(element)
+            release_processed(element)
     return Generation(number=number, file_path=file_path, records=records, ignore_patterns=ignore_patterns)
 
 
@@ -306,7 +293,7 @@ def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
             hash_format = ""
             digest = ""
             for child in element:
-                name = _local(child.tag)
+                name = localname(child.tag)
                 if name == "path" and child.text:
                     filename = child.text.strip()
                 elif name in ASC_FORMATS and child.text:
@@ -314,7 +301,7 @@ def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
                     digest = child.text.strip()
             if filename and hash_format:
                 entries.append((filename, hash_format, digest))
-            _free(element)
+            release_processed(element)
     return entries
 
 
@@ -355,8 +342,8 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
     root = Path(os.path.abspath(os.fspath(root_path)))
     manifest = Path(os.path.abspath(os.fspath(manifest_path)))
     try:
-        top = xsd_check.root_element(manifest)
-        if _local(top.tag) != "hashlist" or not xsd_check.is_asc_root(top):
+        top = root_element(manifest)
+        if localname(top.tag) != "hashlist" or not is_asc_root(top):
             raise NotAscManifestError(manifest)
         return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
     except etree.XMLSyntaxError as exc:
@@ -408,15 +395,21 @@ def _load_history(root_path: "str | Path") -> History:
 
     generations = [parse_generation_manifest(path, number) for number, path in sorted(numbered)]
 
-    history = History(root=root, generations=generations)
-    # Find nested child histories: any subdirectory with its own ascmhl/
-    # folder owns everything beneath it, so the walk does not descend further
-    # there.
+    return History(root=root, generations=generations, children=nested_histories(root))
+
+
+def nested_histories(root: Path) -> "list[History]":
+    """
+    The child histories below `root`: every subdirectory carrying its own
+    ascmhl/ folder, loaded (chain gate included). Such a directory owns
+    everything beneath it, so the walk does not descend further there.
+    """
+    children: list[History] = []
     for dirpath, dirnames, _filenames in os.walk(root):
         if dirpath != str(root) and ASCMHL_FOLDER in dirnames:
-            history.children.append(load_history(dirpath))
+            children.append(load_history(dirpath))
             dirnames.clear()
-    return history
+    return children
 
 
 # -----------------------------------------------------------------------------
@@ -453,9 +446,10 @@ def final_names(history: History, *, include_directories: bool = True) -> "Itera
 @dataclass
 class ResolvedFile:
     """
-    One file's records folded across the generations of one history.
+    One recorded path's records folded across the generations of one history.
     """
 
+    path: str
     # The earliest usable entry per hash format, in first-recorded order.
     entries: "dict[str, HashEntry]"
     size: "int | None" = None
@@ -481,6 +475,21 @@ class ResolvedFile:
     def usable(self) -> "list[tuple[str, str]]":
         """One (format, digest) per usable format - the full set an `all`/selection verify checks."""
         return [(e.fmt, e.digest) for e in self.entries.values()]
+
+    def record(self) -> MediaRecord:
+        """
+        The fold as one record to write: every usable entry, actions and
+        hashdates preserved (spec 5.6.7).
+        """
+        return MediaRecord(
+            path=self.path,
+            size=self.size,
+            previous_path=self.previous_path,
+            is_directory=self.is_directory,
+            creation_date=self.creation_date,
+            last_modification_date=self.last_modification_date,
+            entries=list(self.entries.values()),
+        )
 
 
 def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
@@ -525,6 +534,7 @@ def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
     if seen is None:
         return None
     return ResolvedFile(
+        path=rel_path,
         entries=entries,
         size=next((r.size for r in reversed(vouching) if r.size is not None), None),
         creation_date=next((r.creation_date for r in reversed(vouching) if r.creation_date is not None), None),
@@ -542,9 +552,11 @@ class IgnoreMatcher:
     recorded patterns apply to the whole tree, and each nested history's
     recorded patterns apply within its own subtree, matched against paths
     relative to that history's root - spec 5.6.1.2: a manifest's patterns
-    govern operations on the data set *it* manages. Paths are media-directory-
-    relative posix; directories carry a trailing slash, as gitignore matching
-    expects.
+    govern operations on the data set *it* manages. The mandatory defaults are
+    always appended (a foreign manifest that recorded custom patterns without
+    them must not make verify descend into ascmhl/ and flag the manifests as
+    unknown files). Paths are media-directory-relative posix; directories carry
+    a trailing slash, as gitignore matching expects.
     """
 
     def __init__(self, history: History) -> None:
@@ -557,7 +569,7 @@ class IgnoreMatcher:
             recorded = sub.latest_ignore_patterns()
             if prefix and not recorded:
                 continue
-            merged = list(dict.fromkeys([*(recorded or DEFAULT_IGNORE_PATTERNS), *DEFAULT_IGNORE_PATTERNS]))
+            merged = merged_ignore_patterns(recorded)
             # GitIgnoreSpecPattern, not the registered 'gitignore' (basic)
             # factory: it implements the gitignore dialect the spec's Appendix
             # C patterns are written in (and matches the reference tool's
@@ -574,52 +586,28 @@ class IgnoreMatcher:
         return False
 
 
-def build_ignore_spec(history: History) -> IgnoreMatcher:
-    """
-    The ignore matcher for a verify run: every history's latest-generation
-    recorded patterns scoped to its subtree, with the mandatory defaults
-    always appended (a foreign manifest that recorded custom patterns without
-    the defaults must not make verify descend into ascmhl/ and flag the
-    manifests as unknown files).
-    """
-    return IgnoreMatcher(history)
-
-
-@dataclass
-class Recorded:
-    """One recorded path reduced for verification, relative to the media directory."""
-
-    path: str  # posix, media-directory-relative, post-rename
-    original: "tuple[str, str] | None"  # (format, digest) checked by a default verify
-    usable: "list[tuple[str, str]]"  # every distinct usable format
-    size: "int | None" = None  # the recorded size, folded per resolve_file
-    is_directory: bool = False
-
-
-def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[Recorded]:
+def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[ResolvedFile]:
     """
     Every recorded path across the history and its nested children, resolved
-    to media-directory-relative posix form with renames applied and ignored paths
-    dropped, in sorted-path order. Each history resolves its own paths (a
-    nested history owns its subtree), deduplicated on the final name.
+    to media-directory-relative posix form (previous_path too) with renames
+    applied and ignored paths dropped, in sorted-path order. Each history
+    resolves its own paths (a nested history owns its subtree), deduplicated
+    on the final name.
     """
-    out: dict[str, Recorded] = {}
+    out: dict[str, ResolvedFile] = {}
     for prefix, sub in history.walk():
         for name in final_names(sub):
-            top_rel = f"{prefix}/{name}" if prefix else name
+            top_rel = scope_path(prefix, name)
             if ignore.match_file(top_rel):
                 continue
             resolved = resolve_file(sub, name)
             if resolved is None:
                 continue
+            previous = resolved.previous_path
             out.setdefault(
                 top_rel,
-                Recorded(
-                    path=top_rel,
-                    original=resolved.original,
-                    usable=resolved.usable,
-                    size=resolved.size,
-                    is_directory=resolved.is_directory,
+                replace(
+                    resolved, path=top_rel, previous_path=None if previous is None else scope_path(prefix, previous)
                 ),
             )
     return [out[path] for path in sorted(out, key=sort_key)]
@@ -631,7 +619,7 @@ def history_byte_total(history: History) -> int:
     verifiable files' original-generation sizes) - the History's progress-bar
     weight. Reads no media bytes itself.
     """
-    ignore = build_ignore_spec(history)
+    ignore = IgnoreMatcher(history)
     return sum(r.size or 0 for r in collect_recorded(history, ignore) if r.original is not None and not r.is_directory)
 
 
@@ -681,15 +669,6 @@ def scan_disk_files(
     yield from walk(str(root), "")
 
 
-def walk_disk_files(
-    root: Path,
-    ignore: IgnoreMatcher,
-    on_skip: "Callable[[str, str, bool], None] | None" = None,
-) -> "Iterator[str]":
-    """The rel paths of scan_disk_files, for callers that need no stat data."""
-    yield from (rel for rel, _path, _stat in scan_disk_files(root, ignore, on_skip))
-
-
 class _DiskScan:
     """
     One scandir pass over the managed data set, shared by the hash and
@@ -709,11 +688,7 @@ class _DiskScan:
 
         def on_skip(rel: str, reason: str, is_warning: bool) -> None:
             if is_warning:
-                self.unreadable.append(
-                    VerifyEntry(
-                        path=rel, status=Status.ERROR, error=ErrorKind.IO, detail=f"cannot scan directory: {reason}"
-                    )
-                )
+                self.unreadable.append(unscannable_directory_entry(rel, reason))
             else:
                 self.skipped.append((rel, reason))
 
@@ -742,7 +717,7 @@ class _DiskScan:
 
 
 def _completeness_entries(
-    root: Path, recorded: "list[Recorded]", verifiable_paths: set[str], disk: _DiskScan
+    root: Path, recorded: "list[ResolvedFile]", verifiable_paths: set[str], disk: _DiskScan
 ) -> list[VerifyEntry]:
     """
     The completeness pass over everything the hash phase didn't settle.
@@ -777,14 +752,7 @@ def _completeness_entries(
         ):
             entries.append(VerifyEntry(path=r.path, status=Status.MISSING))
         elif not r.is_directory:
-            entries.append(
-                VerifyEntry(
-                    path=r.path,
-                    status=Status.ERROR,
-                    error=ErrorKind.UNUSABLE_HASH,
-                    detail="no hash entry labeled original or verified",
-                )
-            )
+            entries.append(unusable_hash_entry(r.path))
 
     def _has_record(rel: str) -> bool:
         if rel in recorded_paths:
@@ -808,15 +776,13 @@ def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     beats unknown-files 21, which beats nothing-verifiable-found 20 (no record
     reached the hash comparison), which beats missing-files 10.
     """
-    if any(e.status in (Status.MISMATCH, Status.ERROR) for e in entries):
+    if any(e.failed for e in entries):
         return ExitCode.HASH_MISMATCH
     if any(e.status == Status.NEW for e in entries):
         return ExitCode.NEW_FILES
     if not any(e.hashes for e in entries):
         return ExitCode.SINGLE_FILE_NOT_FOUND
-    if any(e.status == Status.MISSING for e in entries):
-        return ExitCode.MISSING
-    return ExitCode.OK
+    return verify_exit_code(entries)
 
 
 def verify_ascmhl(
@@ -826,6 +792,7 @@ def verify_ascmhl(
     selection: "str | list[str] | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     history: "History | None" = None,
+    manifest: "str | Path | None" = None,
 ) -> VerifyReport:
     """
     Verify the managed data set rooted at `root_path` (the media directory,
@@ -834,7 +801,9 @@ def verify_ascmhl(
 
     Loading the history is the integrity gate: a broken chain, modified
     manifest or unparsable XML surfaces as its code (3x, or 40) with the
-    reason as a notice, before any media is read. `selection` picks
+    reason as a notice, before any media is read. With `manifest`, the data set
+    is verified against that standalone manifest (a Manifest Verify, spec
+    5.6.4) instead of the history on disk, which is not consulted. `selection` picks
     which recorded hash(es) to check: None checks a single hash per file,
     VERIFY_ALL checks every recorded format, and a list of format names checks
     exactly those (an unrecorded one is a hash-not-stored error). `size_only`
@@ -855,14 +824,14 @@ def verify_ascmhl(
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:
         if history is None:
-            history = load_history(root)
+            history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)], size_only_mode=size_only)
     except OSError as err:
-        notice = f"'{root}' cannot be read: {err.strerror or err}"
-        return VerifyReport(code=ExitCode.ERROR, notices=[notice], size_only_mode=size_only)
+        unreadable = unreadable_message(root if manifest is None else manifest, err)
+        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable], size_only_mode=size_only)
 
-    ignore = build_ignore_spec(history)
+    ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
 
     # Records the engine can verify: files with at least one usable hash entry.
@@ -882,10 +851,7 @@ def verify_ascmhl(
         entries = verify_core.verify_records(
             root, file_records, selection=selection, size_only=True, missing_size_is_error=False
         )
-        n_fail = sum(1 for e in entries if e.status in (Status.MISMATCH, Status.ERROR))
-        n_missing = sum(1 for e in entries if e.status == Status.MISSING)
-        code = ExitCode.SIZE_MISMATCH if n_fail else (ExitCode.MISSING if n_missing else ExitCode.OK)
-        return VerifyReport(entries=entries, code=code, size_only_mode=True)
+        return VerifyReport(entries=entries, code=verify_exit_code(entries, size_only=True), size_only_mode=True)
 
     # One disk scan feeds both phases: the hash phase resolves paths and sizes
     # from it instead of stat-ing each record, and the completeness pass reuses

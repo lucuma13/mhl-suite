@@ -16,8 +16,8 @@ verify-specific):
     normalization reconciliation), pre-check sizes, hash through the adaptive
     parallel controller, compare, classify. The dialects differ in what a
     manifest *says* (generations, renames, ignore rules), not in what verifying
-    *means* - that policy stays in the dialect modules, which also derive their
-    own exit codes from the entries.
+    *means* - that policy stays in the dialect modules, which layer their own
+    codes over the shared verify_exit_code() rule.
   * The renderer - the only place [OK]/[ERROR] terminal lines are built.
     mhl_suite.report reuses failure_label/failure_paren so the --report file and
     the terminal cannot drift. Line order (render_verify_lines): manifest- level
@@ -38,6 +38,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from mhl_suite import hashing
+from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import HashCheck
 from mhl_suite.osutils import resolve_on_disk
 
@@ -120,6 +121,35 @@ class VerifyEntry:
             self.recorded_size is not None and self.actual_size is not None and self.recorded_size != self.actual_size
         )
 
+    @property
+    def failed(self) -> bool:
+        """
+        True for the outcomes that fail a verification outright: a mismatch or a
+        per-file error.
+        """
+        return self.status in (Status.MISMATCH, Status.ERROR)
+
+
+def unusable_hash_entry(path: str) -> VerifyEntry:
+    """
+    A recorded file none of whose hash entries may vouch for it (ASC MHL spec
+    5.6.4: not original/verified).
+    """
+    return VerifyEntry(
+        path=path,
+        status=Status.ERROR,
+        error=ErrorKind.UNUSABLE_HASH,
+        detail="no hash entry labeled original or verified",
+    )
+
+
+def unscannable_directory_entry(path: str, reason: str) -> VerifyEntry:
+    """
+    A directory the walk could not list: whatever it holds went unchecked, so
+    the run must say so.
+    """
+    return VerifyEntry(path=path, status=Status.ERROR, error=ErrorKind.IO, detail=f"cannot scan directory: {reason}")
+
 
 @dataclass
 class VerifyReport:
@@ -150,6 +180,20 @@ class VerifyReport:
     def ok(self) -> bool:
         """True when the manifest verified cleanly (exit code 0)."""
         return self.code == 0
+
+
+def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -> ExitCode:
+    """
+    The exit code both dialects derive from per-file entries alike: a mismatch
+    or per-file error (11, or 13 when only sizes were compared) wins over
+    missing files (10), else 0. ASC MHL's history verify layers its unknown-file
+    and nothing-verifiable codes on top of this.
+    """
+    if any(e.failed for e in entries):
+        return ExitCode.SIZE_MISMATCH if size_only else ExitCode.HASH_MISMATCH
+    if any(e.status == Status.MISSING for e in entries):
+        return ExitCode.MISSING
+    return ExitCode.OK
 
 
 # -----------------------------------------------------------------------------
@@ -444,6 +488,16 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 _DETAIL_INDENT = "        "
 
 
+_ERROR_LABELS = {
+    ErrorKind.IO: "cannot verify",
+    ErrorKind.TRAVERSAL: "blocked traversal attempt",
+    ErrorKind.MALFORMED_SIZE: "malformed size field",
+    ErrorKind.NO_SIZE: "no size recorded",
+    ErrorKind.NO_SUPPORTED_HASH: "no supported hash found",
+    ErrorKind.UNUSABLE_HASH: "no usable hash entry",
+}
+
+
 def failure_label(entry: VerifyEntry) -> str:
     """
     Short category label for a non-OK entry: "hash mismatch", "size mismatch",
@@ -458,22 +512,10 @@ def failure_label(entry: VerifyEntry) -> str:
     if entry.status == Status.MISMATCH:
         return "hash mismatch" if entry.hash_mismatch else "size mismatch"
     # Status.ERROR
-    if entry.error == ErrorKind.IO:
-        return "cannot verify"
-    if entry.error == ErrorKind.TRAVERSAL:
-        return "blocked traversal attempt"
-    if entry.error == ErrorKind.MALFORMED_SIZE:
-        return "malformed size field"
-    if entry.error == ErrorKind.NO_SIZE:
-        return "no size recorded"
     if entry.error == ErrorKind.HASH_NOT_STORED:
         label = "hash" if "," not in entry.detail else "hashes"
         return f"requested {label} {entry.detail} not stored"
-    if entry.error == ErrorKind.NO_SUPPORTED_HASH:
-        return "no supported hash found"
-    if entry.error == ErrorKind.UNUSABLE_HASH:
-        return "no usable hash entry"
-    return "error"
+    return _ERROR_LABELS.get(entry.error, "error")
 
 
 def failure_paren(entry: VerifyEntry) -> str:

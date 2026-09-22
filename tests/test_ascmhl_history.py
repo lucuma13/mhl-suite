@@ -33,6 +33,7 @@ from mhl_suite import ascmhl_history as verify
 from mhl_suite import hashing, xsd_check
 from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.hashing import get_hashes
+from mhl_suite.record import HashEntry
 from mhl_suite.verify import VERIFY_ALL, ErrorKind, Status
 
 from .helpers import asc_hash_record, make_asc_package, make_package, statuses
@@ -721,7 +722,7 @@ class TestSizeOnlyRecordedSet:
             verify,
             "collect_recorded",
             lambda hist, ignore: [
-                verify.Recorded(path="../escape.txt", original=("md5", "0" * 32), usable=[("md5", "0" * 32)], size=3)
+                verify.ResolvedFile(path="../escape.txt", entries={"md5": HashEntry("md5", "0" * 32)}, size=3)
             ],
         )
         report = verify.verify_ascmhl(package, size_only=True, history=history)

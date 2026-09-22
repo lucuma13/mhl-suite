@@ -11,8 +11,9 @@ manifest from the report's digests.
 
 What is taken from a report: paths and digests only. Report sizes are rounded,
 its dates sometimes locale-formatted, and it can list directories with a digest
-of their own (it hashes folders too), so exact size, mtime (when not available)
-and file-vs-directory all come from a stat() of the path on disk instead.
+of their own (it hashes folders too), so exact size, dates (when the report has
+none) and file-vs-directory all come from a stat() of the path on disk instead.
+resolve_root() hands the writers complete MediaRecords (mhl_suite.record).
 
 Never prints, never exits: problems raise ReportError with a CLI-ready message.
 """
@@ -24,9 +25,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
+from mhl_suite.algorithms import ASC_FORMATS, asc_canonical_name
 from mhl_suite.ignorelist import is_os_junk
-from mhl_suite.osutils import normalization_variant_on_disk
+from mhl_suite.osutils import normalization_variant_on_disk, relative_posix, unreadable_message
+from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
+from mhl_suite.xmlutil import file_dates, iso_timestamp
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -112,7 +116,7 @@ class TransferReport:
         The hashdate every refactored digest is stamped with (see `modified`),
         ISO-8601 local time.
         """
-        return self.modified.astimezone().isoformat(timespec="seconds")
+        return iso_timestamp(self.modified)
 
     def provenance(self, disclosures: "dict[str, str]") -> str:
         """
@@ -130,49 +134,16 @@ class TransferReport:
 # -----------------------------------------------------------------------------
 # Checksum labels
 # -----------------------------------------------------------------------------
-
-# A tool's spelling of a checksum type (ShotPut "xxHash64", OffShoot "XXH64BE"
-# ...), normalised to lower-case alphanumerics → canonical algorithm name
-# (mhl_suite.algorithms).
-_LABEL_ALGORITHMS: dict[str, str] = {
-    "md5": "md5",
-    "sha1": "sha1",
-    "xxhash64": "xxh64",
-    "xxhash64be": "xxh64",
-    "xxh64": "xxh64",
-    "xxh64be": "xxh64",
-    "xxhash3": "xxh3",
-    "xxhash364": "xxh3",
-    "xxh3": "xxh3",
-    "xxh364": "xxh3",
-    "xxhash128": "xxh128",
-    "xxhash3128": "xxh128",
-    "xxh128": "xxh128",
-    "c4": "c4",
-}
-
-# Expected digest shape per canonical name: hex length, or None for C4.
-_HEX_LENGTHS: dict[str, "int | None"] = {"md5": 32, "sha1": 40, "xxh64": 16, "xxh3": 16, "xxh128": 32, "c4": None}
-_C4_LENGTH = 90
-
-
-def checksum_algorithm(label: str) -> "str | None":
-    """The canonical algorithm name for a tool's checksum label, or None when MHL cannot record it."""
-    return _LABEL_ALGORITHMS.get(re.sub(r"[^a-z0-9]", "", label.lower()))
-
-
-def _valid_digest(name: str, digest: str) -> bool:
-    length = _HEX_LENGTHS[name]
-    if length is None:
-        return len(digest) == _C4_LENGTH and digest.startswith("c4")
-    return len(digest) == length and all(c in "0123456789abcdefABCDEF" for c in digest)
+# A tool's spelling of a checksum type (ShotPut "xxHash64", OffShoot "XXH64BE",
+# "XXHash3-64" ...) resolves through the suite's one alias table, and a digest's
+# shape is checked against the registry's own rendering.
 
 
 def _digests(path: str, labelled: "Iterable[tuple[str, str]]", unsupported: "list[str]") -> "dict[str, str]":
     """Reduce (label, value) pairs of one entry to canonical digests; unknown labels are collected once."""
     out: dict[str, str] = {}
     for label, raw in labelled:
-        name = checksum_algorithm(label)
+        name = asc_canonical_name(label)
         if name is None:
             if label not in unsupported:
                 unsupported.append(label)
@@ -180,7 +151,7 @@ def _digests(path: str, labelled: "Iterable[tuple[str, str]]", unsupported: "lis
         digest = raw.strip()
         if not digest or digest.upper() == "N/A":
             continue
-        if not _valid_digest(name, digest):
+        if not ASC_FORMATS[name].well_formed(digest):
             raise ReportError(f"'{path}' has a malformed {label} digest {digest!r}")
         out.setdefault(name, digest)
     return out
@@ -233,7 +204,7 @@ def parse_report(path: str) -> TransferReport:
         with open(path, encoding="utf-8-sig", newline="") as fh:
             text = fh.read()
     except OSError as exc:
-        raise ReportError(f"'{path}' cannot be read: {exc.strerror or exc}") from None
+        raise ReportError(unreadable_message(path, exc)) from None
     first = text.split("\n", 1)[0].strip()
     modified = datetime.fromtimestamp(os.stat(path).st_mtime, UTC)
     if first.lower().startswith(SHOTPUT.lower()):
@@ -556,26 +527,18 @@ def _parse_offshoot(text: str) -> _Parsed:
 # -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class ResolvedFile:
-    """
-    One report entry found as a regular file under the resolved root. The dates
-    are the report's, ISO-8601, or None where the manifest writer takes disk's.
-    """
-
-    rel_path: str  # posix, relative to the root, spelled as found on disk
-    stat: os.stat_result
-    digests: "dict[str, str]"
-    modified: "str | None" = None
-    created: "str | None" = None
-
-
 @dataclass
 class ResolvedRoot:
-    """A report's entries under one directory, checked against disk."""
+    """
+    A report's entries under one directory, checked against disk. `files` are
+    complete records: root-relative posix path spelled as found on disk, exact
+    size from disk, the report's dates (disk's where it has none), and one hash
+    entry per canonical format the report carries, stamped with the report's
+    hashdate.
+    """
 
     root: str
-    files: "list[ResolvedFile]"
+    files: "list[MediaRecord]"
     directories: "list[str]"  # rel paths of the report's directory rows (optional in ShotPutPro)
     skipped: "list[tuple[str, str]]"  # (rel path, reason) - OS metadata the suite never records
     missing: "list[str]"  # rel paths the report lists that are not on disk
@@ -597,7 +560,7 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     added since. That is why `directories` is only the report's directory rows.
     """
     root = os.path.normpath(os.path.abspath(root))
-    files: list[ResolvedFile] = []
+    files: list[MediaRecord] = []
     directories: list[str] = []
     skipped: list[tuple[str, str]] = []
     missing: list[str] = []
@@ -614,21 +577,29 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
             if not os.path.lexists(abs_path):
                 variant = normalization_variant_on_disk(abs_path)
                 if variant is None:
-                    missing.append(_relative_posix(abs_path, root))
+                    missing.append(relative_posix(abs_path, root))
                     continue
                 abs_path = variant
-            rel = _relative_posix(abs_path, root)
+            rel = relative_posix(abs_path, root)
             if os.path.isdir(abs_path):
                 directories.append(rel)
             elif is_os_junk(os.path.basename(abs_path)):
                 skipped.append((rel, "OS metadata"))
             else:
-                modified, created = (_iso_or_none(value) for value in (entry.modified, entry.created))
+                stat_result = os.stat(abs_path, follow_symlinks=False)
+                disk_created, disk_modified = file_dates(stat_result)
+                hashed = [HashEntry(fmt, digest, hashdate=report.hashdate) for fmt, digest in entry.digests.items()]
                 files.append(
-                    ResolvedFile(rel, os.stat(abs_path, follow_symlinks=False), entry.digests, modified, created)
+                    MediaRecord(
+                        path=rel,
+                        size=stat_result.st_size,
+                        creation_date=_iso_or_none(entry.created) or disk_created,
+                        last_modification_date=_iso_or_none(entry.modified) or disk_modified,
+                        entries=hashed,
+                    )
                 )
 
-    files.sort(key=lambda f: sort_key(f.rel_path))
+    files.sort(key=lambda f: sort_key(f.path))
     directories.sort(key=lambda d: sort_key(d, is_dir=True))
     skipped.sort(key=lambda s: sort_key(s[0]))
     missing.sort(key=sort_key)
@@ -636,7 +607,7 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     formats = list(files[0].digests) if files else []
     for f in files:
         if set(f.digests) != set(formats):
-            raise ReportError(f"'{f.rel_path}' lacks {', '.join(formats)} (inconsistent checksum columns)")
+            raise ReportError(f"'{f.path}' lacks {', '.join(formats)} (inconsistent checksum columns)")
     return ResolvedRoot(root, files, directories, skipped, missing, formats, report.date_source)
 
 
@@ -710,8 +681,3 @@ def _iso_or_none(value: "datetime | None") -> "str | None":
     when the report had one.
     """
     return None if value is None else value.isoformat(timespec="seconds")
-
-
-def _relative_posix(path: str, base: str) -> str:
-    rel = os.path.relpath(path, base)
-    return rel.replace(os.sep, "/") if os.sep != "/" else rel

@@ -17,10 +17,11 @@ roothash (spec 6.5.2 Note 1). Updates never propagate upward from here -
 that rule belongs to the rename operation in mhl_suite.ascmhl_ops.
 
 The writer half is shared with ascmhl_ops (rename and flatten write
-manifests too): dataclasses describing one manifest's content and streaming
-writers that emit spec/XSD-conformant XML - element order per ASCMHL.xsd,
-UTF-8, NFC posix paths. Chain and collection files share one schema and one
-writer (spec 7/8).
+manifests too): ManifestOut describes one manifest's content as MediaRecords
+(mhl_suite.record - the same shape the loader reads, so a record copied
+forward needs no translation) and streaming writers emit spec/XSD-conformant
+XML - element order per ASCMHL.xsd, UTF-8, verbatim posix paths. Chain and
+collection files share one schema and one writer (spec 7/8).
 
 Argument and filesystem problems raise AscmhlGenerateError for the CLI to render;
 history-integrity problems raise ascmhl_history.HistoryError with its pinned
@@ -30,7 +31,7 @@ history-integrity problems raise ascmhl_history.HistoryError with its pinned
 import os
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -47,24 +48,39 @@ from mhl_suite.ascmhl_history import (
     DEFAULT_IGNORE_PATTERNS,
     Generation,
     History,
-    Recorded,
+    IgnoreMatcher,
+    ResolvedFile,
     ascmhl_exit_code,
-    build_ignore_spec,
     collect_recorded,
     load_history,
+    merged_ignore_patterns,
+    nested_histories,
     parse_chain,
+    scope_path,
 )
 from mhl_suite.ignorelist import OS_JUNK_PATTERNS
 from mhl_suite.osutils import (
+    DirNode,
     colliding_identity_groups,
     current_username,
     friendly_hostname,
-    normalization_variant_on_disk,
-    scan_directory,
+    not_found_message,
     seal_context,
+    walk_tree,
 )
+from mhl_suite.record import HashEntry, MediaRecord, compute_entries
 from mhl_suite.sorting import sort_key
-from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport
+from mhl_suite.verify import (
+    HashComparison,
+    Status,
+    VerifyEntry,
+    VerifyReport,
+    render_generate_lines,
+    unscannable_directory_entry,
+    unusable_hash_entry,
+    verify_exit_code,
+)
+from mhl_suite.xmlutil import file_dates, iso_timestamp, serialize
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -86,40 +102,6 @@ class AscmhlGenerateError(Exception):
 # -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class HashEntryOut:
-    """One hash-format element to write (a HashFormatType instance)."""
-
-    fmt: str
-    digest: str
-    action: "str | None" = None
-    hashdate: "str | None" = None
-
-
-@dataclass
-class FileEntryOut:
-    """One <hash> record to write."""
-
-    path: str  # posix, relative to the manifest's scope, NFC
-    entries: "list[HashEntryOut]"
-    size: "int | None" = None
-    creation_date: "str | None" = None
-    last_modification_date: "str | None" = None
-    previous_path: "str | None" = None
-
-
-@dataclass
-class DirEntryOut:
-    """One <directoryhash> record to write."""
-
-    path: str
-    content: "list[HashEntryOut]"
-    structure: "list[HashEntryOut]"
-    creation_date: "str | None" = None
-    last_modification_date: "str | None" = None
-    previous_path: "str | None" = None
-
-
 @dataclass
 class ManifestOut:
     """Everything one generation manifest records."""
@@ -129,9 +111,9 @@ class ManifestOut:
     ignore_patterns: "Sequence[str]" = ()
     # (content entries, structure entries) for the scope root, or None when
     # directory hashes were not computed.
-    root_hash: "tuple[list[HashEntryOut], list[HashEntryOut]] | None" = None
-    files: "list[FileEntryOut]" = field(default_factory=list)
-    directories: "list[DirEntryOut]" = field(default_factory=list)
+    root_hash: "tuple[list[HashEntry], list[HashEntry]] | None" = None
+    # The <hash> and <directoryhash> records, in any order (the writer sorts).
+    records: "list[MediaRecord]" = field(default_factory=list)
     references: "list[tuple[str, str]]" = field(default_factory=list)  # (rel path, c4)
     # osutils.seal_context of the source history's volume - recorded into the
     # hashlist <metadata> slot so the manifest carries where its byte-verbatim
@@ -152,22 +134,12 @@ def manifest_filename(number: int, folder_name: str, op_start: datetime) -> str:
     return f"{number:04d}_{folder_name}_{op_start.strftime('%Y-%m-%d_%H%M%S')}Z.mhl"
 
 
-def _iso(moment: datetime) -> str:
-    return moment.astimezone().isoformat(timespec="seconds")
-
-
-def _serialize(element: "etree._Element", indent: str = "  ") -> bytes:
-    """One pretty-printed element, indented for its place inside the root."""
-    text = etree.tostring(element, pretty_print=True, encoding="unicode")
-    return "".join(f"{indent}{line}\n" for line in text.splitlines()).encode("utf-8")
-
-
-def _format_sorted(entries: "Iterable[HashEntryOut]") -> "list[HashEntryOut]":
+def _format_sorted(entries: "Iterable[HashEntry]") -> "list[HashEntry]":
     """Hash-format elements in the XSD sequence order (unknown formats rejected)."""
     return sorted(entries, key=lambda e: FORMAT_ORDER.index(e.fmt))
 
 
-def _hash_format_element(entry: HashEntryOut) -> "etree._Element":
+def _hash_format_element(entry: HashEntry) -> "etree._Element":
     element = etree.Element(entry.fmt)
     element.text = entry.digest
     if entry.action is not None:
@@ -177,11 +149,11 @@ def _hash_format_element(entry: HashEntryOut) -> "etree._Element":
     return element
 
 
-def _path_element(parent: "etree._Element", record: "FileEntryOut | DirEntryOut", size: "int | None" = None) -> None:
+def _path_element(parent: "etree._Element", record: MediaRecord) -> None:
     path = etree.SubElement(parent, "path")
     path.text = record.path
-    if size is not None:
-        path.set("size", str(size))
+    if record.size is not None and not record.is_directory:
+        path.set("size", str(record.size))
     if record.creation_date is not None:
         path.set("creationdate", record.creation_date)
     if record.last_modification_date is not None:
@@ -222,16 +194,24 @@ def _metadata_element(context: "dict[str, str]") -> "etree._Element":
     return metadata
 
 
+def _directory_hash_containers(
+    parent: "etree._Element", content: "list[HashEntry]", structure: "list[HashEntry]"
+) -> None:
+    """
+    The <content> and <structure> containers of a DirectoryHashType (roothash
+    and directoryhash alike).
+    """
+    for tag, entries in (("content", content), ("structure", structure)):
+        container = etree.SubElement(parent, tag)
+        for entry in _format_sorted(entries):
+            container.append(_hash_format_element(entry))
+
+
 def _processinfo_element(manifest: ManifestOut) -> "etree._Element":
     info = etree.Element("processinfo")
     etree.SubElement(info, "process").text = manifest.process
     if manifest.root_hash is not None:
-        content_entries, structure_entries = manifest.root_hash
-        roothash = etree.SubElement(info, "roothash")
-        for tag, entries in (("content", content_entries), ("structure", structure_entries)):
-            container = etree.SubElement(roothash, tag)
-            for entry in _format_sorted(entries):
-                container.append(_hash_format_element(entry))
+        _directory_hash_containers(etree.SubElement(info, "roothash"), *manifest.root_hash)
     if manifest.ignore_patterns:
         ignore = etree.SubElement(info, "ignore")
         for pattern in manifest.ignore_patterns:
@@ -239,23 +219,17 @@ def _processinfo_element(manifest: ManifestOut) -> "etree._Element":
     return info
 
 
-def _file_element(record: FileEntryOut) -> "etree._Element":
-    element = etree.Element("hash")
-    _path_element(element, record, size=record.size)
-    for entry in _format_sorted(record.entries):
-        element.append(_hash_format_element(entry))
-    if record.previous_path is not None:
-        etree.SubElement(element, "previousPath").text = record.previous_path
-    return element
-
-
-def _dir_element(record: DirEntryOut) -> "etree._Element":
-    element = etree.Element("directoryhash")
-    _path_element(element, record)
-    for tag, entries in (("content", record.content), ("structure", record.structure)):
-        container = etree.SubElement(element, tag)
-        for entry in _format_sorted(entries):
-            container.append(_hash_format_element(entry))
+def _record_element(record: MediaRecord) -> "etree._Element":
+    """One <hash> (file) or <directoryhash> element."""
+    if record.is_directory:
+        element = etree.Element("directoryhash")
+        _path_element(element, record)
+        _directory_hash_containers(element, record.dir_content, record.dir_structure)
+    else:
+        element = etree.Element("hash")
+        _path_element(element, record)
+        for entry in _format_sorted(record.entries):
+            element.append(_hash_format_element(entry))
     if record.previous_path is not None:
         etree.SubElement(element, "previousPath").text = record.previous_path
     return element
@@ -270,18 +244,18 @@ def write_manifest(file_path: "str | Path", manifest: ManifestOut) -> None:
     """
     with open(file_path, "xb") as fh:
         fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">\n')
-        fh.write(_serialize(_creatorinfo_element(manifest.creation_date, manifest.comment)))
-        fh.write(_serialize(_processinfo_element(manifest)))
+        fh.write(serialize(_creatorinfo_element(manifest.creation_date, manifest.comment)))
+        fh.write(serialize(_processinfo_element(manifest)))
         _write_hashes(fh, manifest)
         if manifest.seal_context:
-            fh.write(_serialize(_metadata_element(manifest.seal_context)))
+            fh.write(serialize(_metadata_element(manifest.seal_context)))
         if manifest.references:
             fh.write(b"  <references>\n")
             for rel_path, c4_digest in manifest.references:
                 ref = etree.Element("hashlistreference")
                 etree.SubElement(ref, "path").text = rel_path
                 etree.SubElement(ref, "c4").text = c4_digest
-                fh.write(_serialize(ref, "    "))
+                fh.write(serialize(ref, "    "))
             fh.write(b"  </references>\n")
         fh.write(b"</hashlist>\n")
 
@@ -290,18 +264,15 @@ def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
     """
     The <hashes> block, omitted entirely when there is nothing to record.
 
-    manifest.files already arrives in order (it is the order they were hashed
-    in); this merges the <directoryhash> records into that same order, which is
-    what puts each directory immediately ahead of its own subtree and ahead of
-    its siblings' files.
+    Files and directories are merged into one mhl_suite.sorting order, which
+    puts each directory immediately ahead of its own subtree and ahead of its
+    siblings' files.
     """
-    records: list[FileEntryOut | DirEntryOut] = [*manifest.files, *manifest.directories]
-    if not records:
+    if not manifest.records:
         return
+    ordered = sorted(manifest.records, key=lambda r: sort_key(r.path, is_dir=r.is_directory))
     fh.write(b"  <hashes>\n")
-    for record in sorted(records, key=lambda r: sort_key(r.path, is_dir=isinstance(r, DirEntryOut))):
-        element = _file_element(record) if isinstance(record, FileEntryOut) else _dir_element(record)
-        fh.write(_serialize(element, "    "))
+    fh.writelines(serialize(_record_element(record), "    ") for record in ordered)
     fh.write(b"  </hashes>\n")
 
 
@@ -319,7 +290,7 @@ def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str,
             element.set("sequencenr", str(number))
             etree.SubElement(element, "path").text = rel_path
             etree.SubElement(element, fmt).text = digest
-            fh.write(_serialize(element))
+            fh.write(serialize(element))
         fh.write(b"</ascmhldirectory>\n")
 
 
@@ -327,6 +298,38 @@ def append_directory_entry(file_path: Path, rel_path: str, fmt: str, digest: str
     """Append one entry to a chain/collection file, creating it when absent (sequencenr stays continuous)."""
     existing = parse_chain(file_path) if file_path.exists() else []
     write_directory_file(file_path, [*existing, (rel_path, fmt, digest)])
+
+
+def record_in_directory_file(directory_file: Path, manifest_path: Path) -> str:
+    """
+    Hash a written manifest (C4, the chain's format) and append it to
+    `directory_file`; returns the digest.
+    """
+    c4_digest = hashing.get_hashes(os.fspath(manifest_path), [ASC_FORMATS["c4"].factory])[0]
+    append_directory_entry(directory_file, manifest_path.name, "c4", c4_digest)
+    return c4_digest
+
+
+def next_generation_path(history: History, op_start: datetime) -> Path:
+    """
+    Where `history`'s next generation manifest goes: its ascmhl/ folder, next
+    sequence number, spec 6.3 naming.
+    """
+    number = history.generations[-1].number + 1 if history.generations else 1
+    return history.root / ASCMHL_FOLDER / manifest_filename(number, history.root.name, op_start)
+
+
+def append_generation(history: History, manifest: ManifestOut, op_start: datetime) -> "tuple[Path, str]":
+    """
+    Write the next generation manifest of `history` (the ascmhl/ folder created
+    when initiating) and extend its chain. Returns (manifest path, its C4
+    digest). OSError propagates: the caller decides whether a write failure is
+    fatal.
+    """
+    manifest_path = next_generation_path(history, op_start)
+    manifest_path.parent.mkdir(exist_ok=True)
+    write_manifest(manifest_path, manifest)
+    return manifest_path, record_in_directory_file(manifest_path.parent / CHAIN_FILENAME, manifest_path)
 
 
 # -----------------------------------------------------------------------------
@@ -355,8 +358,9 @@ class GenerateResult:
     The outcome of one generate/verify operation. `report.code` carries the
     verify-semantics exit code (the pinned precedence, unknown files included);
     `generate_code` treats newly recorded files as the point of the operation
-    rather than drift. `write_failures` lists manifests that could not be
-    written (e.g. a read-only volume) - the hashing results stay valid.
+    rather than drift, and a clean verification whose generation could not be
+    written as ERROR. `write_failures` lists the manifests that could not be
+    written (e.g. a read-only volume); the hashing results stay valid.
     """
 
     report: VerifyReport
@@ -364,20 +368,39 @@ class GenerateResult:
     manifests_written: "list[Path]" = field(default_factory=list)
     write_failures: "list[str]" = field(default_factory=list)
 
+    def lines(self, verbose: bool) -> list[str]:
+        """
+        The terminal lines every generate front end prints: the report, then
+        (verbose) each manifest written.
+        """
+        out = render_generate_lines(self.report, verbose)
+        if verbose:
+            out.extend(f"Created new generation: {m}" for m in self.manifests_written)
+        return out
+
 
 @dataclass
 class _FileItem:
-    """One on-disk file of a level's scope."""
+    """
+    One file of a level's scope on its way into the manifest: the record being
+    built (path, size and dates known from the walk or the caller; entries
+    filled once hashed and labelled), where to read it, what the history already
+    says about it, and which formats to compute.
+    """
 
     abs_path: str
-    rel: str
-    stat: os.stat_result
-    recorded: "Recorded | None" = None
+    record: MediaRecord
+    recorded: "ResolvedFile | None" = None
     formats: "list[str]" = field(default_factory=list)
-    digests: "dict[str, str]" = field(default_factory=dict)
-    hashdate: str = ""
-    created: "str | None" = None
-    modified: "str | None" = None
+    hashed: "list[HashEntry]" = field(default_factory=list)  # compute_entries' result, unlabelled
+
+    @property
+    def rel(self) -> str:
+        return self.record.path
+
+    @property
+    def digests(self) -> "dict[str, str]":
+        return {e.fmt: e.digest for e in self.hashed}
 
 
 @dataclass
@@ -400,7 +423,7 @@ class _Level:
     merged_ignores: "list[str]"
     tree: _DirItem
     files: "list[_FileItem]"
-    recorded: "list[Recorded]"
+    recorded: "list[ResolvedFile]"
     children: "list[_Level]"
     unreadable: "list[tuple[str, str]]" = field(default_factory=list)  # (rel dir, os error)
     skipped: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, reason): not a file, or vanished
@@ -410,11 +433,12 @@ class _Level:
     manifest_c4: "str | None" = None
 
 
-def _scope_path(prefix: str, rel: str) -> str:
-    """Join a level prefix and a level-relative path into a media-directory-relative one."""
-    if not rel:
-        return prefix
-    return f"{prefix}/{rel}" if prefix else rel
+def _not_a_directory(root: Path) -> str:
+    """
+    The error text for a root that is no directory: absent (with the
+    normalization hint) or a file.
+    """
+    return not_found_message(os.fspath(root)) if not root.exists() else f"'{root}' is not a directory"
 
 
 def _resolve_algorithms(algorithms: "Sequence[str]") -> "tuple[str, ...]":
@@ -433,7 +457,7 @@ def _recorded_algorithms(history: History) -> "tuple[str, ...]":
     forking further; each recorded file is still verified in a format it has
     (see _scan_level). Empty for a fresh history.
     """
-    recorded = collect_recorded(history, build_ignore_spec(history))
+    recorded = collect_recorded(history, IgnoreMatcher(history))
     formats = {r.original[0] for r in recorded if r.original is not None}
     if not formats:
         return ()
@@ -448,12 +472,7 @@ def _load_root_history(root: Path) -> History:
     """
     if (root / ASCMHL_FOLDER).is_dir():
         return load_history(root)
-    children: list[History] = []
-    for dirpath, dirnames, _filenames in os.walk(root):
-        if dirpath != str(root) and ASCMHL_FOLDER in dirnames:
-            children.append(load_history(dirpath))
-            dirnames.clear()
-    return History(root=root, generations=[], children=children)
+    return History(root=root, generations=[], children=nested_histories(root))
 
 
 def _inherited_ignores(history: History) -> "list[str]":
@@ -502,7 +521,7 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
         return
     lines = []
     for group in sorted(collisions, key=lambda g: sort_key(g[0])):
-        scoped = [_scope_path(prefix, r) for r in group]
+        scoped = [scope_path(prefix, r) for r in group]
         lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
         lines.extend(f"    {r}  ({r.encode('utf-8')!r})" for r in scoped)
     lines.append("Rename the files so no two names are equivalent, and retry.")
@@ -511,41 +530,36 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
 
 def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Level:
     """Walk one level's scope (stopping at nested history roots) and collect its recorded set."""
-    merged = list(dict.fromkeys([*_inherited_ignores(history), *options.ignore_patterns, *DEFAULT_IGNORE_PATTERNS]))
+    merged = merged_ignore_patterns(_inherited_ignores(history), options.ignore_patterns)
     view = _level_view(history, merged)
-    matcher = build_ignore_spec(view)
+    matcher = IgnoreMatcher(view)
     recorded = collect_recorded(view, matcher)
     child_roots = {os.fspath(child.root): child for child in history.children}
 
     files: list[_FileItem] = []
     unreadable: list[tuple[str, str]] = []
     skipped: list[tuple[str, str]] = []
+    root_abs = os.fspath(history.root)
 
-    def walk(abs_dir: str, rel: str, stat_result: "os.stat_result | None") -> _DirItem:
-        node = _DirItem(rel=rel, stat=stat_result, child_history=child_roots.get(abs_dir))
-        if node.child_history is not None:
-            return node
+    def on_skip(path: str, reason: str, is_warning: bool) -> None:
+        rel = os.path.relpath(path, root_abs).replace(os.sep, "/")
+        (unreadable if is_warning else skipped).append((rel, reason))
 
-        def on_skip(path: str, reason: str, is_warning: bool) -> None:
-            if is_warning:
-                unreadable.append((rel or ".", reason))
-            else:
-                skipped.append((_scope_path(rel, os.path.basename(path)), reason))
+    def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
+        return matcher.match_file(rel + "/" if is_dir else rel)
 
-        subdirs, dir_files = scan_directory(abs_dir, on_skip)
-        for entry, entry_stat in subdirs:
-            entry_rel = _scope_path(rel, entry.name)
-            if not matcher.match_file(entry_rel + "/"):
-                node.subdirs.append(walk(entry.path, entry_rel, entry_stat))
-        for entry, entry_stat in dir_files:
-            entry_rel = _scope_path(rel, entry.name)
-            if not matcher.match_file(entry_rel):
-                item = _FileItem(abs_path=entry.path, rel=entry_rel, stat=entry_stat)
-                node.files.append(item)
-                files.append(item)
-        return node
+    def to_item(node: DirNode) -> _DirItem:
+        item = _DirItem(rel=node.rel, stat=node.stat, child_history=child_roots.get(node.abs_path))
+        for abs_path, rel, entry_stat in node.files:
+            created, modified = file_dates(entry_stat)
+            record = MediaRecord(rel, size=entry_stat.st_size, creation_date=created, last_modification_date=modified)
+            file_item = _FileItem(abs_path=abs_path, record=record)
+            item.files.append(file_item)
+            files.append(file_item)
+        item.subdirs = [to_item(sub) for sub in node.subdirs]
+        return item
 
-    tree = walk(os.fspath(history.root), "", _stat_or_none(history.root))
+    tree = to_item(walk_tree(root_abs, skip=skip, stop_at=child_roots, on_skip=on_skip))
 
     # The walk runs in filesystem order; this is where the level's hashing order
     # is decided, before _hash_all consumes the list, so hashing order and
@@ -564,7 +578,7 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
     # two records sharing it map to None and the file gets a fresh original
     # instead of a guessed lineage. The walked side is collision-free per the
     # guard above.
-    recorded_by_identity: dict[str, Recorded | None] = {}
+    recorded_by_identity: dict[str, ResolvedFile | None] = {}
     for r in recorded:
         identity = unicodedata.normalize("NFC", r.path)
         recorded_by_identity[identity] = None if identity in recorded_by_identity else r
@@ -585,7 +599,7 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
         item.formats = list(dict.fromkeys([*options.algorithms, *extra]))
 
     children = [
-        _scan_level(_scope_path(prefix, child.root.relative_to(history.root).as_posix()), child, options)
+        _scan_level(scope_path(prefix, child.root.relative_to(history.root).as_posix()), child, options)
         for child in history.children
     ]
     return _Level(
@@ -622,9 +636,10 @@ def _hash_all(
     on_total: "Callable[[int], None] | None" = None,
 ) -> None:
     """
-    Hash every file of every level in one adaptive run (read-once across each
-    file's formats, per Implementation Guidelines 2.3), stamping a per-file
-    hashdate the moment its digests are computed.
+    Hash every file of every level in one adaptive run (record.compute_entries:
+    read-once across each file's formats, per Implementation Guidelines 2.3,
+    hashdate stamped per file). The requested formats drive the parallelism
+    decision.
 
     `on_total`, if given, is called once with the byte volume about to be hashed
     (every file on disk, recorded or new) before hashing starts - the true
@@ -635,103 +650,67 @@ def _hash_all(
     items = [item for level in levels for item in level.files]
     if not items:
         return
+    sizes = [item.record.size or 0 for item in items]
     if on_total is not None:
-        on_total(sum(item.stat.st_size for item in items))
-
-    def make_job(item: _FileItem) -> "hashing.HashJob[tuple[list[str], str]]":
-        factories = [ASC_FORMATS[fmt].factory for fmt in item.formats]
-
-        def job(mon: "Callable[[int], None]") -> "tuple[list[str], str]":
-            progress = hashing.chain_progress(mon, on_progress) if on_progress is not None else mon
-            return hashing.get_hashes(item.abs_path, factories, on_progress=progress), _iso(datetime.now(UTC))
-
-        return job
-
-    jobs = [make_job(item) for item in items]
-    calibrate_factories = [ASC_FORMATS[fmt].factory for fmt in options.algorithms]
-    results = hashing.run_hash_jobs(
+        on_total(sum(sizes))
+    hashed = compute_entries(
         [i.abs_path for i in items],
-        [i.stat.st_size for i in items],
-        jobs,
-        lambda: hashing.calibrate_hash_bandwidth(calibrate_factories),
+        sizes,
+        [i.formats for i in items],
+        calibrate=options.algorithms,
+        on_progress=on_progress,
     )
-    for item, (digests, hashdate) in zip(items, results, strict=True):
-        item.digests = dict(zip(item.formats, digests, strict=True))
-        item.hashdate = hashdate
+    for item, entries in zip(items, hashed, strict=True):
+        item.hashed = entries
 
 
-def _file_dates(stat_result: os.stat_result) -> "tuple[str | None, str]":
-    """(creationdate or None where the platform has no birth time, lastmodificationdate)."""
-    birthtime = getattr(stat_result, "st_birthtime", None)
-    created = _iso(datetime.fromtimestamp(birthtime, UTC)) if birthtime is not None else None
-    return created, _iso(datetime.fromtimestamp(stat_result.st_mtime, UTC))
-
-
-def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[FileEntryOut]":
+def _label_files(level: _Level, entries: "list[VerifyEntry]") -> "list[MediaRecord]":
     """
-    Reduce a level's on-disk files to manifest records and report entries.
-    Unrecorded files record `original` hashes. A recorded file is verified
-    against every computed format the history holds a usable digest for; a
-    computed format with no recorded digest takes the file's verdict, since it
-    was computed from the bytes that verdict describes (spec 5.6.4/6.5.1). Any
-    failed comparison fails the file.
+    Label a level's hashed files and hand back their records, adding one report
+    entry each. Unrecorded files record `original` hashes. A recorded file is
+    verified against every computed format the history holds a usable digest
+    for; a computed format with no recorded digest takes the file's verdict,
+    since it was computed from the bytes that verdict describes (spec
+    5.6.4/6.5.1). Any failed comparison fails the file.
     """
-    out: list[FileEntryOut] = []
+    out: list[MediaRecord] = []
     for item in level.files:
-        scope_path = _scope_path(level.prefix, item.rel)
+        item_path = scope_path(level.prefix, item.rel)
         recorded = item.recorded
         original = recorded.original if recorded is not None else None
         if recorded is not None and original is None:
             # Recorded, but nothing usable to verify against (spec 5.6.4):
             # an unsuccessful verification, and no new record is written.
-            entries.append(
-                VerifyEntry(
-                    path=scope_path,
-                    status=Status.ERROR,
-                    error=ErrorKind.UNUSABLE_HASH,
-                    detail="no hash entry labeled original or verified",
-                )
-            )
+            entries.append(unusable_hash_entry(item_path))
             continue
         actions: dict[str, str] = {}
         if recorded is None or original is None:
             verdict = "original"
-            entries.append(VerifyEntry(path=scope_path, status=Status.NEW, actual_size=item.stat.st_size))
+            entries.append(VerifyEntry(path=item_path, status=Status.NEW, actual_size=item.record.size))
         else:
             expected_by_format = dict(recorded.usable)
             comparisons = []
-            for fmt in item.formats:
+            for fmt, computed in item.digests.items():
                 expected = expected_by_format.get(fmt)
                 if expected is None:
                     continue
                 check = asc_check(fmt, expected)
-                ok = check is not None and check.matches(item.digests[fmt])
-                comparisons.append(HashComparison(tag=fmt, expected=expected, computed=item.digests[fmt], ok=ok))
+                ok = check is not None and check.matches(computed)
+                comparisons.append(HashComparison(tag=fmt, expected=expected, computed=computed, ok=ok))
                 actions[fmt] = "verified" if ok else "failed"
             matched = all(c.ok for c in comparisons)
             verdict = "verified" if matched else "failed"
             entries.append(
                 VerifyEntry(
-                    path=scope_path,
+                    path=item_path,
                     status=Status.OK if matched else Status.MISMATCH,
                     hashes=comparisons,
                     recorded_size=recorded.size,
-                    actual_size=item.stat.st_size,
+                    actual_size=item.record.size,
                 )
             )
-        created, modified = _file_dates(item.stat)
-        out.append(
-            FileEntryOut(
-                path=item.rel,
-                entries=[
-                    HashEntryOut(fmt, item.digests[fmt], actions.get(fmt, verdict), item.hashdate)
-                    for fmt in item.formats
-                ],
-                size=item.stat.st_size,
-                creation_date=item.created or created,
-                last_modification_date=item.modified or modified,
-            )
-        )
+        item.record.entries = [replace(e, action=actions.get(e.fmt, verdict)) for e in item.hashed]
+        out.append(item.record)
     return out
 
 
@@ -759,16 +738,10 @@ def _completeness(level: _Level, entries: "list[VerifyEntry]") -> None:
         identity = unicodedata.normalize("NFC", r.path)
         present = r.path in pool or (recorded_identities[identity] == 1 and identity in identities)
         if not present:
-            entries.append(VerifyEntry(path=_scope_path(level.prefix, r.path), status=Status.MISSING))
-    for rel_dir, error_text in level.unreadable:
-        entries.append(
-            VerifyEntry(
-                path=_scope_path(level.prefix, rel_dir),
-                status=Status.ERROR,
-                error=ErrorKind.IO,
-                detail=f"cannot scan directory: {error_text}",
-            )
-        )
+            entries.append(VerifyEntry(path=scope_path(level.prefix, r.path), status=Status.MISSING))
+    entries.extend(
+        unscannable_directory_entry(scope_path(level.prefix, rel_dir), reason) for rel_dir, reason in level.unreadable
+    )
 
 
 def latest_dir_entries(history: History, rel: str) -> "tuple[dict[str, str], dict[str, str]]":
@@ -786,8 +759,19 @@ def latest_dir_entries(history: History, rel: str) -> "tuple[dict[str, str], dic
     return content, structure
 
 
+def _pair_entries(pairs: "dict[str, tuple[str, str]]") -> "tuple[list[HashEntry], list[HashEntry]]":
+    """
+    A directory's per-format (content, structure) digest pairs as its (content
+    entries, structure entries).
+    """
+    return (
+        [HashEntry(fmt, content) for fmt, (content, _structure) in pairs.items()],
+        [HashEntry(fmt, structure) for fmt, (_content, structure) in pairs.items()],
+    )
+
+
 def _directory_hashes(
-    level: _Level, options: GenerateOptions, records: "list[DirEntryOut]"
+    level: _Level, options: GenerateOptions, records: "list[MediaRecord]"
 ) -> "dict[str, tuple[str, str]]":
     """
     Compute content/structure hashes bottom-up for every directory of the
@@ -821,14 +805,16 @@ def _directory_hashes(
                 )
                 pair[fmt] = (content, structure)
         if node.rel:  # the scope root is recorded as <roothash>, not a record
-            created, modified = (None, None) if node.stat is None else _file_dates(node.stat)
+            created, modified = (None, None) if node.stat is None else file_dates(node.stat)
+            content_entries, structure_entries = _pair_entries(pair)
             records.append(
-                DirEntryOut(
+                MediaRecord(
                     path=node.rel,
-                    content=[HashEntryOut(fmt, content) for fmt, (content, _structure) in pair.items()],
-                    structure=[HashEntryOut(fmt, structure) for fmt, (_content, structure) in pair.items()],
+                    is_directory=True,
                     creation_date=created,
                     last_modification_date=modified,
+                    dir_content=content_entries,
+                    dir_structure=structure_entries,
                 )
             )
         return pair
@@ -838,16 +824,12 @@ def _directory_hashes(
 
 def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, result: GenerateResult) -> None:
     """Write the level's new manifest and chain entry; a write failure is reported, never fatal here."""
-    ascmhl_dir = level.history.root / ASCMHL_FOLDER
-    number = level.history.generations[-1].number + 1 if level.history.generations else 1
-    name = manifest_filename(number, level.history.root.name, op_start)
-    manifest_path = ascmhl_dir / name
+    manifest_path = next_generation_path(level.history, op_start)
     try:
-        ascmhl_dir.mkdir(exist_ok=True)
-        write_manifest(manifest_path, manifest)
-        c4_digest = hashing.get_hashes(os.fspath(manifest_path), [ASC_FORMATS["c4"].factory])[0]
-        append_directory_entry(ascmhl_dir / CHAIN_FILENAME, name, "c4", c4_digest)
+        _, c4_digest = append_generation(level.history, manifest, op_start)
     except OSError as exc:
+        # A manifest written but not chained would load as unchained (34):
+        # leave nothing behind.
         manifest_path.unlink(missing_ok=True)
         result.write_failures.append(f"cannot write new generation {manifest_path}: {exc.strerror or exc}")
         return
@@ -863,18 +845,13 @@ def _assemble_level(
     for child in level.children:
         _assemble_level(child, options, op_start, result, entries)
 
-    files = _label_files(level, entries)
+    records = _label_files(level, entries)
     _completeness(level, entries)
 
-    dir_records: list[DirEntryOut] = []
     root_hash = None
     if options.directory_hashes:
-        roothash = _directory_hashes(level, options, dir_records)
-        level.roothash = roothash
-        root_hash = (
-            [HashEntryOut(fmt, pair[0]) for fmt, pair in roothash.items()],
-            [HashEntryOut(fmt, pair[1]) for fmt, pair in roothash.items()],
-        )
+        level.roothash = _directory_hashes(level, options, records)
+        root_hash = _pair_entries(level.roothash)
 
     references = []
     for child in level.children:
@@ -883,12 +860,11 @@ def _assemble_level(
             references.append((rel, child.manifest_c4))
 
     manifest = ManifestOut(
-        creation_date=_iso(op_start),
+        creation_date=iso_timestamp(op_start),
         process="in-place",
         ignore_patterns=level.merged_ignores,
         root_hash=root_hash,
-        files=files,
-        directories=dir_records,
+        records=records,
         references=references,
         seal_context=seal_context(os.fspath(level.history.root)),
     )
@@ -922,11 +898,7 @@ def generate_ascmhl(
 
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
-        msg = f"'{root}' is not a directory"
-        variant = normalization_variant_on_disk(os.fspath(root))
-        if variant is not None and os.path.isdir(variant):
-            msg += f"\n  A directory with a different Unicode normalization exists - did you mean:\n    {variant}"
-        raise AscmhlGenerateError(msg)
+        raise AscmhlGenerateError(_not_a_directory(root))
 
     op_start = datetime.now(UTC)
     history = _load_root_history(root)
@@ -943,24 +915,18 @@ def generate_ascmhl(
 
     entries.sort(key=lambda e: sort_key(e.path))
     result.report.entries = entries
-    skipped = [(_scope_path(level.prefix, rel), reason) for level in levels for rel, reason in level.skipped]
+    skipped = [(scope_path(level.prefix, rel), reason) for level in levels for rel, reason in level.skipped]
     result.report.skipped = sorted(skipped, key=lambda u: sort_key(u[0]))
     result.report.code = ascmhl_exit_code(entries)
-    result.generate_code = _generate_exit_code(entries)
-    result.report.notices.extend(f"[WARNING] {failure}" for failure in result.write_failures)
+    # Generate semantics: recording new files is the operation's purpose, so
+    # Status.NEW never fails a generate; failures and absences do - and so does
+    # an otherwise clean run that could not record its results.
+    result.generate_code = verify_exit_code(entries)
+    if result.write_failures:
+        result.report.notices.extend(f"[WARNING] {failure}" for failure in result.write_failures)
+        if result.generate_code == ExitCode.OK:
+            result.generate_code = ExitCode.ERROR
     return result
-
-
-def _generate_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
-    """
-    The generate-semantics exit code: recording new files is the operation's
-    purpose, so Status.NEW never fails a generate; failures and absences do.
-    """
-    if any(e.status in (Status.MISMATCH, Status.ERROR) for e in entries):
-        return ExitCode.HASH_MISMATCH
-    if any(e.status == Status.MISSING for e in entries):
-        return ExitCode.MISSING
-    return ExitCode.OK
 
 
 # -----------------------------------------------------------------------------
@@ -968,27 +934,9 @@ def _generate_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
 # -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class RecordIn:
-    """
-    One file to record without hashing it: its digests were computed by another
-    tool (e.g. refactored from an offload tool's transfer report). `rel_path` is
-    posix, relative to the root; `digests` maps ASC hash formats to values;
-    `stat` supplies the size the path attributes carry, and the dates unless
-    `created`/`modified` carry the other tool's.
-    """
-
-    rel_path: str
-    stat: os.stat_result
-    digests: "dict[str, str]"
-    hashdate: str
-    created: "str | None" = None
-    modified: "str | None" = None
-
-
 def initiate_from_records(
     root: "str | Path",
-    records: "list[RecordIn]",
+    records: "list[MediaRecord]",
     *,
     algorithms: "Sequence[str]",
     directories: "Sequence[str]" = (),
@@ -1014,7 +962,7 @@ def initiate_from_records(
         raise AscmhlGenerateError("no algorithm given")
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
-        raise AscmhlGenerateError(f"'{root}' is not a directory")
+        raise AscmhlGenerateError(_not_a_directory(root))
     if (root / ASCMHL_FOLDER).exists():
         raise AscmhlGenerateError(
             f"'{root}' already has an ASC MHL history\n  Use `generate` to verify it and append a new generation."
@@ -1022,7 +970,7 @@ def initiate_from_records(
 
     history = History(root=root, generations=[])
     merged_ignores = _inherited_ignores(history)
-    matcher = build_ignore_spec(_level_view(history, merged_ignores))
+    matcher = IgnoreMatcher(_level_view(history, merged_ignores))
 
     # The directory tree the directory hashes fold over, built from the
     # recorded paths (files and explicit directories).
@@ -1042,23 +990,20 @@ def initiate_from_records(
             node_for(rel)
 
     files: list[_FileItem] = []
-    for record in sorted(records, key=lambda r: sort_key(r.rel_path)):
-        if matcher.match_file(record.rel_path):
+    for record in sorted(records, key=lambda r: sort_key(r.path)):
+        if matcher.match_file(record.path):
             continue
-        absent = [fmt for fmt in algorithms if fmt not in record.digests]
+        by_format = {e.fmt: e for e in record.entries}
+        absent = [fmt for fmt in algorithms if fmt not in by_format]
         if absent:
-            raise AscmhlGenerateError(f"'{record.rel_path}' has no {', '.join(absent)} digest recorded")
+            raise AscmhlGenerateError(f"'{record.path}' has no {', '.join(absent)} digest recorded")
         item = _FileItem(
-            abs_path=os.fspath(root / record.rel_path),
-            rel=record.rel_path,
-            stat=record.stat,
+            abs_path=os.fspath(root / record.path),
+            record=replace(record, entries=[]),
             formats=list(algorithms),
-            digests={fmt: record.digests[fmt] for fmt in algorithms},
-            hashdate=record.hashdate,
-            created=record.created,
-            modified=record.modified,
+            hashed=[by_format[fmt] for fmt in algorithms],
         )
-        node_for(os.path.dirname(record.rel_path)).files.append(item)
+        node_for(os.path.dirname(record.path)).files.append(item)
         files.append(item)
     if not files:
         raise AscmhlGenerateError("nothing to record")
@@ -1070,24 +1015,17 @@ def initiate_from_records(
 
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []
-    file_records = _label_files(level, entries)
-    dir_records: list[DirEntryOut] = []
+    out_records = _label_files(level, entries)
     root_hash = None
     if directory_hashes:
-        options = GenerateOptions(algorithms, True, ())
-        roothash = _directory_hashes(level, options, dir_records)
-        root_hash = (
-            [HashEntryOut(fmt, pair[0]) for fmt, pair in roothash.items()],
-            [HashEntryOut(fmt, pair[1]) for fmt, pair in roothash.items()],
-        )
+        root_hash = _pair_entries(_directory_hashes(level, GenerateOptions(algorithms, True, ()), out_records))
 
     manifest = ManifestOut(
-        creation_date=_iso(op_start),
+        creation_date=iso_timestamp(op_start),
         process=process,
         ignore_patterns=merged_ignores,
         root_hash=root_hash,
-        files=file_records,
-        directories=dir_records,
+        records=out_records,
         seal_context=seal_context(os.fspath(root)),
         comment=comment,
     )

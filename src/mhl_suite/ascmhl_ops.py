@@ -30,38 +30,31 @@ from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
-    DirEntryOut,
-    FileEntryOut,
-    HashEntryOut,
     ManifestOut,
-    append_directory_entry,
+    append_generation,
     latest_dir_entries,
-    manifest_filename,
+    record_in_directory_file,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
-    CHAIN_FILENAME,
-    DEFAULT_IGNORE_PATTERNS,
     History,
     HistoryError,
+    IgnoreMatcher,
     NoHistoryError,
-    build_ignore_spec,
     collect_recorded,
-    final_names,
     load_history,
+    merged_ignore_patterns,
     resolve_file,
-    walk_disk_files,
+    scan_disk_files,
 )
-from mhl_suite.osutils import resolve_on_disk, seal_context
+from mhl_suite.osutils import resolve_on_disk, seal_context, unreadable_message
+from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
+from mhl_suite.xmlutil import file_dates, iso_timestamp
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone().isoformat(timespec="seconds")
 
 
 # -----------------------------------------------------------------------------
@@ -85,9 +78,9 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
     except OSError as err:
-        return VerifyReport(code=ExitCode.ERROR, notices=[f"'{root}' cannot be read: {err.strerror or err}"])
+        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable_message(root, err)])
 
-    ignore = build_ignore_spec(history)
+    ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
     recorded_paths = {r.path for r in recorded}
 
@@ -107,7 +100,7 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
         else:
             skipped.append((rel, reason))
 
-    disk_rels = list(walk_disk_files(root, ignore, on_skip))
+    disk_rels = [rel for rel, _path, _stat in scan_disk_files(root, ignore, on_skip)]
     disk_identities = Counter(unicodedata.normalize("NFC", rel) for rel in disk_rels)
 
     dir_index: dict[str, dict[str, str | None]] = {}
@@ -186,7 +179,7 @@ def _rehashed_file_entry(
     old_rel: str,
     new_rel: str,
     entries: "list[VerifyEntry]",
-) -> "FileEntryOut | None":
+) -> "MediaRecord | None":
     """
     Verify one file against its recorded hash and build the record carrying
     previousPath. The file is read at `old_rel`, since the move has not happened
@@ -202,7 +195,7 @@ def _rehashed_file_entry(
         return None
     fmt, expected = original
     computed = hashing.get_hashes(os.fspath(root / old_rel), [ASC_FORMATS[fmt].factory])[0]
-    hashdate = _iso(datetime.now(UTC))
+    hashdate = iso_timestamp(datetime.now(UTC))
     check = asc_check(fmt, expected)
     matched = check is not None and check.matches(computed)
     entries.append(
@@ -214,18 +207,18 @@ def _rehashed_file_entry(
         )
     )
     stat_result = (root / old_rel).stat()
-    birthtime = getattr(stat_result, "st_birthtime", None)
-    return FileEntryOut(
+    created, modified = file_dates(stat_result)
+    return MediaRecord(
         path=new_rel,
-        entries=[HashEntryOut(fmt, computed, "verified" if matched else "failed", hashdate)],
         size=stat_result.st_size,
-        creation_date=None if birthtime is None else _iso(datetime.fromtimestamp(birthtime, UTC)),
-        last_modification_date=_iso(datetime.fromtimestamp(stat_result.st_mtime, UTC)),
         previous_path=old_rel,
+        creation_date=created,
+        last_modification_date=modified,
+        entries=[HashEntry(fmt, computed, "verified" if matched else "failed", hashdate)],
     )
 
 
-def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "DirEntryOut | None":
+def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "MediaRecord | None":
     """
     The directoryhash record for a renamed directory: content/structure
     copied from the latest recorded values - a pure rename cannot change
@@ -236,11 +229,12 @@ def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "DirEntry
     content, structure = latest_dir_entries(history, old_rel)
     if not content or not structure:
         return None
-    return DirEntryOut(
+    return MediaRecord(
         path=new_rel,
-        content=[HashEntryOut(fmt, digest) for fmt, digest in content.items()],
-        structure=[HashEntryOut(fmt, digest) for fmt, digest in structure.items()],
         previous_path=old_rel,
+        is_directory=True,
+        dir_content=[HashEntry(fmt, digest) for fmt, digest in content.items()],
+        dir_structure=[HashEntry(fmt, digest) for fmt, digest in structure.items()],
     )
 
 
@@ -270,7 +264,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
 
     # The history's own records affected by the rename, under their old paths.
     level = History(root=history.root, generations=history.generations)
-    ignore = build_ignore_spec(level)
+    ignore = IgnoreMatcher(level)
     if is_directory:
         moved = [r for r in collect_recorded(level, ignore) if r.path == old_rel or r.path.startswith(old_rel + "/")]
     else:
@@ -280,22 +274,19 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
 
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []
-    files: list[FileEntryOut] = []
-    directories: list[DirEntryOut] = []
+    records: list[MediaRecord] = []
     for r in moved:
         moved_new = new_rel + r.path[len(old_rel) :]
         if r.is_directory:
             copied = _copied_dir_entry(history, r.path, moved_new)
-            if copied is not None:
-                directories.append(copied)
         else:
-            entry = _rehashed_file_entry(history, history_root, r.path, moved_new, entries)
-            if entry is not None:
-                files.append(entry)
-    if is_directory and all(d.path != new_rel for d in directories):
+            copied = _rehashed_file_entry(history, history_root, r.path, moved_new, entries)
+        if copied is not None:
+            records.append(copied)
+    if is_directory and all(not (d.is_directory and d.path == new_rel) for d in records):
         copied = _copied_dir_entry(history, old_rel, new_rel)
         if copied is not None:
-            directories.append(copied)
+            records.append(copied)
 
     if any(e.status == Status.MISMATCH for e in entries):
         return None, VerifyReport(
@@ -307,27 +298,14 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     os.rename(old, new)
 
     manifest = ManifestOut(
-        creation_date=_iso(op_start),
+        creation_date=iso_timestamp(op_start),
         process="in-place",
-        ignore_patterns=list(dict.fromkeys([*history.latest_ignore_patterns(), *DEFAULT_IGNORE_PATTERNS])),
-        files=files,
-        directories=directories,
+        ignore_patterns=merged_ignore_patterns(history.latest_ignore_patterns()),
+        records=records,
         seal_context=seal_context(os.fspath(history_root)),
     )
-    manifest_path = _append_generation(history, manifest, op_start)
+    manifest_path, _c4 = append_generation(history, manifest, op_start)
     return manifest_path, VerifyReport(entries=entries, code=ExitCode.OK)
-
-
-def _append_generation(history: History, manifest: ManifestOut, op_start: datetime) -> Path:
-    """Write one more generation manifest for `history` and extend its chain."""
-    ascmhl_dir = history.root / ASCMHL_FOLDER
-    number = history.generations[-1].number + 1 if history.generations else 1
-    name = manifest_filename(number, history.root.name, op_start)
-    manifest_path = ascmhl_dir / name
-    write_manifest(manifest_path, manifest)
-    c4_digest = hashing.get_hashes(os.fspath(manifest_path), [ASC_FORMATS["c4"].factory])[0]
-    append_directory_entry(ascmhl_dir / CHAIN_FILENAME, name, "c4", c4_digest)
-    return manifest_path
 
 
 # -----------------------------------------------------------------------------
@@ -360,43 +338,20 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     history = load_history(root)  # chain gate; HistoryError propagates
-    ignore = build_ignore_spec(history)
-
-    files: list[FileEntryOut] = []
-    for prefix, sub in history.walk():
-        for final_name in final_names(sub, include_directories=False):
-            scope_path = f"{prefix}/{final_name}" if prefix else final_name
-            if ignore.match_file(scope_path):
-                continue
-            resolved = resolve_file(sub, final_name)
-            if resolved is None or not resolved.entries:
-                continue
-            scope_previous = None
-            if resolved.previous_path is not None:
-                scope_previous = f"{prefix}/{resolved.previous_path}" if prefix else resolved.previous_path
-            files.append(
-                FileEntryOut(
-                    path=scope_path,
-                    entries=[
-                        HashEntryOut(entry.fmt, entry.digest, entry.action, entry.hashdate)
-                        for entry in resolved.entries.values()
-                    ],
-                    size=resolved.size,
-                    creation_date=resolved.creation_date,
-                    last_modification_date=resolved.last_modification_date,
-                    previous_path=scope_previous,
-                )
-            )
+    # Every recorded file's fold, media-directory-relative (previousPath too);
+    # directories are not consolidated, nor files with nothing usable left.
+    recorded = collect_recorded(history, IgnoreMatcher(history))
+    records = [r.record() for r in recorded if not r.is_directory and r.entries]
 
     op_start = datetime.now(UTC)
     destination_dir = Path(os.path.abspath(os.fspath(destination)))
     destination_dir.mkdir(parents=True, exist_ok=True)
     packinglist = _packinglist_path(destination_dir, op_start)
     manifest = ManifestOut(
-        creation_date=_iso(op_start),
+        creation_date=iso_timestamp(op_start),
         process="flatten",
-        ignore_patterns=list(dict.fromkeys([*history.latest_ignore_patterns(), *DEFAULT_IGNORE_PATTERNS])),
-        files=sorted(files, key=lambda f: f.path),
+        ignore_patterns=merged_ignore_patterns(history.latest_ignore_patterns()),
+        records=records,  # the writer orders <hashes> (mhl_suite.sorting)
         # Context of the *source* history's volume - the packing list's paths
         # were read there, not at the destination it is written to.
         seal_context=seal_context(os.fspath(history.root)),
@@ -404,6 +359,5 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
     write_manifest(packinglist, manifest)
 
     collection = destination_dir / COLLECTION_FILENAME
-    c4_digest = hashing.get_hashes(os.fspath(packinglist), [ASC_FORMATS["c4"].factory])[0]
-    append_directory_entry(collection, packinglist.name, "c4", c4_digest)
+    record_in_directory_file(collection, packinglist)
     return packinglist, collection

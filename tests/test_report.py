@@ -57,7 +57,7 @@ class TestRenderReportDetails:
     def _render(self, manifest_results, exit_status):
         buf = io.StringIO()
         now = report.datetime.now()
-        report._render_report(buf, Path("/src"), now, now, manifest_results, exit_status)
+        report.render_report(buf, Path("/src"), now, now, manifest_results, exit_status)
         return buf.getvalue()
 
     def test_summary_lists_each_nonzero_status(self):

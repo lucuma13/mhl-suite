@@ -33,8 +33,6 @@ from mhl_suite.ascmhl_generate import (
     DEFAULT_ALGORITHM,
     AscmhlGenerateError,
     GenerateOptions,
-    GenerateResult,
-    RecordIn,
     generate_ascmhl,
     initiate_from_records,
 )
@@ -56,10 +54,12 @@ from mhl_suite.cli._common import (
     run_refactor,
 )
 from mhl_suite.discovery import AscmhlHistory, classify
+from mhl_suite.osutils import not_found_message, unreadable_message
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
-from mhl_suite.verify import VERIFY_ALL, VerifyReport, render_generate_lines, render_verify_lines
-from mhl_suite.xsd_check import ascmhl_schema_report, is_asc_root, root_element
+from mhl_suite.verify import VERIFY_ALL, VerifyReport, render_verify_lines
+from mhl_suite.xmlutil import is_asc_root, localname, root_element
+from mhl_suite.xsd_check import ascmhl_schema_report
 
 # -----------------------------------------------------------------------------
 # Shared argument handling
@@ -97,7 +97,7 @@ def history_path(value: str) -> str:
     directory is left to the engine (30 when it carries no history).
     """
     if not os.path.exists(value):
-        raise argparse.ArgumentTypeError(f"'{value}' not found")
+        raise argparse.ArgumentTypeError(not_found_message(value))
     if not os.path.isfile(value):
         return value
     item = classify(Path(value))
@@ -107,7 +107,7 @@ def history_path(value: str) -> str:
         top = root_element(value)
     except (etree.XMLSyntaxError, OSError):
         top = None
-    if top is not None and etree.QName(top).localname == "hashlist":
+    if top is not None and localname(top.tag) == "hashlist":
         if is_asc_root(top):
             raise argparse.ArgumentTypeError(
                 f"'{value}' is not a generation of an ASC MHL history"
@@ -125,8 +125,7 @@ def gather_ignore_patterns(patterns: "list[str] | None", spec_file: "str | None"
             with open(spec_file, encoding="utf-8") as fh:
                 out.extend(line.rstrip("\n") for line in fh if line.strip())
         except OSError as exc:
-            sys.stderr.write(f"Error: '{spec_file}' cannot be read: {exc.strerror or exc}\n")
-            sys.exit(2)
+            sys.exit(fail(unreadable_message(spec_file, exc)))
     return tuple(out)
 
 
@@ -140,8 +139,7 @@ def _load(path: str) -> History:
     except HistoryError as exc:
         sys.exit(fail(exc))
     except OSError as exc:
-        sys.stderr.write(f"Error: '{path}' cannot be read: {exc.strerror or exc}\n")
-        sys.exit(ExitCode.ERROR)
+        sys.exit(fail(unreadable_message(path, exc), ExitCode.ERROR))
 
 
 # -----------------------------------------------------------------------------
@@ -153,13 +151,6 @@ def _print_report(report: VerifyReport, verbose: bool) -> None:
     print_lines(render_verify_lines(report, verbose))
 
 
-def _print_generate_result(result: GenerateResult, verbose: bool) -> None:
-    print_lines(render_generate_lines(result.report, verbose))
-    if verbose:
-        for manifest in result.manifests_written:
-            print(f"Created new generation: {manifest}")
-
-
 def generate(
     path: str, algorithms: tuple[str, ...], directory_hashes: bool, patterns: tuple[str, ...], verbose: bool
 ) -> None:
@@ -169,9 +160,7 @@ def generate(
         result = generate_ascmhl(path, options)
     except (AscmhlGenerateError, HistoryError) as e:
         sys.exit(fail(e))
-    _print_generate_result(result, verbose)
-    if result.write_failures and result.generate_code == ExitCode.OK:
-        sys.exit(ExitCode.ERROR)
+    print_lines(result.lines(verbose))
     sys.exit(int(result.generate_code))
 
 
@@ -210,8 +199,7 @@ def check(
         except HistoryError as exc:
             sys.exit(fail(exc))
         except OSError as exc:
-            sys.stderr.write(f"Error: '{manifest}' cannot be read: {exc.strerror or exc}\n")
-            sys.exit(2)
+            sys.exit(fail(unreadable_message(manifest, exc)))
     else:
         history = _load(path)
     report = verify_ascmhl(path, size_only=size_only, selection=selection, history=history)
@@ -269,15 +257,11 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
                 f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))})\n"
             )
             sys.exit(2)  # the same report for every destination: no point going on
-        records = [
-            RecordIn(f.rel_path, f.stat, f.digests, report.hashdate, created=f.created, modified=f.modified)
-            for f in resolved.files
-        ]
         derived = {"directory hashes": "derived from the report's digests"} if directory_hashes else {}
         try:
             manifest = initiate_from_records(
                 resolved.root,
-                records,
+                resolved.files,
                 algorithms=resolved.formats,
                 directories=resolved.directories,
                 directory_hashes=directory_hashes,
@@ -286,7 +270,7 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
         except AscmhlGenerateError as e:
             return fail(e)
         if verbose:
-            print_lines(f"[NEW] {f.rel_path}" for f in resolved.files)
+            print_lines(f"[NEW] {f.path}" for f in resolved.files)
             print(f"Created new generation: {manifest}")
         return 0
 

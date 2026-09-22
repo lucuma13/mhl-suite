@@ -18,8 +18,7 @@ from ascmhl import commands
 from click.testing import CliRunner
 from lxml import etree
 
-from mhl_suite.algorithms import ALGORITHMS
-from mhl_suite.refactor import checksum_algorithm
+from mhl_suite.algorithms import ALGORITHMS, asc_canonical_name
 
 
 def make_package(root, files, hash_format="xxh64"):
@@ -243,7 +242,7 @@ _UNREPRESENTABLE_HASHERS = {
 
 def _digest(label: str, data: bytes) -> str:
     """The digest a tool would print under `label` (any spelling: "xxHash64", "XXH64BE", "SHA-2 256"...)."""
-    name = checksum_algorithm(label)
+    name = asc_canonical_name(label)
     if name is None:
         return _UNREPRESENTABLE_HASHERS[re.sub(r"[^a-z0-9]", "", label.lower())](data)
     hasher = ALGORITHMS[name].factory()

@@ -1,10 +1,9 @@
 """
 Cross-platform OS / filesystem helpers.
 
-Portable wrappers over platform-specific quirks, shared by both simple_mhl
-(classic MHL verify/seal) and mhlver (the orchestrator) so the two tools cannot
-drift. Not part of the public API - the public surface of mhl-suite is the
-simple-mhl and mhlver CLIs.
+Portable wrappers over platform-specific quirks, shared by every engine and
+CLI of the suite so the tools cannot drift. Not part of the public API - the
+public surface of mhl-suite is its three CLIs.
 
 The concerns that live here:
   * Host identity - friendly_hostname(): the human-facing machine name.
@@ -12,13 +11,18 @@ The concerns that live here:
     into its manifest (name-form provenance).
   * Directory scanning - scan_directory(): the classification of a directory's
     entries that every manifest walk (classic seal, ASC MHL generate and check)
-    is built on
+    is built on; walk_tree(): the one recursive walk the seal engines share,
+    returning the tree of what a manifest may contain.
   * Unicode path resolution - resolve_on_disk() /
     normalization_variant_on_disk() / colliding_identity_groups(): reconciling
-    NFC/NFD filenames across normalization-sensitive filesystems.
-  * Terminal display - to_terminal_sep(): the one place manifest paths are
-    rendered with the platform separator; supports_color(): whether ANSI colour
-    should be written to a given stream.
+    NFC/NFD filenames across normalization-sensitive filesystems;
+    not_found_message() / unreadable_message() are the CLIs' and engines' one
+    wording for a path that is absent (with the normalization hint) or that the
+    OS refused to read.
+  * Path text - relative_posix(): the forward-slash relative form manifests
+    record; to_terminal_sep(): the one place those paths are rendered with the
+    platform separator; supports_color(): whether ANSI colour should be written
+    to a given stream.
 """
 
 import functools
@@ -28,10 +32,11 @@ import platform
 import subprocess
 import sys
 import unicodedata
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Container, Iterable
 
     OnSkip = Callable[[str, str, bool], None]
 
@@ -77,6 +82,81 @@ def scan_directory(
     return subdirs, files
 
 
+@dataclass
+class DirNode:
+    """
+    One directory of a walk_tree() result. `files` are (absolute path, posix
+    path relative to the walk root, lstat) in readdir order; `subdirs` the
+    directories walked beneath it. A node whose absolute path was named in
+    `stop_at` is returned with `stopped` set and nothing beneath it.
+    """
+
+    abs_path: str
+    rel: str  # '' for the walk root
+    stat: "os.stat_result | None"
+    files: "list[tuple[str, str, os.stat_result]]" = field(default_factory=list)
+    subdirs: "list[DirNode]" = field(default_factory=list)
+    stopped: bool = False
+
+    def walk(self) -> "Iterable[DirNode]":
+        """This node and every descendant, pre-order."""
+        pending: list[DirNode] = [self]
+        while pending:
+            node = pending.pop()
+            yield node
+            pending.extend(node.subdirs)
+
+
+def walk_tree(
+    root: str,
+    *,
+    skip: "Callable[[str, str, bool], bool]",
+    stop_at: "Container[str]" = frozenset(),
+    on_skip: "OnSkip | None" = None,
+) -> DirNode:
+    """
+    Walk `root` recursively and return its DirNode tree - the files a manifest
+    may contain, with their stats, and the directories they hang from.
+
+    `skip(abs_path, rel, is_dir)` decides what the walk leaves out (an ignore
+    rule; it may report the entry itself); a skipped directory is not entered.
+    `stop_at` names absolute directory paths the walk stops at without entering
+    (a nested history's root). Everything scan_directory drops - unreadable
+    directories, entries that are not regular files, entries that vanish
+    mid-walk - is reported to `on_skip` as scan_directory does.
+
+    Iterative (stack-based), so a deeply nested shoot cannot hit Python's
+    recursion limit. Order within a node is readdir order: the callers sort
+    (mhl_suite.sorting) after the walk, so the walk itself is order-agnostic.
+    """
+    tree = DirNode(root, "", _stat_or_none(root))
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if node.abs_path in stop_at:
+            node.stopped = True
+            continue
+        subdirs, files = scan_directory(node.abs_path, on_skip)
+        for entry, entry_stat in subdirs:
+            rel = f"{node.rel}/{entry.name}" if node.rel else entry.name
+            if not skip(entry.path, rel, True):
+                child = DirNode(entry.path, rel, entry_stat)
+                node.subdirs.append(child)
+                pending.append(child)
+        for entry, entry_stat in files:
+            rel = f"{node.rel}/{entry.name}" if node.rel else entry.name
+            if not skip(entry.path, rel, False):
+                node.files.append((entry.path, rel, entry_stat))
+    return tree
+
+
+def _stat_or_none(path: str) -> "os.stat_result | None":
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
 # -----------------------------------------------------------------------------
 # Terminal display
 #
@@ -89,6 +169,16 @@ def scan_directory(
 def to_terminal_sep(text: str) -> str:
     """Convert forward slashes to the platform separator for terminal display; a no-op where os.sep is already '/'."""
     return text.replace("/", os.sep) if os.sep != "/" else text
+
+
+def relative_posix(path: str, base: str) -> str:
+    """
+    `path` relative to `base` with forward slashes - the form every manifest
+    records and mhl_suite.sorting keys on. The bytes are the caller's,
+    verbatim: no normalization.
+    """
+    rel = os.path.relpath(path, base)
+    return rel.replace(os.sep, "/") if os.sep != "/" else rel
 
 
 # Windows console handle IDs, keyed by the POSIX fd the stream wraps.
@@ -363,13 +453,9 @@ def _is_fskit_mount(mount_point: str) -> bool:
     return False
 
 
-def _mount_table() -> str:
-    """The `mount` listing, fetched once per process (see _cached_mount_table)."""
-    return _cached_mount_table()
-
-
 @functools.lru_cache(maxsize=1)
-def _cached_mount_table() -> str:
+def _mount_table() -> str:
+    """The `mount` listing, fetched once per process."""
     try:
         return subprocess.run(
             ["/sbin/mount"],
@@ -473,6 +559,24 @@ def resolve_on_disk(
             return None  # absent, or ambiguous across coexisting forms
         current = os.path.join(current, real)
     return current
+
+
+def unreadable_message(path: "str | os.PathLike[str]", exc: OSError) -> str:
+    """The one wording for a path the OS refused to read: its strerror, or the exception text when there is none."""
+    return f"'{path}' cannot be read: {exc.strerror or exc}"
+
+
+def not_found_message(path: str) -> str:
+    """
+    The wording for a path that does not exist, with the "did you mean" hint
+    when a Unicode-normalization variant of it does.
+    """
+    msg = f"'{path}' not found"
+    variant = normalization_variant_on_disk(path)
+    if variant is not None:
+        shown = variant if os.path.isabs(path) else os.path.relpath(variant)
+        msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {shown}"
+    return msg
 
 
 def normalization_variant_on_disk(path: str) -> str | None:

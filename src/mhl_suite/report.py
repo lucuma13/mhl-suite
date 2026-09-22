@@ -75,7 +75,7 @@ class ManifestResult:
 
 
 @contextmanager
-def _open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
+def open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
     """
     Open a timestamped report log next to `src` and yield (file, path).
 
@@ -84,7 +84,7 @@ def _open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
     it on completion ("report saved to: ...").
 
     Unlike the old streaming approach, this file handle is only used by
-    _render_report() which writes the complete structured report at the end of
+    render_report() which writes the complete structured report at the end of
     the verification run. Nothing is written here at open time.
     """
     report_dir = src if src.is_dir() else src.parent
@@ -100,60 +100,49 @@ _SEP_LIGHT = "-" * _W
 
 
 def _summary_line(
-    *,
-    passed: bool,
-    n_files: int,
-    n_ok: int,
-    n_missing: int,
-    n_mismatch: int,
-    n_error: int,
-    n_new: int,
-    n_size_only: int = 0,
-    n_existence_only: int = 0,
-    warn_weak: bool = False,
-    n_manifests: int | None = None,
+    counts: ManifestResult, *, passed: bool, warn_weak: bool = False, n_manifests: int | None = None
 ) -> str:
     """
     Build the ' | '-joined verdict line shared by the global summary and each
-    per-manifest sub-summary. Pass n_manifests=None to omit the manifest count
-    (per-manifest lines don't repeat it).
+    per-manifest sub-summary, from the counts of `counts`. Pass n_manifests=None
+    to omit the manifest count (per-manifest lines don't repeat it).
 
     When the run passed but relied on weak (non-hash) checks - size-only or
     existence-only <null> entries - the verdict names which kinds were used and,
     when warn_weak is set, is downgraded to ⚠️ VERIFIED WITH WARNINGS. The two
     kinds are labelled distinctly: an existence-only entry checked neither hash
     nor size, so it must not read as a SIZE-ONLY check."""
-    n_weak = n_size_only + n_existence_only
+    n_weak = counts.n_size_only + counts.n_existence_only
     if not passed:
         verdict = "❌ FAILED"
     elif n_weak:
         head = "⚠️ VERIFIED WITH WARNINGS" if warn_weak else "✅ VERIFIED"
         kinds = []
-        if n_size_only:
+        if counts.n_size_only:
             kinds.append("SIZE-ONLY")
-        if n_existence_only:
+        if counts.n_existence_only:
             kinds.append("EXISTENCE-ONLY")
-        prefix = "SOME " if n_weak != n_ok else ""
+        prefix = "SOME " if n_weak != counts.n_ok else ""
         verdict = f"{head} ({prefix}{' AND '.join(kinds)} CHECKS)"
     else:
         verdict = "✅ VERIFIED"
     parts = [verdict]
     if n_manifests is not None:
         parts.append(f"{n_manifests} {'manifest' if n_manifests == 1 else 'manifests'}")
-    parts.append(f"{n_files} {'file' if n_files == 1 else 'files'}")
-    parts.append(f"{n_ok} verified")
-    if n_missing:
-        parts.append(f"{n_missing} missing")
-    if n_mismatch:
-        parts.append(f"{n_mismatch} mismatch")
-    if n_error:
-        parts.append(f"{n_error} error")
-    if n_new:
-        parts.append(f"{n_new} new or unknown")
+    parts.append(f"{counts.n_files} {'file' if counts.n_files == 1 else 'files'}")
+    parts.append(f"{counts.n_ok} verified")
+    if counts.n_missing:
+        parts.append(f"{counts.n_missing} missing")
+    if counts.n_mismatch:
+        parts.append(f"{counts.n_mismatch} mismatch")
+    if counts.n_error:
+        parts.append(f"{counts.n_error} error")
+    if counts.n_new:
+        parts.append(f"{counts.n_new} new or unknown")
     return " | ".join(parts)
 
 
-def _render_report(
+def render_report(
     fh: TextIO,
     src: Path,
     started_at: datetime,
@@ -186,35 +175,14 @@ def _render_report(
     line(f"Finished:   {finished_at.astimezone().strftime(fmt)}")
     line()
 
-    # Aggregate counts across all manifests.
+    # Aggregate counts across all manifests: every file result folded into one.
     n_manifests = len(manifest_results)
-    n_files = sum(mr.n_files for mr in manifest_results)
-    n_ok = sum(mr.n_ok for mr in manifest_results)
-    n_missing = sum(mr.n_missing for mr in manifest_results)
-    n_mismatch = sum(mr.n_mismatch for mr in manifest_results)
-    n_new = sum(mr.n_new for mr in manifest_results)
-    n_error = sum(mr.n_error for mr in manifest_results)
-    n_size_only = sum(mr.n_size_only for mr in manifest_results)
-    n_existence_only = sum(mr.n_existence_only for mr in manifest_results)
+    totals = ManifestResult(src, "", file_results=[fr for mr in manifest_results for fr in mr.file_results])
 
     # -- Summary --------------------------------------------------------------
     line("Summary")
     line(_SEP_LIGHT)
-    line(
-        _summary_line(
-            passed=exit_status == 0,
-            n_manifests=n_manifests,
-            n_files=n_files,
-            n_ok=n_ok,
-            n_missing=n_missing,
-            n_mismatch=n_mismatch,
-            n_error=n_error,
-            n_new=n_new,
-            n_size_only=n_size_only,
-            n_existence_only=n_existence_only,
-            warn_weak=True,
-        )
-    )
+    line(_summary_line(totals, passed=exit_status == 0, warn_weak=True, n_manifests=n_manifests))
     line()
 
     # -- Issues ---------------------------------------------------------------
@@ -251,19 +219,7 @@ def _render_report(
         # Per-manifest sub-summary - same fields as the global verdict minus the
         # manifest count. An unknown file (spec 5.6.3) is a warning, not a verification
         # failure, so it doesn't flip the manifest's PASSED/FAILED state.
-        line(
-            _summary_line(
-                passed=mr.n_missing == 0 and mr.n_mismatch == 0 and mr.n_error == 0,
-                n_files=mr.n_files,
-                n_ok=mr.n_ok,
-                n_missing=mr.n_missing,
-                n_mismatch=mr.n_mismatch,
-                n_error=mr.n_error,
-                n_new=mr.n_new,
-                n_size_only=mr.n_size_only,
-                n_existence_only=mr.n_existence_only,
-            )
-        )
+        line(_summary_line(mr, passed=mr.n_missing == 0 and mr.n_mismatch == 0 and mr.n_error == 0))
 
         for fr in mr.file_results:
             line(_format_file_result(fr))

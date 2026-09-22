@@ -116,7 +116,7 @@ def add_schema_check_parser(
     xsd_p.set_defaults(func=lambda a: run(a.path))
 
 
-def fail(error: Exception, code: int = 2) -> int:
+def fail(error: "Exception | str", code: int = 2) -> int:
     """
     Present an engine error the suite's one way - `Error: <message>` on stderr -
     and return the exit code: the error's own `code` when it carries one, else

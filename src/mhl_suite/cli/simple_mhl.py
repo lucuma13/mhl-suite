@@ -19,6 +19,7 @@ Three subcommands are exposed via argparse:
 import argparse
 import os
 import sys
+from dataclasses import replace
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
@@ -29,7 +30,7 @@ from mhl_suite.algorithms import (
     classic_canonical_name,
     classic_canonical_tag,
 )
-from mhl_suite.classic_seal import SealError, SealRecord, seal_classic, seal_classic_records
+from mhl_suite.classic_seal import SealError, seal_classic, seal_classic_records
 from mhl_suite.classic_verify import MalformedManifestError, NotManifestError, verify_classic
 from mhl_suite.cli._common import (
     add_refactor_parser,
@@ -47,7 +48,7 @@ from mhl_suite.cli._common import (
     run_refactor,
 )
 from mhl_suite.discovery import is_ascmhl_v2
-from mhl_suite.osutils import normalization_variant_on_disk
+from mhl_suite.osutils import not_found_message
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, render_verify_lines
@@ -70,12 +71,7 @@ def classic_manifest_path(value: str) -> str:
     swallows parse errors and answers False.
     """
     if not os.path.exists(value):
-        msg = f"'{value}' not found"
-        variant = normalization_variant_on_disk(value)
-        if variant is not None:
-            shown = variant if os.path.isabs(value) else os.path.relpath(variant)
-            msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {shown}"
-        raise argparse.ArgumentTypeError(msg)
+        raise argparse.ArgumentTypeError(not_found_message(value))
     if os.path.isdir(value):
         if os.path.basename(os.path.normpath(value)) == "ascmhl":
             raise argparse.ArgumentTypeError(f"'{value}' is an ASC MHL history\n  {_USE_MHLVER}")
@@ -149,27 +145,17 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
     """
 
     def write(report: TransferReport, resolved: ResolvedRoot) -> int:
-        tags = {fmt: ALGORITHMS[fmt].classic_tag for fmt in resolved.formats}
-        for fmt, tag in tags.items():
-            if tag is None:
+        representable = {fmt for fmt in resolved.formats if ALGORITHMS[fmt].classic_representable}
+        for fmt in resolved.formats:
+            if fmt not in representable:
                 sys.stderr.write(f"[WARNING] {fmt} digests cannot be recorded in a classic MHL; ignored\n")
-        tags = {fmt: tag for fmt, tag in tags.items() if tag is not None}
-        if not tags:
+        if not representable:
             sys.stderr.write(
                 "Error: the report carries no checksum a classic MHL can record (md5, sha1, xxh64)\n"
                 "  advanced-mhl refactor can record xxh3, xxh128 and c4 in an ASC MHL.\n"
             )
             sys.exit(2)  # the same report for every destination: no point going on
-        records = [
-            SealRecord(
-                f.rel_path,
-                f.stat,
-                {tag: f.digests[fmt] for fmt, tag in tags.items()},
-                report.hashdate,
-                last_modified=f.modified,
-            )
-            for f in resolved.files
-        ]
+        records = [replace(f, entries=[e for e in f.entries if e.fmt in representable]) for f in resolved.files]
         log = provenance(report, resolved)  # disclosed in <log>, next to the seal context
         try:
             seal_classic_records(resolved.root, records, log=log, verbose=verbose, output_dir=output_dir)

@@ -19,16 +19,24 @@ import pytest
 
 from mhl_suite import hashing as core_hashing
 from mhl_suite.algorithms import ALGORITHMS, get_hash
-from mhl_suite.classic_seal import _hash_files as seal_hash_files
+from mhl_suite.record import compute_entries
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+def seal_hash_files(paths, sizes, algorithms):
+    """
+    The seal engines' shared hash step, read as (digests, hashdate) per file.
+    """
+    for entries in compute_entries(paths, sizes, [algorithms] * len(paths)):
+        yield [e.digest for e in entries], entries[0].hashdate
+
+
 class TestAdaptiveHashing:
     """
     Behaviour of run_hash_jobs / _probe_read_bw / _hash_batch, driven through
-    seal's _hash_files job shape.
+    the seal engines' job shape (record.compute_entries).
 
     The disk/hash measurements are mocked so the tests are deterministic on any
     machine - including the all-important guarantee that concurrency never

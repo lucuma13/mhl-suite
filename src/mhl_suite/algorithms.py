@@ -18,7 +18,9 @@ parsers build on it.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, cast
 
 import xxhash
@@ -120,6 +122,22 @@ class Algorithm:
         if not self.classic_representable:
             return None
         return self._classic_tag or self.name
+
+    @cached_property
+    def digest_length(self) -> int:
+        """
+        The character count of every digest this algorithm renders (hex digits,
+        or the 90 of a C4 ID).
+        """
+        return len(self.factory().hexdigest())
+
+    def well_formed(self, digest: str) -> bool:
+        """True when `digest` has the shape of one of this algorithm's digests (length and alphabet)."""
+        if len(digest) != self.digest_length:
+            return False
+        if self.hex_encoded:
+            return all(c in "0123456789abcdefABCDEF" for c in digest)
+        return digest.startswith("c4")
 
 
 ALGORITHMS: dict[str, Algorithm] = {
@@ -351,32 +369,36 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
 ASC_FORMATS: dict[str, Algorithm] = {a.name: a for a in ALGORITHMS.values() if a.asc_representable}
 ASC_NAMES = tuple(a.name for a in sorted(ASC_FORMATS.values(), key=lambda a: a.rank))  # in rank order, for help/errors
 
-# CLI input spellings accepted for an ASC MHL format besides its own name.
+# Spellings accepted for an ASC MHL format besides its own name - CLI input and
+# the checksum labels offload tools print (ShotPut "xxHash64", OffShoot
+# "XXH64BE", "XXHash3-64", "SHA-1" ...). The bare "xxhash" is deliberately
+# absent: classic MHL used it for 32- and 64-bit values alike.
 _ASC_INPUT_ALIASES: dict[str, str] = {
     "xxhash64": "xxh64",
     "xxhash64be": "xxh64",
     "xxh64be": "xxh64",
     "xxhash3": "xxh3",
-    "xxh3_64": "xxh3",
-    "xxh3-64": "xxh3",
+    "xxhash364": "xxh3",
+    "xxh364": "xxh3",
     "xxhash128": "xxh128",
-    "xxh3_128": "xxh128",
-    "xxh3-128": "xxh128",
-    "xxhash3_128": "xxh128",
-    "sha-1": "sha1",
+    "xxhash3128": "xxh128",
+    "xxh3128": "xxh128",
     "c4id": "c4",
 }
+
+_NON_ALNUM = re.compile(r"[^a-z0-9]")
 
 
 def asc_canonical_name(name: str) -> "str | None":
     """
-    The ASC MHL format name for a CLI spelling or None when it names nothing an
-    ASC MHL can record.
+    The ASC MHL format name for a spelling - a CLI argument or a tool's checksum
+    label, compared case- and punctuation-insensitively - or None when it names
+    nothing an ASC MHL can record.
     """
-    lowered = name.lower()
-    if lowered in ASC_FORMATS:
-        return lowered
-    return _ASC_INPUT_ALIASES.get(lowered)
+    key = _NON_ALNUM.sub("", name.lower())
+    if key in ASC_FORMATS:
+        return key
+    return _ASC_INPUT_ALIASES.get(key)
 
 
 def asc_check(hash_format: str, expected: str) -> "HashCheck | None":

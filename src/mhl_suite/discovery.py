@@ -32,13 +32,13 @@ from typing import TYPE_CHECKING
 
 from lxml import etree
 
-from mhl_suite import ascmhl_history, classic_verify, xsd_check
+from mhl_suite import ascmhl_history, classic_verify, xmlutil, xsd_check
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.ascmhl_generate import AscmhlGenerateError, generate_ascmhl
-from mhl_suite.ascmhl_history import History, HistoryError, verify_ascmhl
+from mhl_suite.ascmhl_history import HistoryError, verify_ascmhl
 from mhl_suite.classic_verify import verify_classic
 from mhl_suite.report import ManifestResult
-from mhl_suite.verify import VerifyReport, render_generate_lines, render_verify_lines
+from mhl_suite.verify import VerifyReport, render_verify_lines
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -58,12 +58,12 @@ def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
     MHL.
 
     Reads only the root start-tag (iterparse, stopping at the first element)
-    and applies xsd_check.is_asc_root. Any parse/read error yields False
+    and applies xmlutil.is_asc_root. Any parse/read error yields False
     (treat as not-v2); the malformedness surfaces later where the file is
     actually verified.
     """
     try:
-        return xsd_check.is_asc_root(xsd_check.root_element(mhl_file))
+        return xmlutil.is_asc_root(xmlutil.root_element(mhl_file))
     except (etree.XMLSyntaxError, OSError):
         return False
 
@@ -106,32 +106,34 @@ class ClassicManifest:
 
 
 @dataclass(eq=False)
-class AscmhlHistory:
-    """An ASC MHL History (the ascmhl/ folder with its chain and generation manifests); loads itself once, lazily."""
+class _HistoryItem:
+    """
+    What the two History-backed items share: a lazily loaded, cached History
+    (`load` is the subclass's loader) and the progress weight derived from it.
+    """
 
-    root: Path  # the media directory the manifests describe (parent of ascmhl/)
-    manifests: list[Path]  # generation files, sorted (latest last)
-    _history: "History | None" = field(default=None, repr=False)
-    _load_failed: bool = field(default=False, repr=False)
+    root: Path  # the media directory the manifest(s) describe
+    _history: "History | None" = field(default=None, repr=False, init=False)
+    _load_failed: bool = field(default=False, repr=False, init=False)
 
-    @property
-    def latest(self) -> Path:
-        """The latest generation manifest (used as the item's representative file)."""
-        return self.manifests[-1]
+    def _load(self) -> "History":
+        raise NotImplementedError
 
-    @property
-    def label(self) -> str:
-        return str(self.root)
+    def load(self) -> "History":
+        """The History, cached; raises HistoryError / OSError (and lxml's XMLSyntaxError from a History folder)."""
+        if self._history is None:
+            self._history = self._load()
+        return self._history
 
     def try_history(self) -> "History | None":
         """
-        The loaded history, cached; None when loading fails (broken chain,
-        malformed XML, …) - the verify pass reloads then and reports the real
-        error with its pinned code.
+        The loaded History, or None when loading fails (broken chain, malformed
+        XML, …) - the verify pass reloads then and reports the real error with
+        its pinned code.
         """
         if self._history is None and not self._load_failed:
             try:
-                self._history = ascmhl_history.load_history(self.root)
+                self.load()
             except (ascmhl_history.HistoryError, etree.XMLSyntaxError, OSError):
                 self._load_failed = True
         return self._history
@@ -145,7 +147,29 @@ class AscmhlHistory:
 
 
 @dataclass(eq=False)
-class StandaloneManifest:
+class AscmhlHistory(_HistoryItem):
+    """
+    An ASC MHL History (the ascmhl/ folder with its chain and generation
+    manifests); loads itself once, lazily.
+    """
+
+    manifests: list[Path] = field(default_factory=list)  # generation files, sorted (latest last)
+
+    @property
+    def latest(self) -> Path:
+        """The latest generation manifest (used as the item's representative file)."""
+        return self.manifests[-1]
+
+    @property
+    def label(self) -> str:
+        return str(self.root)
+
+    def _load(self) -> "History":
+        return ascmhl_history.load_history(self.root)
+
+
+@dataclass(eq=False)
+class StandaloneManifest(_HistoryItem):
     """
     A standalone ASC MHL manifest - a flattened packing list (spec 5.6.7) or a
     manifest created in place without a History - paired with the media
@@ -153,35 +177,14 @@ class StandaloneManifest:
     """
 
     path: Path  # the manifest
-    root: Path  # the media directory it describes
-    _history: "History | None" = field(default=None, repr=False)
-    _load_failed: bool = field(default=False, repr=False)
 
     @property
     def label(self) -> str:
         return self.path.name
 
-    def load(self) -> "History":
-        """The manifest as a one-generation History, cached; raises HistoryError / OSError."""
-        if self._history is None:
-            self._history = ascmhl_history.load_manifest(self.path, self.root)
-        return self._history
-
-    def try_history(self) -> "History | None":
-        """The loaded History, or None when loading fails (the verify pass reloads and reports)."""
-        if self._history is None and not self._load_failed:
-            try:
-                self.load()
-            except (ascmhl_history.HistoryError, OSError):
-                self._load_failed = True
-        return self._history
-
-    def weight(self, size_only: bool) -> int:
-        """Progress-bar weight: the recorded bytes of every verifiable file, or 1 under size-only."""
-        if size_only:
-            return 1
-        history = self.try_history()
-        return ascmhl_history.history_byte_total(history) if history is not None else 0
+    def _load(self) -> "History":
+        """The manifest as a one-generation History."""
+        return ascmhl_history.load_manifest(self.path, self.root)
 
 
 DiscoveredItem = ClassicManifest | AscmhlHistory | StandaloneManifest
@@ -488,14 +491,9 @@ def _verify_standalone_item(
         _emit(emit, _ASCMHL_SCHEMA_RESULTS, code, item.label, "\n".join(lines))
         return code, None
 
-    try:
-        history = item.load()
-    except HistoryError as err:
-        report = VerifyReport(code=err.code, notices=[str(err)])
-    except OSError as exc:
-        report = VerifyReport(code=ExitCode.ERROR, notices=[f"'{item.path}' cannot be read: {exc.strerror or exc}"])
-    else:
-        report = verify_ascmhl(item.root, size_only=size_only, on_progress=on_bytes, history=history)
+    report = verify_ascmhl(
+        item.root, size_only=size_only, on_progress=on_bytes, history=item.try_history(), manifest=item.path
+    )
     lines = render_verify_lines(report, verbose)
     _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, "\n".join(lines))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
@@ -549,8 +547,8 @@ def _verify_and_append(
     5.3.2). Returns the report and its rendered lines.
 
     A generation that cannot be written (a locked or read-only volume) must not
-    pass silently as if it were recorded: the failure is surfaced and an
-    otherwise-clean code escalates to ERROR, pointing at --read-only, the mode
+    pass silently as if it were recorded: the engine escalates an otherwise
+    clean code to ERROR, and the notice here points at --read-only, the mode
     that makes the no-write behaviour explicit.
     """
     try:
@@ -569,9 +567,4 @@ def _verify_and_append(
             "[ERROR] verification results could not be recorded in a new generation "
             "(spec 5.6.4); use --read-only to verify without writing"
         )
-        if report.code == ExitCode.OK:
-            report.code = ExitCode.ERROR
-    lines = render_generate_lines(report, verbose)
-    if verbose:
-        lines.extend(f"Created new generation: {m}" for m in result.manifests_written)
-    return report, lines
+    return report, result.lines(verbose)
