@@ -110,6 +110,9 @@ Verification tools split into two camps over this: some compare manifest paths t
 * Sealing records names verbatim. The exact bytes the filesystem reports land in the manifest. Since recorded bytes are only as meaningful as the filesystem that reported them, we also include seal-context on the manifest (OS, kernel, filesystem, driver).
 * Sealing refuses ambiguous sources. If two names in the tree are Unicode-equivalent, the seal aborts before any hashing and names both byte forms. Such trees would silently merge, overwrite, or lose one file's data on the first copy to a normalisation-insensitive volume, and no manifest could tell the resulting entries apart – refusing early, while the source media is still in hand, is the only moment this is fixable.
 * Verifying matches bytes first, equivalence second. A name whose normalisation form drifted still verifies via Unicode equivalence – but only when the match cannot guess wrong. If equivalent forms coexist on disk or in the manifest, no fallback is attempted and the discrepancy is reported as plain missing/unknown findings.
+#### 🔄 Update check
+
+The tools check PyPI once a day for a newer release and print an upgrade hint. The check runs in the background and cannot slow down or break a run, but if you prefer to disable it set `MHL_SUITE_NO_UPDATE_CHECK=1` (or the generic `NO_UPDATE_CHECK=1`) in your environment.
 
 ### 📊 Performance
 
