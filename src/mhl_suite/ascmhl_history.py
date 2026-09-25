@@ -48,7 +48,8 @@ from mhl_suite import hashing
 from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
-from mhl_suite.osutils import resolve_on_disk, scan_directory, unreadable_message
+from mhl_suite.errors import MhlError
+from mhl_suite.osutils import resolve_on_disk, unreadable_message, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import (
@@ -101,38 +102,38 @@ def scope_path(prefix: str, rel: str) -> str:
 # -----------------------------------------------------------------------------
 
 
-class HistoryError(Exception):
+class HistoryError(MhlError):
     """A structural problem with the ASC MHL history itself; `code` is the pinned 3x exit code."""
 
-    code: ExitCode = ExitCode.ERROR
+    code = ExitCode.ERROR
 
 
 class NoHistoryError(HistoryError):
     code = ExitCode.NO_HISTORY
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{path}' has no ASC MHL history")
+        super().__init__("has no ASC MHL history", subject=path)
 
 
 class NoChainError(HistoryError):
     code = ExitCode.NO_CHAIN
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{Path(path).parent}' has no chain file")
+        super().__init__("has no chain file", subject=Path(path).parent)
 
 
 class ModifiedManifestError(HistoryError):
     code = ExitCode.MODIFIED_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{path}' was modified after the chain recorded it")
+        super().__init__("was modified after the chain recorded it", subject=path)
 
 
 class MissingManifestError(HistoryError):
     code = ExitCode.MISSING_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{path}' is recorded in the chain but missing")
+        super().__init__("is recorded in the chain but missing", subject=path)
 
 
 class NotAscManifestError(HistoryError):
@@ -140,7 +141,7 @@ class NotAscManifestError(HistoryError):
     root, or a classic MHL)."""
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{path}' is not an ASC MHL manifest")
+        super().__init__("is not an ASC MHL manifest", subject=path)
 
 
 class MalformedHistoryError(HistoryError):
@@ -149,14 +150,15 @@ class MalformedHistoryError(HistoryError):
     code = ExitCode.MALFORMED_XML
 
     def __init__(self, path: "str | Path", reason: str) -> None:
-        super().__init__(f"'{path}' is not well-formed XML: {reason}")
+        super().__init__(f"is not well-formed XML: {reason}", subject=path)
+        self.reason = reason
 
 
 class UnchainedManifestError(HistoryError):
     code = ExitCode.UNCHAINED_MANIFEST
 
     def __init__(self, path: "str | Path") -> None:
-        super().__init__(f"'{path}' is not recorded in the chain")
+        super().__init__("is not recorded in the chain", subject=path)
 
 
 # -----------------------------------------------------------------------------
@@ -636,9 +638,8 @@ def scan_disk_files(
     """
     Yield (rel, abs_path, lstat) for every non-ignored file under `root` - the
     media-directory-relative posix path, the real on-disk absolute path, and the
-    entry's stat - post-order, each directory's subtree ahead of that
-    directory's own files, names ordered by mhl_suite.sorting. Ignore patterns
-    see directories with a trailing slash, as gitignore matching expects.
+    entry's stat. Ignore patterns see directories with a trailing slash, as
+    gitignore matching expects.
 
     `on_skip`, if given, is called as on_skip(rel, reason, is_warning) for
     everything the walk passes over: an unreadable directory ('.' for the root
@@ -647,26 +648,12 @@ def scan_disk_files(
     must be able to surface it.
     """
 
-    def walk(dir_path: str, rel_prefix: str) -> "Iterator[tuple[str, str, os.stat_result]]":
-        def report(path: str, reason: str, is_warning: bool) -> None:
-            if on_skip is None:
-                return
-            if is_warning:  # the directory itself
-                on_skip(rel_prefix.rstrip("/") or ".", reason, True)
-            else:
-                on_skip(f"{rel_prefix}{os.path.basename(path)}", reason, False)
+    def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
+        return ignore.match_file(rel + "/" if is_dir else rel)
 
-        subdirs, files = scan_directory(dir_path, report)
-        for entry, _stat in sorted(subdirs, key=lambda e: sort_key(e[0].name)):
-            rel = f"{rel_prefix}{entry.name}"
-            if not ignore.match_file(rel + "/"):
-                yield from walk(entry.path, rel + "/")
-        for entry, stat_result in sorted(files, key=lambda e: sort_key(e[0].name)):
-            rel = f"{rel_prefix}{entry.name}"
-            if not ignore.match_file(rel):
-                yield rel, entry.path, stat_result
-
-    yield from walk(str(root), "")
+    tree = walk_tree(os.fspath(root), skip=skip, on_skip=on_skip)
+    for abs_path, rel, stat_result in tree.ordered_files():
+        yield rel, abs_path, stat_result
 
 
 class _DiskScan:

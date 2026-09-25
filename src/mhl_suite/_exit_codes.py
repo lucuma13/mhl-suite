@@ -16,8 +16,8 @@ class ExitCode(IntEnum):
 
     # --- success / catch-all -------------------------------------------------
     OK = 0
-    # The named thing is broken, or the tool failed on it.
     ERROR = 1
+    USAGE = 2
 
     # --- 1x: file content disagrees with the manifest ------------------------
     MISSING = 10  # PINNED (ascmhl CompletenessCheckFailedException): referenced files absent

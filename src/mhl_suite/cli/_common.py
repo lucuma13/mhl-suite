@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
+from mhl_suite.errors import MhlError
 from mhl_suite.osutils import to_terminal_sep
-from mhl_suite.refactor import ReportError, ResolvedRoot, TransferReport, load_job, resolve_root
-from mhl_suite.verify import VERIFY_ALL
+from mhl_suite.refactor import ResolvedRoot, TransferReport, load_job, resolve_root
+from mhl_suite.verify import VERIFY_ALL, OnLine
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -116,14 +117,13 @@ def add_schema_check_parser(
     xsd_p.set_defaults(func=lambda a: run(a.path))
 
 
-def fail(error: "Exception | str", code: int = 2) -> int:
+def fail(error: "Exception | str", code: ExitCode = ExitCode.USAGE) -> int:
     """
-    Present an engine error the suite's one way - `Error: <message>` on stderr -
-    and return the exit code: the error's own `code` when it carries one, else
-    `code`. The caller exits with it.
+    Present an engine error and return the exit code to end with: the error's
+    own for an MhlError, else `code`. The caller exits with it.
     """
     sys.stderr.write(f"Error: {error}\n")
-    return int(getattr(error, "code", code))
+    return int(error.code) if isinstance(error, MhlError) else int(code)
 
 
 def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callable[[str], bool]]]") -> None:
@@ -203,6 +203,14 @@ def print_lines(lines: "Iterable[str]") -> None:
         print(to_terminal_sep(line))
 
 
+def line_sink(verbose: bool) -> "OnLine | None":
+    """
+    Where an engine that streams sends each entry's line as it happens: stdout
+    under -v, else None.
+    """
+    return (lambda line: print_lines([line])) if verbose else None
+
+
 # -----------------------------------------------------------------------------
 # refactor
 # -----------------------------------------------------------------------------
@@ -261,7 +269,7 @@ def load_report_roots(report_paths: "list[str]") -> "tuple[TransferReport, list[
     """
     try:
         report = load_job(report_paths)
-    except ReportError as e:
+    except MhlError as e:
         sys.exit(fail(e))
     for label in report.unsupported_labels:
         sys.stderr.write(f"[WARNING] {label} digests cannot be recorded in an MHL; ignored\n")
@@ -287,7 +295,7 @@ def resolve_report_root(report: TransferReport, root: str, verbose: bool) -> "Re
     """
     try:
         resolved = resolve_root(report, root)
-    except ReportError as e:
+    except MhlError as e:
         sys.exit(fail(e))
     if verbose:
         for rel in resolved.directories:

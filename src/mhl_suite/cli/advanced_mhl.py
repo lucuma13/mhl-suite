@@ -31,7 +31,6 @@ from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_canonical_name
 from mhl_suite.ascmhl_generate import (
     DEFAULT_ALGORITHM,
-    AscmhlGenerateError,
     GenerateOptions,
     generate_ascmhl,
     initiate_from_records,
@@ -46,6 +45,7 @@ from mhl_suite.cli._common import (
     dispatch_bare_argument,
     fail,
     hint_algorithm_flag,
+    line_sink,
     parse_algorithm_list,
     parse_and_run,
     parse_selection,
@@ -54,6 +54,7 @@ from mhl_suite.cli._common import (
     run_refactor,
 )
 from mhl_suite.discovery import AscmhlHistory, classify
+from mhl_suite.errors import MhlError
 from mhl_suite.osutils import not_found_message, unreadable_message
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
@@ -87,14 +88,12 @@ def combine_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
     return tuple(dict.fromkeys(name for group in parsed for name in group))
 
 
-def history_path(value: str) -> str:
+def history_path(value: str, wants: str = "an ASC MHL manifest") -> str:
     """
     argparse type= for the `path` of generate/check/diff/flatten: the media
     directory carrying the history - given directly, or by any of its generation
-    files (`.../ascmhl/NNNN_*.mhl` resolves to `...`, as mhlver does; which
-    generation is named makes no difference). A file that is not a generation of
-    an ASC MHL history, or a path that does not exist, is a usage error. A
-    directory is left to the engine (30 when it carries no history).
+    files. A directory is left to the engine (30 when it carries no history).
+    `wants` names what the verb takes, the one thing generate words differently.
     """
     if not os.path.exists(value):
         raise argparse.ArgumentTypeError(not_found_message(value))
@@ -114,7 +113,15 @@ def history_path(value: str) -> str:
                 "\n  Use: advanced-mhl check <root_directory> --manifest <file>"
             )
         raise argparse.ArgumentTypeError(f"'{value}' is not an ASC MHL manifest\n  Use: simple-mhl verify <file>")
-    raise argparse.ArgumentTypeError(f"'{value}' is not an ASC MHL manifest")
+    raise argparse.ArgumentTypeError(f"'{value}' is not {wants}")
+
+
+def generate_path(value: str) -> str:
+    """
+    argparse type= for `generate`'s path: history_path, except that generate
+    seals a directory, so a file that is no manifest is reported as one.
+    """
+    return history_path(value, wants="a directory")
 
 
 def gather_ignore_patterns(patterns: "list[str] | None", spec_file: "str | None") -> tuple[str, ...]:
@@ -157,8 +164,8 @@ def generate(
     """Generate a new generation: initiate or append one per history level."""
     options = GenerateOptions(algorithms=algorithms, directory_hashes=directory_hashes, ignore_patterns=patterns)
     try:
-        result = generate_ascmhl(path, options)
-    except (AscmhlGenerateError, HistoryError) as e:
+        result = generate_ascmhl(path, options, on_line=line_sink(verbose))
+    except MhlError as e:
         sys.exit(fail(e))
     print_lines(result.lines(verbose))
     sys.exit(int(result.generate_code))
@@ -222,7 +229,7 @@ def rename(old: str, new: str, verbose: bool) -> None:
     """
     try:
         manifest, report = rename_ascmhl(old, new)
-    except (AscmhlGenerateError, HistoryError) as e:
+    except MhlError as e:
         sys.exit(fail(e))
     _print_report(report, verbose)
     if verbose and manifest is not None:
@@ -234,7 +241,7 @@ def flatten(path: str, destination: str, verbose: bool) -> None:
     """Consolidate a history into a packing list plus collection entry."""
     try:
         packinglist, collection = flatten_ascmhl(path, destination)
-    except (AscmhlGenerateError, HistoryError) as e:
+    except MhlError as e:
         sys.exit(fail(e))
     print(f"Created packing list: {packinglist}")
     if verbose:
@@ -266,11 +273,11 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
                 directories=resolved.directories,
                 directory_hashes=directory_hashes,
                 comment=provenance(report, resolved, creation_date=True, **derived),
+                on_line=line_sink(verbose),
             )
-        except AscmhlGenerateError as e:
+        except MhlError as e:
             return fail(e)
         if verbose:
-            print_lines(f"[NEW] {f.path}" for f in resolved.files)
             print(f"Created new generation: {manifest}")
         return 0
 
@@ -303,7 +310,7 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
         "--no-directory-hashes",
         dest="directory_hashes",
         action="store_false",
-        help="skip directory (content/structure) hashes",
+        help="skip directory hashes",
     )
     parser.add_argument(
         "-i",
@@ -311,7 +318,7 @@ def _add_generate_options(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="PATTERN",
-        help="ignore pattern (gitignore syntax, may be repeated); the recorded list only grows",
+        help="ignore pattern (gitignore syntax)",
     )
     parser.add_argument(
         "--ignore-spec",
@@ -332,7 +339,7 @@ def _main() -> None:
         "generate", help="verify data and write a new ASC MHL history generation", parents=[global_opts]
     )
     generate_p.add_argument(
-        "path", type=history_path, help="directory to generate a generation for, or a generation .mhl"
+        "path", type=generate_path, help="directory to generate a generation for, or a generation .mhl"
     )
     _add_generate_options(generate_p)
     generate_p.set_defaults(
@@ -409,7 +416,7 @@ def _main() -> None:
         "--no-directory-hashes",
         dest="directory_hashes",
         action="store_false",
-        help="skip directory (content/structure) hashes",
+        help="skip directory hashes",
     )
     refactor_p.set_defaults(func=lambda a: refactor(a.report, a.directory_hashes, a.verbose))
 

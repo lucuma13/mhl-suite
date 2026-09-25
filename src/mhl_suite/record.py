@@ -17,16 +17,31 @@ read once for all its formats through the adaptive controller, with the instant
 its pass completed stamped as the entries' hashdate.
 """
 
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from mhl_suite import hashing
 from mhl_suite.algorithms import ALGORITHMS
-from mhl_suite.xmlutil import iso_timestamp
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
+
+
+def iso_timestamp(moment: datetime) -> str:
+    """ISO-8601 in local time with a ±HH:MM offset, e.g. 2026-07-16T11:45:00+01:00."""
+    return moment.astimezone().isoformat(timespec="seconds")
+
+
+def file_dates(stat_result: os.stat_result) -> "tuple[str | None, str]":
+    """
+    (creation date, or None where the platform has no birth time; last
+    modification date) as manifest text.
+    """
+    birthtime = getattr(stat_result, "st_birthtime", None)
+    created = iso_timestamp(datetime.fromtimestamp(birthtime, UTC)) if birthtime is not None else None
+    return created, iso_timestamp(datetime.fromtimestamp(stat_result.st_mtime, UTC))
 
 
 @dataclass(frozen=True)

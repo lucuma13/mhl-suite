@@ -15,6 +15,7 @@ import pytest
 
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import osutils
+from mhl_suite.sorting import sort_key
 
 from .helpers import _sensitive_fs
 
@@ -238,6 +239,109 @@ class TestScanDirectory:
     def test_without_a_callback_skips_are_silent(self, tmp_path, monkeypatch):
         monkeypatch.setattr(os, "scandir", lambda d: (_ for _ in ()).throw(PermissionError(13, "denied", d)))
         assert osutils.scan_directory(str(tmp_path)) == ([], [])
+
+
+class TestWalkTree:
+    """
+    The one traversal the three walkers share: what it prunes, where it stops,
+    how it reports, and that its ordered view is the suite's sort order.
+    """
+
+    @staticmethod
+    def _tree(tmp_path):
+        for rel in ("b.mov", "Alpha/a2.mov", "Alpha/a10.mov", "Alpha/sub/deep.mov", "beta/x.mov", ".hidden/h.mov"):
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_bytes(b"x")
+        (tmp_path / "empty").mkdir()
+
+    def test_collects_files_and_directories_with_stats(self, tmp_path):
+        self._tree(tmp_path)
+        tree = osutils.walk_tree(str(tmp_path), skip=lambda *_: False)
+        assert tree.rel == ""
+        assert tree.stat is not None
+        by_rel = {node.rel: node for node in tree.walk()}
+        assert set(by_rel) == {"", "Alpha", "Alpha/sub", "beta", ".hidden", "empty"}
+        assert (by_rel["empty"].files, by_rel["empty"].subdirs) == ([], [])
+        assert [(rel, st.st_size) for _abs, rel, st in by_rel["Alpha/sub"].files] == [("Alpha/sub/deep.mov", 1)]
+        assert by_rel["Alpha"].stat is not None
+
+    def test_skip_sees_rel_and_kind_and_prunes_directories(self, tmp_path):
+        self._tree(tmp_path)
+        asked = []
+
+        def skip(abs_path, rel, is_dir):
+            asked.append((rel, is_dir))
+            return rel == "Alpha" or rel.endswith("b.mov")
+
+        tree = osutils.walk_tree(str(tmp_path), skip=skip)
+        rels = {rel for _abs, rel, _st in tree.ordered_files()}
+        assert rels == {"beta/x.mov", ".hidden/h.mov"}
+        assert {("Alpha", True), ("b.mov", False)} <= set(asked)
+        assert not any(rel.startswith("Alpha/") for rel, _ in asked), "a skipped directory is not entered"
+
+    def test_stop_at_returns_the_node_unentered(self, tmp_path):
+        self._tree(tmp_path)
+        tree = osutils.walk_tree(str(tmp_path), skip=lambda *_: False, stop_at={str(tmp_path / "Alpha")})
+        alpha = next(node for node in tree.walk() if node.rel == "Alpha")
+        assert alpha.stopped
+        assert (alpha.files, alpha.subdirs) == ([], [])
+        assert "Alpha/a2.mov" not in {rel for _abs, rel, _st in tree.ordered_files()}
+
+    def test_ordered_files_is_the_sort_key_order(self, tmp_path):
+        self._tree(tmp_path)
+        tree = osutils.walk_tree(str(tmp_path), skip=lambda *_: False)
+        rels = [rel for _abs, rel, _st in tree.ordered_files()]
+        assert rels == sorted(rels, key=sort_key)
+        assert rels[:3] == [".hidden/h.mov", "Alpha/sub/deep.mov", "Alpha/a2.mov"], "subtree ahead of own files"
+
+    def test_reports_relative_paths_and_dot_for_an_unreadable_root(self, tmp_path, monkeypatch):
+        self._tree(tmp_path)
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if path.endswith("beta"):
+                raise PermissionError(13, "Permission denied", path)
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+        skips = []
+        osutils.walk_tree(str(tmp_path), skip=lambda *_: False, on_skip=lambda *args: skips.append(args))
+        assert skips == [("beta", "Permission denied", True)]
+
+        monkeypatch.setattr(os, "scandir", lambda p: (_ for _ in ()).throw(PermissionError(13, "denied", p)))
+        skips.clear()
+        osutils.walk_tree(str(tmp_path), skip=lambda *_: False, on_skip=lambda *args: skips.append(args))
+        assert skips == [(".", "denied", True)]
+
+    def test_is_iterative(self, tmp_path, monkeypatch):
+        """
+        A chain deeper than Python's recursion limit (simulated: real paths that
+        long exceed the OS limit) walks without a RecursionError.
+        """
+        depth = sys.getrecursionlimit() + 200
+        real_stat = os.stat(tmp_path)
+
+        class _Entry:
+            def __init__(self, parent, name):
+                self.name, self.path = name, os.path.join(parent, name)
+
+            def is_dir(self, follow_symlinks=True):
+                return self.name.startswith("d")
+
+            def is_file(self, follow_symlinks=True):
+                return not self.is_dir()
+
+            def stat(self, follow_symlinks=True):
+                return real_stat
+
+        def scandir(path):
+            level = path.count(os.sep) - str(tmp_path).count(os.sep)
+            return [_Entry(path, f"d{level}")] if level < depth else [_Entry(path, "leaf.mov")]
+
+        monkeypatch.setattr(os, "scandir", scandir)
+        tree = osutils.walk_tree(str(tmp_path), skip=lambda *_: False)
+        assert sum(1 for _ in tree.walk()) == depth + 1
+        assert next(rel for _abs, rel, _st in tree.ordered_files()).endswith("leaf.mov")
 
 
 class TestResolveOnDisk:

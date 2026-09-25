@@ -3,43 +3,63 @@ Classic MHL seal engine.
 
 Walks a directory, hashes every non-excluded file (read-once across all
 requested formats, concurrency auto-tuned by mhl_suite.hashing), and streams a
-classic MHL manifest to disk as digests arrive - the manifest is never built
-as an in-memory DOM, so a 100k-file shoot costs one <hash> element of memory.
+classic MHL manifest to disk as digests arrive - the manifest is never built as
+an in-memory DOM, so a 100k-file shoot costs one <hash> element of memory.
 
 Argument and filesystem problems raise SealError for the CLI to render and map
-to an exit code; this module never calls sys.exit. Verbose per-file [OK]/[SKIP]
-lines are still printed here (seal is the interactive command's body), but all
-failures travel as exceptions.
+to an exit code; this module never prints and never exits. A seal returns a
+SealResult (the manifest, its records, what the walk passed over) and streams
+its per-entry lines through the caller's `on_line` sink as they happen.
 """
 
 import os
-import sys
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from lxml import etree
 
 from mhl_suite import __version__
 from mhl_suite.algorithms import CLASSIC_NAMES, NULL_TAG, classic_seal_algorithm, classic_seal_tag
+from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
     colliding_identity_groups,
     current_username,
     friendly_hostname,
-    not_found_message,
+    normalization_hint,
     relative_posix,
     seal_context,
     walk_tree,
 )
-from mhl_suite.record import HashEntry, MediaRecord, compute_entries
+from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
-from mhl_suite.xmlutil import file_dates, iso_timestamp, serialize
+from mhl_suite.xmlutil import serialize
+
+if TYPE_CHECKING:
+    from mhl_suite.verify import OnLine
 
 
-class SealError(Exception):
-    """A seal cannot proceed (bad arguments, unusable target, empty files). The message is CLI-ready stderr text."""
+class SealError(MhlError):
+    """A seal cannot proceed (bad arguments, unusable target, empty files); exits 2 like any usage error."""
+
+
+@dataclass
+class SealResult:
+    """
+    The outcome of one seal: the manifest written, the records it holds and what
+    the walk passed over.
+    """
+
+    manifest_path: str
+    records: "list[MediaRecord]" = field(default_factory=list)
+    skipped: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, reason), sorted
+    unreadable: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, os error), sorted
+
+    def warnings(self) -> list[str]:
+        """The stderr lines shown regardless of verbosity: one per directory the walk could not scan."""
+        return [f"[WARNING] skipped: {rel} ({reason})" for rel, reason in self.unreadable]
 
 
 # -----------------------------------------------------------------------------
@@ -77,13 +97,16 @@ def _iter_files_for_seal(
         if on_skip is not None:
             on_skip(path, f"unreadable: {reason}" if is_warning else reason, is_warning)
 
+    def _report_rel(rel: str, reason: str, is_warning: bool) -> None:
+        _report(os.path.normpath(os.path.join(root, rel)), reason, is_warning)
+
     def _skip(abs_path: str, _rel: str, _is_dir: bool) -> bool:
         if is_os_junk(os.path.basename(abs_path)):
             _report(abs_path, "OS metadata", False)
             return True
         return abs_path == mhl_path  # never hash the manifest being written
 
-    for node in walk_tree(root, skip=_skip, on_skip=_report).walk():
+    for node in walk_tree(root, skip=_skip, on_skip=_report_rel).walk():
         for abs_path, _rel, stat_result in node.files:
             yield abs_path, stat_result
 
@@ -111,9 +134,9 @@ def _resolve_seal_algorithms(algorithms: "list[str]") -> list[str]:
                 classic_seal_tag(algorithm)
             except KeyError:
                 choices = ", ".join([*CLASSIC_NAMES, NULL_TAG])
-                raise SealError(f"'{algorithm}' is not a supported algorithm (choose from {choices})") from None
+                raise SealError(f"is not a supported algorithm (choose from {choices})", subject=algorithm) from None
     if NULL_TAG in algorithms and any(a != NULL_TAG for a in algorithms):
-        raise SealError("'null' cannot be combined with other algorithms")
+        raise SealError("cannot be combined with other algorithms", subject=NULL_TAG)
     seen_tags: set[str] = set()
     resolved: list[str] = []
     for a in algorithms:
@@ -132,7 +155,9 @@ def _sealable_root(root: str) -> str:
     root = os.path.abspath(root)
     if os.path.isdir(root):
         return root
-    raise SealError(not_found_message(root) if not os.path.exists(root) else f"'{root}' is not a directory")
+    if not os.path.exists(root):
+        raise SealError("not found", subject=root, hint=normalization_hint(root))
+    raise SealError("is not a directory", subject=root)
 
 
 def _resolve_output_dir(root: str, output_dir: "str | None") -> str:
@@ -150,9 +175,9 @@ def _resolve_output_dir(root: str, output_dir: "str | None") -> str:
         return root
     output_dir = os.path.abspath(output_dir)
     if not os.path.isdir(output_dir):
-        raise SealError(f"'{output_dir}' is not a directory")
+        raise SealError("is not a directory", subject=output_dir)
     if root != output_dir and not root.startswith(output_dir + os.sep):
-        raise SealError(f"'{output_dir}' is not the sealed directory or one of its parents")
+        raise SealError("is not the sealed directory or one of its parents", subject=output_dir)
     return output_dir
 
 
@@ -165,19 +190,20 @@ def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str)
     unlinked.
     """
     lines: list[str] = []
+    hint = ""
     if groups := colliding_identity_groups([rel for rel, _ in entries]):
         for group in groups:
             lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
             lines.extend(f"    {rel}  ({rel.encode('utf-8')!r})" for rel in group)
-        lines.append("  Rename the files so no two names are equivalent, and retry.")
+        hint = "Rename the files so no two names are equivalent, and retry."
     elif empty := [rel for rel, size in entries if size == 0]:
         lines.extend(f"'{rel}' is empty and cannot be sealed" for rel in empty)
-        lines.append("  Remove or exclude any empty files and retry.")
+        hint = "Remove or exclude any empty files and retry."
     else:
         return
     os.close(fd)
     os.unlink(mhl_path)
-    raise SealError("\n".join(lines))
+    raise SealError("\n".join(lines), hint=hint)
 
 
 # -----------------------------------------------------------------------------
@@ -270,23 +296,28 @@ def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[
             mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}_{suffix}.mhl")
 
 
-def _write_manifest(fd: int, start_date: str, log: str, records: "Iterable[MediaRecord]", verbose: bool) -> None:
+def _write_manifest(
+    fd: int, start_date: str, log: str, records: "Iterable[MediaRecord]", on_line: "OnLine | None"
+) -> "list[MediaRecord]":
     """
-    Stream the manifest through the fd already held from the O_EXCL claim
-    (never re-opening by path, which would be another race window): header,
-    one <hash> element per record as it arrives, closing tag, then the real
-    completion instant patched over the header's fixed-width finishdate
-    placeholder.
+    Stream the manifest through the fd already held from the O_EXCL claim (never
+    re-opening by path, which would be another race window): header, one <hash>
+    element per record as it arrives closing tag, then the real completion
+    instant patched over the header's fixed-width finishdate placeholder.
+    Returns the records written, in order.
     """
+    written: list[MediaRecord] = []
     with os.fdopen(fd, "r+b") as fh:
         finishdate_at = _write_header(fh, start_date, log)
         for record in records:
             fh.write(serialize(_hash_element(record)))
-            if verbose:
-                print(f"[OK] {record.path}  {_shown_digests(record)}")
+            written.append(record)
+            if on_line is not None:
+                on_line(f"[OK] {record.path}  {_shown_digests(record)}")
         fh.write(b"</hashlist>\n")
         fh.seek(finishdate_at)
         fh.write(iso_timestamp(datetime.now(UTC)).encode("ascii"))
+    return written
 
 
 # -----------------------------------------------------------------------------
@@ -294,11 +325,14 @@ def _write_manifest(fd: int, start_date: str, log: str, records: "Iterable[Media
 # -----------------------------------------------------------------------------
 
 
-def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, output_dir: "str | None" = None) -> str:
+def seal_classic(
+    root: str, algorithms: "list[str]", output_dir: "str | None" = None, *, on_line: "OnLine | None" = None
+) -> SealResult:
     """
     Walk `root`, hash every non-excluded file, and write an MHL manifest.
-    Returns the manifest path; raises SealError (CLI-ready message) when the
-    seal cannot proceed.
+    Returns the SealResult (manifest path, records, what was skipped); raises
+    SealError (CLI-ready message) when the seal cannot proceed. `on_line`, if
+    given, receives each entry's line as it happens.
 
     `algorithms` is one or more hash-algorithm keys (see mhl_suite.algorithms).
     When more than one is given, every file is read once and all digests are
@@ -325,12 +359,6 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
         tree.
       * Concurrency is fully automatic (mhl_suite.hashing measures the storage
         and parallelises only when that's faster).
-
-    Output (print, not part of the result):
-      [OK] <path>  <algo>: <digest>             (verbose only, per hashed file)
-      [SKIP] <path> (<reason>)                  (verbose only, skipped entry)
-      [WARNING] skipped: <path> (<reason>)      (always, on stderr; dropped dir)
-      Created MHL: <path>                       (verbose only, on completion)
     """
     algorithms = _resolve_seal_algorithms(algorithms)
 
@@ -347,31 +375,23 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
 
     fd, mhl_path = _claim_manifest(output_dir, base_name, op_start)
 
-    # Buffered rather than printed as the walk hits them: the walk runs in
+    # Collected, not reported as the walk hits them: the walk runs in
     # filesystem order, so streaming these would report the same tree in a
-    # different order on every volume.
-    #
-    # Only what will actually be printed is kept. Warnings (one per unreadable
-    # directory) are bounded by the directory count and always shown. Per-entry
-    # skips are dropped unless -v asked for them, which matters on a card
-    # round-tripped through exFAT: an AppleDouble beside every file would
-    # otherwise buffer one string per file for output nobody requested.
-    skips: list[tuple[str, str, bool]] = []
+    # different order on every volume. Sorted once, below.
+    skipped: list[tuple[str, str]] = []
+    unreadable: list[tuple[str, str]] = []
 
     def _on_skip(path: str, reason: str, is_warning: bool) -> None:
-        if is_warning or verbose:
-            skips.append((relative_posix(path, root), reason, is_warning))
+        (unreadable if is_warning else skipped).append((relative_posix(path, root), reason))
 
     # Walk the tree first, then hash. Materialising the entry list lets files
     # hash concurrently while the manifest is still emitted in sorted order.
     entries = list(_iter_files_for_seal(root, mhl_path, on_skip=_on_skip))
-
-    for rel_posix, reason, is_warning in sorted(skips, key=lambda s: sort_key(s[0])):
-        if is_warning:
-            # Always shown: a dropped directory leaves files unprotected.
-            sys.stderr.write(f"[WARNING] skipped: {rel_posix} ({reason})\n")
-        elif verbose:
-            print(f"[SKIP] {rel_posix} ({reason})")
+    skipped.sort(key=lambda s: sort_key(s[0]))
+    unreadable.sort(key=lambda s: sort_key(s[0]))
+    if on_line is not None:
+        for rel, reason in skipped:
+            on_line(f"[SKIP] {rel} ({reason})")
 
     # The single sort of the run: it fixes hashing order and manifest order
     # alike, and it precedes the empty-file check so that abort lists its files
@@ -406,11 +426,10 @@ def seal_classic(root: str, algorithms: "list[str]", verbose: bool = False, outp
         )
         for (filepath, stat_result), file_entries in zip(entries, hashed, strict=True)
     )
-    _write_manifest(fd, start_date, _context_log(root), records, verbose)
-
-    if verbose:
-        print(f"Created MHL: {mhl_path}")
-    return mhl_path
+    written = _write_manifest(fd, start_date, _context_log(root), records, on_line)
+    if on_line is not None:
+        on_line(f"Created MHL: {mhl_path}")
+    return SealResult(manifest_path=mhl_path, records=written, skipped=skipped, unreadable=unreadable)
 
 
 def _context_log(root: str, extra: str = "") -> str:
@@ -433,14 +452,14 @@ def seal_classic_records(
     records: "list[MediaRecord]",
     *,
     log: str = "",
-    verbose: bool = False,
     output_dir: "str | None" = None,
-) -> str:
+    on_line: "OnLine | None" = None,
+) -> SealResult:
     """
     Write an MHL manifest for `root` from pre-computed records (paths relative
     to `root`, sizes and modification dates filled, entries in classic-
-    representable formats with their hashdate). Returns the manifest path;
-    raises SealError when the seal cannot proceed.
+    representable formats with their hashdate). Returns the SealResult; raises
+    SealError when the seal cannot proceed. `on_line` as for seal_classic.
     """
     root = _sealable_root(root)
     if not records:
@@ -456,8 +475,7 @@ def seal_classic_records(
     # The manifest's paths are relative to its own directory, which may be an
     # ancestor of `root`.
     placed = (replace(r, path=relative_posix(os.path.join(root, r.path), output_dir)) for r in records)
-    _write_manifest(fd, iso_timestamp(op_start), _context_log(root, log), placed, verbose)
-
-    if verbose:
-        print(f"Created MHL: {mhl_path}")
-    return mhl_path
+    written = _write_manifest(fd, iso_timestamp(op_start), _context_log(root, log), placed, on_line)
+    if on_line is not None:
+        on_line(f"Created MHL: {mhl_path}")
+    return SealResult(manifest_path=mhl_path, records=written)

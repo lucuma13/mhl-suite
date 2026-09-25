@@ -330,14 +330,12 @@ def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
     too, so `.` goes through the same check.
     """
     accepted = (".mhl", ".xml") if schema else (".mhl",)
-    what = "a .mhl manifest or a chain/collection .xml" if schema else "a .mhl manifest"
+    what = "a .mhl or .xml file" if schema else "a .mhl file"
 
     def vet(value: str) -> Path:
         src = _existing(value)
         if src.is_file() and src.suffix.lower() not in accepted:
-            raise argparse.ArgumentTypeError(
-                f"'{src}' is not an MHL file\n  mhlver takes {what}, or a directory to search"
-            )
+            raise argparse.ArgumentTypeError(f"'{src}' is not {what}")
         return src
 
     return vet

@@ -35,8 +35,10 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from mhl_suite.sorting import sort_key
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Iterable
+    from collections.abc import Callable, Container, Iterable, Iterator
 
     OnSkip = Callable[[str, str, bool], None]
 
@@ -106,6 +108,29 @@ class DirNode:
             yield node
             pending.extend(node.subdirs)
 
+    def ordered_files(self) -> "Iterable[tuple[str, str, os.stat_result]]":
+        """
+        Every file beneath this node in mhl_suite.sorting order - each
+        directory's subtree ahead of that directory's own files, names ordered
+        per level..
+        """
+        # Iterative post-order, like the walk itself: a frame per open directory
+        # holding the subdirectories still to enter; a directory's own files are
+        # emitted once its last subtree is done.
+
+        def subdirs_of(node: DirNode) -> "Iterator[DirNode]":
+            return iter(sorted(node.subdirs, key=lambda d: sort_key(os.path.basename(d.rel))))
+
+        frames: list[tuple[DirNode, Iterator[DirNode]]] = [(self, subdirs_of(self))]
+        while frames:
+            node, pending = frames[-1]
+            sub = next(pending, None)
+            if sub is not None:
+                frames.append((sub, subdirs_of(sub)))
+            else:
+                frames.pop()
+                yield from sorted(node.files, key=lambda f: sort_key(os.path.basename(f[1])))
+
 
 def walk_tree(
     root: str,
@@ -123,7 +148,8 @@ def walk_tree(
     `stop_at` names absolute directory paths the walk stops at without entering
     (a nested history's root). Everything scan_directory drops - unreadable
     directories, entries that are not regular files, entries that vanish
-    mid-walk - is reported to `on_skip` as scan_directory does.
+    mid-walk - is reported as `on_skip(rel, reason, is_warning)` with the
+    root-relative posix path ('.' for an unreadable root itself).
 
     Iterative (stack-based), so a deeply nested shoot cannot hit Python's
     recursion limit. Order within a node is readdir order: the callers sort
@@ -136,7 +162,7 @@ def walk_tree(
         if node.abs_path in stop_at:
             node.stopped = True
             continue
-        subdirs, files = scan_directory(node.abs_path, on_skip)
+        subdirs, files = scan_directory(node.abs_path, _relative_reporter(node, on_skip))
         for entry, entry_stat in subdirs:
             rel = f"{node.rel}/{entry.name}" if node.rel else entry.name
             if not skip(entry.path, rel, True):
@@ -148,6 +174,22 @@ def walk_tree(
             if not skip(entry.path, rel, False):
                 node.files.append((entry.path, rel, entry_stat))
     return tree
+
+
+def _relative_reporter(node: DirNode, on_skip: "OnSkip | None") -> "OnSkip | None":
+    """
+    scan_directory's on_skip for `node`, re-addressed to root-relative paths.
+    """
+    if on_skip is None:
+        return None
+
+    def report(path: str, reason: str, is_warning: bool) -> None:
+        if is_warning:  # the directory itself
+            on_skip(node.rel or ".", reason, True)
+        else:
+            on_skip(f"{node.rel}/{os.path.basename(path)}" if node.rel else os.path.basename(path), reason, False)
+
+    return report
 
 
 def _stat_or_none(path: str) -> "os.stat_result | None":
@@ -566,17 +608,26 @@ def unreadable_message(path: "str | os.PathLike[str]", exc: OSError) -> str:
     return f"'{path}' cannot be read: {exc.strerror or exc}"
 
 
+def normalization_hint(path: "str | os.PathLike[str]") -> "str | None":
+    """
+    The "did you mean" hint for a path that does not exist while a Unicode-
+    normalization variant of it does, or None when there is no such variant.
+    """
+    path = os.fspath(path)
+    variant = normalization_variant_on_disk(path)
+    if variant is None:
+        return None
+    shown = variant if os.path.isabs(path) else os.path.relpath(variant)
+    return f"A path with a different Unicode normalization exists - did you mean:\n    {shown}"
+
+
 def not_found_message(path: str) -> str:
     """
     The wording for a path that does not exist, with the "did you mean" hint
     when a Unicode-normalization variant of it does.
     """
-    msg = f"'{path}' not found"
-    variant = normalization_variant_on_disk(path)
-    if variant is not None:
-        shown = variant if os.path.isabs(path) else os.path.relpath(variant)
-        msg += f"\n  A path with a different Unicode normalization exists - did you mean:\n    {shown}"
-    return msg
+    hint = normalization_hint(path)
+    return f"'{path}' not found\n  {hint}" if hint else f"'{path}' not found"
 
 
 def normalization_variant_on_disk(path: str) -> str | None:

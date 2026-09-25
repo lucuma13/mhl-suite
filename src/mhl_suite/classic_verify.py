@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 from lxml import etree
 
 from mhl_suite import verify as verify_core
+from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import CLASSIC_TAGS, NULL_TAG, classic_canonical_tag, classic_check
+from mhl_suite.errors import MhlError
 from mhl_suite.verify import VERIFY_ALL, ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport, verify_exit_code
 from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
@@ -26,14 +28,25 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-class MalformedManifestError(Exception):
-    """The manifest is not well-formed / readable XML."""
+class MalformedManifestError(MhlError):
+    """The manifest is not well-formed / readable XML; `reason` is the parser's own text."""
+
+    code = ExitCode.MALFORMED_XML
+
+    def __init__(self, path: str, reason: str) -> None:
+        super().__init__(f"is not well-formed XML: {reason}", subject=path)
+        self.reason = reason
 
 
-class NotManifestError(Exception):
+class NotManifestError(MhlError):
     """
     Well-formed XML whose root element is not <hashlist> is not an MHL manifest.
     """
+
+    code = ExitCode.ERROR
+
+    def __init__(self, path: str, message: str = "is not an MHL manifest") -> None:
+        super().__init__(message, subject=path)
 
 
 class AscManifestError(NotManifestError):
@@ -42,6 +55,9 @@ class AscManifestError(NotManifestError):
     <hashlist> root, so the root name alone cannot tell them apart; the
     classic reader must refuse rather than read zero records out of it.
     """
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path, "is an ASC MHL manifest")
 
 
 @dataclass
@@ -120,7 +136,7 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
                 hash_bytes += recorded_size
             release_processed(h)
     except (etree.XMLSyntaxError, OSError) as exc:
-        raise MalformedManifestError(str(exc)) from exc
+        raise MalformedManifestError(mhl_file, str(exc)) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)
 
 

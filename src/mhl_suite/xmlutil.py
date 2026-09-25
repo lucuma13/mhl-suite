@@ -5,16 +5,13 @@ Reading: `localname` and `release_processed` are the two iterparse idioms -
 namespace-agnostic tag matching and constant-memory streaming - and
 `root_element` / `is_asc_root` sniff a manifest's dialect from its start tag
 alone. Writing: `serialize` renders one element for its place inside a streamed
-document, and `iso_timestamp` / `file_dates` are the one spelling of the
-timestamps every manifest carries.
+document.
 
 Pure functions, no dialect knowledge beyond the ASC namespace: the parsers and
 writers in classic_verify / classic_seal / ascmhl_history / ascmhl_generate /
-ascmhl_ops build on these so a fix to one idiom lands in every manifest.
+discovery build on these so a fix to one idiom lands in every manifest.
 """
 
-import os
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from lxml import etree
@@ -91,15 +88,3 @@ def serialize(element: "etree._Element", indent: str = "  ") -> bytes:
     """One pretty-printed element, indented for its place inside a streamed root."""
     text = etree.tostring(element, pretty_print=True, encoding="unicode")
     return "".join(f"{indent}{line}\n" for line in text.splitlines()).encode("utf-8")
-
-
-def iso_timestamp(moment: datetime) -> str:
-    """ISO-8601 in local time with a ±HH:MM offset, e.g. 2026-07-16T11:45:00+01:00."""
-    return moment.astimezone().isoformat(timespec="seconds")
-
-
-def file_dates(stat_result: os.stat_result) -> "tuple[str | None, str]":
-    """(creation date, or None where the platform has no birth time; last modification date) as manifest text."""
-    birthtime = getattr(stat_result, "st_birthtime", None)
-    created = iso_timestamp(datetime.fromtimestamp(birthtime, UTC)) if birthtime is not None else None
-    return created, iso_timestamp(datetime.fromtimestamp(stat_result.st_mtime, UTC))

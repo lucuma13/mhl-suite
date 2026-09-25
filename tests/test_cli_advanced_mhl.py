@@ -51,15 +51,34 @@ class TestGenerate:
         assert rc == 0  # recording additions is the point (generate semantics)
         assert generation_count(root) == 2
 
-    def test_verbose_generate_lists_files_and_manifest(self, ascmhl_cli, tmp_path):
-        root = tmp_path / "card"
-        make_tree(root, {"Clips/a.mov": b"aa"})
+    def test_verbose_generate_reports_each_file_as_it_is_hashed(self, ascmhl_cli, tmp_path):
+        """
+        -v gives one line per file in the suite's one order (mhl_suite.sorting:
+        a subtree ahead of its parent's own files), streamed as each file is
+        hashed rather than grouped by outcome at the end. The CLI renders
+        recorded paths with the platform separator for the terminal.
+        """
+        root = generated_tree(ascmhl_cli, tmp_path, {"zebra.mov": b"z"})
+        make_tree(root, {"alpha.mov": b"a", "Clips/mid.mov": b"m"})
         rc, out, _ = ascmhl_cli(["generate", "-v", root])
         assert rc == 0
-        # The CLI renders recorded (POSIX-slash) paths with the platform
-        # separator for the terminal (to_terminal_sep).
-        assert f"[NEW] {os.path.join('Clips', 'a.mov')}" in out
+        reported = [line.split()[1] for line in out.splitlines() if line.startswith(("[OK]", "[NEW]"))]
+        assert reported == [os.path.join("Clips", "mid.mov"), "alpha.mov", "zebra.mov"]
         assert "Created new generation:" in out
+
+    def test_verbose_generate_keeps_failures_below_the_streamed_lines(self, ascmhl_cli, tmp_path):
+        """
+        A file that fails is reported in the final block with the other
+        failures.
+        """
+        root = generated_tree(ascmhl_cli, tmp_path, {"a.txt": b"x", "b.txt": b"y"})
+        (root / "a.txt").write_bytes(b"changed")
+        rc, out, _ = ascmhl_cli(["generate", "-v", root])
+        assert rc == 11
+        lines = out.splitlines()
+        failed = [i for i, line in enumerate(lines) if "hash mismatch: a.txt" in line]
+        passed = [i for i, line in enumerate(lines) if line.startswith("[OK]")]
+        assert min(failed) > max(passed)
 
     def test_algorithm_selection_and_rejection(self, ascmhl_cli, tmp_path):
         root = tmp_path / "card"

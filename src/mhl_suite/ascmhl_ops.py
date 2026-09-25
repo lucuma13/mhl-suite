@@ -48,11 +48,10 @@ from mhl_suite.ascmhl_history import (
     resolve_file,
     scan_disk_files,
 )
-from mhl_suite.osutils import resolve_on_disk, seal_context, unreadable_message
-from mhl_suite.record import HashEntry, MediaRecord
+from mhl_suite.osutils import normalization_hint, resolve_on_disk, seal_context, unreadable_message
+from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
-from mhl_suite.xmlutil import file_dates, iso_timestamp
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
 
@@ -155,13 +154,13 @@ def _rel_posix(path: Path, root: Path) -> str:
 def _validate_rename(old: Path, new: Path) -> Path:
     """Validate a rename request and return the owning history root."""
     if not os.path.lexists(old):
-        raise AscmhlGenerateError(f"'{old}' not found")
+        raise AscmhlGenerateError("not found", subject=old, hint=normalization_hint(old))
     if old == new:
         raise AscmhlGenerateError("old and new path are identical")
     if os.path.lexists(new):
-        raise AscmhlGenerateError(f"'{new}' already exists")
+        raise AscmhlGenerateError("already exists", subject=new)
     if not new.parent.is_dir():
-        raise AscmhlGenerateError(f"'{new.parent}' is not a directory")
+        raise AscmhlGenerateError("is not a directory", subject=new.parent)
     history_root = _enclosing_history_root(old)
     if history_root is None:
         raise NoHistoryError(old)
@@ -270,7 +269,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     else:
         moved = [r for r in collect_recorded(level, ignore) if r.path == old_rel]
     if not moved:
-        raise AscmhlGenerateError(f"'{old_rel}' is not recorded in the ASC MHL history at {history_root}")
+        raise AscmhlGenerateError(f"is not recorded in the ASC MHL history at {history_root}", subject=old_rel)
 
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []

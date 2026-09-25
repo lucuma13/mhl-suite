@@ -565,7 +565,7 @@ class TestSealConcurrency:
         monkeypatch.setattr(core_hashing, "calibrate_hash_bandwidth", lambda f: 1000.0)
         probed: list[int] = []
         monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda slots, n: probed.append(1) or 100.0)
-        simple_mhl.seal_classic(str(tmp_path), ["md5"], verbose=False)
+        simple_mhl.seal_classic(str(tmp_path), ["md5"])
         assert probed == [1], "the default must probe the disk to decide"
 
 

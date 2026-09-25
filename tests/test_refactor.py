@@ -15,6 +15,7 @@ import pytest
 import xxhash
 
 from mhl_suite.algorithms import asc_canonical_name
+from mhl_suite.record import file_dates
 from mhl_suite.refactor import (
     DATES_FROM_DISK_AMBIGUOUS,
     DATES_FROM_DISK_NONE,
@@ -25,7 +26,6 @@ from mhl_suite.refactor import (
     parse_report,
     resolve_root,
 )
-from mhl_suite.xmlutil import file_dates
 
 from .helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
 

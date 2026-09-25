@@ -1660,7 +1660,7 @@ class TestMain:
             f.write_text("<x/>")
             rc, _, err = mhlver_cli([str(f)])
             assert rc == 2, name
-            assert "is not an MHL file" in err, name
+            assert "is not a .mhl file" in err, name
 
     def test_walk_refuses_a_non_manifest_mhl(self, mhlver_cli, tmp_path):
         """

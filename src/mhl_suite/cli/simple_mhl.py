@@ -22,7 +22,6 @@ import sys
 from dataclasses import replace
 
 from mhl_suite import __version__
-from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import (
     ALGORITHMS,
     CLASSIC_NAMES,
@@ -30,8 +29,8 @@ from mhl_suite.algorithms import (
     classic_canonical_name,
     classic_canonical_tag,
 )
-from mhl_suite.classic_seal import SealError, seal_classic, seal_classic_records
-from mhl_suite.classic_verify import MalformedManifestError, NotManifestError, verify_classic
+from mhl_suite.classic_seal import SealResult, seal_classic, seal_classic_records
+from mhl_suite.classic_verify import verify_classic
 from mhl_suite.cli._common import (
     add_refactor_parser,
     add_schema_check_parser,
@@ -40,6 +39,7 @@ from mhl_suite.cli._common import (
     dispatch_bare_argument,
     fail,
     hint_algorithm_flag,
+    line_sink,
     parse_algorithm_list,
     parse_and_run,
     parse_selection,
@@ -48,7 +48,8 @@ from mhl_suite.cli._common import (
     run_refactor,
 )
 from mhl_suite.discovery import is_ascmhl_v2
-from mhl_suite.osutils import not_found_message
+from mhl_suite.errors import MhlError
+from mhl_suite.osutils import not_found_message, to_terminal_sep
 from mhl_suite.refactor import ResolvedRoot, TransferReport
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, render_verify_lines
@@ -104,14 +105,8 @@ def verify(
     """
     try:
         report = verify_classic(mhl_file, algorithm=algorithm, size_only=size_only)
-    except ValueError as e:
+    except (MhlError, ValueError) as e:
         sys.exit(fail(e))
-    except NotManifestError:
-        sys.stderr.write(f"Error: '{mhl_file}' is not an MHL manifest\n")
-        sys.exit(ExitCode.ERROR)
-    except MalformedManifestError as e:
-        sys.stderr.write(f"Error: '{mhl_file}' is not well-formed XML: {e}\n")
-        sys.exit(ExitCode.MALFORMED_XML)
     print_lines(render_verify_lines(report, verbose))
     if report.code:
         sys.exit(report.code)
@@ -122,12 +117,19 @@ def verify(
 # -----------------------------------------------------------------------------
 
 
+def _print_seal_warnings(result: SealResult) -> None:
+    """A seal's always-shown warnings (unscannable directories), on stderr."""
+    for line in result.warnings():
+        sys.stderr.write(to_terminal_sep(line) + "\n")
+
+
 def seal(path: str, algorithms: "list[str]", verbose: bool, output_dir: "str | None") -> None:
-    """Seal a directory, rendering SealError as stderr text with exit 2."""
+    """Seal a directory, rendering a SealError as stderr text with exit 2."""
     try:
-        seal_classic(path, algorithms, verbose, output_dir)
-    except SealError as e:
+        result = seal_classic(path, algorithms, output_dir, on_line=line_sink(verbose))
+    except MhlError as e:
         sys.exit(fail(e))
+    _print_seal_warnings(result)
 
 
 # -----------------------------------------------------------------------------
@@ -157,9 +159,10 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
             sys.exit(2)  # the same report for every destination: no point going on
         records = [replace(f, entries=[e for e in f.entries if e.fmt in representable]) for f in resolved.files]
         log = provenance(report, resolved)  # disclosed in <log>, next to the seal context
+        sink = line_sink(verbose)
         try:
-            seal_classic_records(resolved.root, records, log=log, verbose=verbose, output_dir=output_dir)
-        except SealError as e:
+            seal_classic_records(resolved.root, records, log=log, output_dir=output_dir, on_line=sink)
+        except MhlError as e:
             return fail(e)
         return 0
 

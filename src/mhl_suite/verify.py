@@ -23,7 +23,9 @@ verify-specific):
     the terminal cannot drift. Line order (render_verify_lines): manifest- level
     notices first, then [SKIP] and [OK] lines (verbose only, entry order), then
     all missing files, then every other failure; verbose adds each failure's
-    indented detail continuation.
+    indented detail continuation. An engine that streams (seal, ASC MHL
+    generate) sends each file's progress_line to an OnLine sink as it happens
+    and renders the rest - notices, missing files, failures - at the end.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
 than tearing down the run, and nothing here maps to "malformed XML" - parse
@@ -33,18 +35,14 @@ errors belong to the dialect parsers.
 import os
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
 
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import HashCheck
 from mhl_suite.osutils import resolve_on_disk
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 
 # -----------------------------------------------------------------------------
 # The semantic result model
@@ -487,6 +485,10 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 # Indent for the verbose "(calc … | stored …)" continuation lines.
 _DETAIL_INDENT = "        "
 
+# Where an engine streams its per-entry lines as they happen: the CLI's stdout
+# under -v, None to discard.
+OnLine = Callable[[str], None]
+
 
 _ERROR_LABELS = {
     ErrorKind.IO: "cannot verify",
@@ -534,6 +536,23 @@ def failure_paren(entry: VerifyEntry) -> str:
         c = entry.hashes[0]
         return f"calc {c.tag}: {c.computed} | stored {c.tag}: {c.expected}"
     return f"calc size: {entry.actual_size} | stored size: {entry.recorded_size}"
+
+
+def _new_file_line(entry: VerifyEntry) -> str:
+    """The line for a file found on disk that the manifest did not record."""
+    return f"[NEW] {entry.path}"
+
+
+def progress_line(entry: VerifyEntry) -> "str | None":
+    """
+    The line a streaming engine shows for one file the moment it is done, or
+    None for the outcomes that belong in the final grouped block.
+    """
+    if entry.status == Status.OK:
+        return status_line(entry)
+    if entry.status == Status.NEW:
+        return _new_file_line(entry)
+    return None
 
 
 def _ok_line(entry: VerifyEntry, size_only_mode: bool) -> str:
@@ -585,22 +604,25 @@ def render_verify_lines(report: VerifyReport, verbose: bool) -> list[str]:
     return _render_lines(report, verbose, new_files_recorded=False)
 
 
-def render_generate_lines(report: VerifyReport, verbose: bool) -> list[str]:
+def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool = False) -> list[str]:
     """
     Render the report of a verify-and-append run (ASC MHL generate, spec
     5.6.4/5.6.5): a Status.NEW file was recorded as `original`, so it lists as
-    "[NEW] path" (verbose only).
+    "[NEW] path" (verbose only). `streamed` leaves out the [SKIP]/[OK]/[NEW]
+    lines an OnLine sink already showed as each file completed.
     """
-    return _render_lines(report, verbose, new_files_recorded=True)
+    return _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)
 
 
-def _render_lines(report: VerifyReport, verbose: bool, *, new_files_recorded: bool) -> list[str]:
+def _render_lines(
+    report: VerifyReport, verbose: bool, *, new_files_recorded: bool, streamed: bool = False
+) -> list[str]:
     out: list[str] = list(report.notices)
-    if verbose:
+    if verbose and not streamed:
         out.extend(f"[SKIP] {path} ({reason})" for path, reason in report.skipped)
         out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
         if new_files_recorded:
-            out.extend(f"[NEW] {e.path}" for e in report.entries if e.status == Status.NEW)
+            out.extend(_new_file_line(e) for e in report.entries if e.status == Status.NEW)
     out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING)
     failures = (Status.MISMATCH, Status.ERROR) if new_files_recorded else (Status.MISMATCH, Status.ERROR, Status.NEW)
     for e in report.entries:
