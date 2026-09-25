@@ -145,15 +145,15 @@ def get_hashes(
 # We measure three things, and none of the measured work is thrown away:
 #   1. hash_bw        - pure in-RAM hash speed (no disk, ~50 ms).
 #   2. read_aggregate - a timed concurrent read across a few streams over
-#      DISTINCT cache-cold regions: tail files when the job has enough of them,
-#      evenly spaced offsets inside the biggest tail file when it doesn't (two
-#      distant offsets seek exactly like two files, so the seek-collapse signal
-#      survives a job of 2-3 huge files). Cold regions stop a warm page cache
-#      from faking scaling; the probe reads buffered, so the bytes it pulls stay
-#      in the page cache and are served back for free when those files are
-#      hashed for real. Wall-time-capped: a seek-bound disk is fully
-#      characterised in ~2 s and must not be thrashed for half a minute just to
-#      learn "don't do that".
+#      DISTINCT cache-cold regions: tail files big enough to feed a stream when
+#      the job has enough of them, evenly spaced offsets inside the biggest tail
+#      file when it doesn't (two distant offsets seek exactly like two files, so
+#      the seek-collapse signal survives a job of 2-3 huge files). Cold regions
+#      stop a warm page cache from faking scaling; the probe reads buffered, so
+#      the bytes it pulls stay in the page cache and are served back for free
+#      when those files are hashed for real. Wall-time-capped: a seek-bound disk
+#      is fully characterised in ~2 s and must not be thrashed for half a minute
+#      just to learn "don't do that".
 #   3. seq_bw         - NOT modelled but measured on real work: hashing starts
 #      sequentially (a warm-up worker runs the first job(s) exactly as a
 #      sequential pass would) and the first couple of seconds of per-chunk
@@ -378,8 +378,17 @@ def _probe_slots(paths: list[str], sizes: list[int], stream_count: int) -> "list
     file at evenly spaced offsets: distinct regions are just as cache-cold, and
     on a spinning disk two distant offsets seek exactly like two files, so the
     seek-collapse signal the probe exists to catch still fires.
+
+    Only files that can feed a stream its share of the byte floor are
+    candidates (all files when none can): a sidecar (a clip's .xml, a card's
+    MEDIAPRO.xml) ends its stream within one read, silently shrinking the probe
+    to fewer real streams - on a spinning disk two streams over neighbouring
+    clips barely seek, so the collapse went unseen and a card offload picked
+    parallel at ~0.75x sequential.
     """
     cand = list(zip(paths, sizes, strict=True))
+    share = _AUTO_PROBE_MIN_BYTES // stream_count
+    cand = [c for c in cand if c[1] >= share] or cand
     if len(cand) > 1:
         cand = cand[1:]  # the head file is single-stream-probe territory (warm cache)
     cand = cand[-stream_count:]

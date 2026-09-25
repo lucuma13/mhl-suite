@@ -451,6 +451,22 @@ class TestAdaptiveHashing:
         slots = core_hashing._probe_slots(["/v/a", "/v/b"], [8_000, 8_000], 4)
         assert slots == [("/v/b", 0), ("/v/b", 2_000), ("/v/b", 4_000), ("/v/b", 6_000)]
 
+    def test_probe_slots_skip_files_too_small_to_feed_a_stream(self):
+        """
+        Sidecars never take a stream: a card of clips interleaved with .xml
+        files probes the last clips only, and a lone clip among sidecars is
+        sliced at offsets instead. The head exclusion applies to the first
+        eligible file, where the warm-up actually spends its time.
+        """
+        clip = core_hashing._AUTO_PROBE_MIN_BYTES  # comfortably above a 4-stream share
+        paths = [f"/v/{name}" for i in range(6) for name in (f"c{i}.mxf", f"c{i}.xml")]
+        sizes = [clip, 4_182] * 6
+        slots = core_hashing._probe_slots(paths, sizes, 4)
+        assert slots == [(f"/v/c{i}.mxf", 0) for i in range(2, 6)]
+
+        slots = core_hashing._probe_slots(["/v/c0.mxf", "/v/c0.xml", "/v/MEDIAPRO.xml"], [clip, 4_182, 9_000], 4)
+        assert slots == [("/v/c0.mxf", clip * j // 4) for j in range(4)]
+
     def test_probe_slots_single_file_job(self):
         """
         Degenerate single-file input still produces usable slots rather than
