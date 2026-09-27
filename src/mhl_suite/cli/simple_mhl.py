@@ -8,11 +8,12 @@ path that writes to the terminal or exits the process: the engines
 errors, and this module renders them (via the shared renderer in mhl_suite.verify) and maps them to
 exit codes.
 
-Three subcommands are exposed via argparse:
+The subcommands, via argparse:
 
     simple-mhl seal <directory>          - walk a directory and write an MHL
     simple-mhl verify <file.mhl>         - re-hash files listed in a manifest
     simple-mhl refactor <report>         - write an MHL from a transfer report
+    simple-mhl rename <old> <new>        - rename and update the MHLs above it
     simple-mhl xsd-schema-check <file>   - validate XML structure against XSD
 """
 
@@ -29,6 +30,7 @@ from mhl_suite.algorithms import (
     classic_canonical_name,
     classic_canonical_tag,
 )
+from mhl_suite.classic_rename import rename_classic
 from mhl_suite.classic_seal import SealResult, seal_classic, seal_classic_records
 from mhl_suite.classic_verify import verify_classic
 from mhl_suite.cli._common import (
@@ -170,6 +172,36 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None",
 
 
 # -----------------------------------------------------------------------------
+# Rename command
+# -----------------------------------------------------------------------------
+
+
+def rename(old: str, new: str, verbose: bool) -> None:
+    """
+    Rename a file/directory and rewrite the <file> paths of every classic MHL
+    above it that records it, re-hashing the records other MHLs keep of the
+    rewritten ones. Each recorded file must exist at its recorded size, and
+    each such record must match first.
+    """
+    try:
+        result = rename_classic(old, new)
+    except MhlError as e:
+        sys.exit(fail(e))
+    print_lines(render_verify_lines(result.report, verbose))
+    # Always listed, -v or not: a rename edits MHLs other tools wrote, possibly
+    # several folders up, and the user must be able to see which.
+    for edit in result.edits:
+        changes = []
+        if edit.renamed:
+            changes.append(f"{edit.renamed} {'entry' if edit.renamed == 1 else 'entries'} renamed")
+        if edit.rehashed:
+            changes.append(f"{edit.rehashed} MHL {'record' if edit.rehashed == 1 else 'records'} re-hashed")
+        print(f"Updated MHL: {edit.path} ({', '.join(changes)})")
+    if result.report.code:
+        sys.exit(result.report.code)
+
+
+# -----------------------------------------------------------------------------
 # CLI entry point
 # -----------------------------------------------------------------------------
 
@@ -213,7 +245,7 @@ def parse_verify_algorithms(value: str) -> "str | list[str]":
     return parse_selection(value, resolve=_verify_tag, choices=[*CLASSIC_NAMES, VERIFY_ALL])
 
 
-_SUBCOMMANDS = {"seal", "verify", "refactor", "xsd-schema-check"}
+_SUBCOMMANDS = {"seal", "verify", "refactor", "rename", "xsd-schema-check"}
 
 
 def main() -> None:
@@ -302,6 +334,13 @@ def _main() -> None:
         help="directory to write the MHL into (default: directory root)",
     )
     refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.output_dir, a.root))
+
+    rename_p = subparsers.add_parser(
+        "rename", help="rename a file or directory and update the MHLs that record it", parents=[global_opts]
+    )
+    rename_p.add_argument("old", help="current path")
+    rename_p.add_argument("new", help="new path")
+    rename_p.set_defaults(func=lambda a: rename(a.old, a.new, a.verbose))
 
     add_schema_check_parser(subparsers, global_opts, path_help="path to MHL file", report=classic_schema_report)
 

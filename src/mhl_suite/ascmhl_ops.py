@@ -50,7 +50,14 @@ from mhl_suite.ascmhl_history import (
     scan_disk_files,
     scope_path,
 )
-from mhl_suite.osutils import normalization_hint, resolve_on_disk, seal_context, unreadable_message, walk_tree
+from mhl_suite.osutils import (
+    normalization_hint,
+    rename_target_taken,
+    resolve_on_disk,
+    seal_context,
+    unreadable_message,
+    walk_tree,
+)
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport, verify_exit_code
@@ -159,7 +166,7 @@ def _validate_rename(old: Path, new: Path) -> Path:
         raise AscmhlGenerateError("not found", subject=old, hint=normalization_hint(old))
     if old == new:
         raise AscmhlGenerateError("old and new path are identical")
-    if os.path.lexists(new):
+    if rename_target_taken(old, new):
         raise AscmhlGenerateError("already exists", subject=new)
     if not new.parent.is_dir():
         raise AscmhlGenerateError("is not a directory", subject=new.parent)

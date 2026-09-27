@@ -85,6 +85,13 @@ simple-mhl refactor path/to/report.txt path/to/report.csv   # two complementary 
 advanced-mhl refactor path/to/report.txt
 ```
 
+Rename a file or folder and update the MHL(s) that record it:
+
+```bash
+simple-mhl rename Card/Clip/A001 Card/Clip/A001_reshoot
+advanced-mhl rename Card/Clip/A001 Card/Clip/A001_reshoot
+```
+
 Validate XML Schema Definition of a file:
 
 ```bash

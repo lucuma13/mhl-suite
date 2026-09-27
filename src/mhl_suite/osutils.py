@@ -608,6 +608,22 @@ def unreadable_message(path: "str | os.PathLike[str]", exc: OSError) -> str:
     return f"'{path}' cannot be read: {exc.strerror or exc}"
 
 
+def rename_target_taken(old: "str | os.PathLike[str]", new: "str | os.PathLike[str]") -> bool:
+    """
+    Whether `new` already names an entry other than `old`, i.e. a rename onto it
+    would clobber something.
+    """
+    if not os.path.lexists(new):
+        return False
+    try:
+        a, b = os.lstat(old), os.lstat(new)
+    except OSError:
+        return True
+    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+        return True
+    return os.path.basename(os.fspath(new)) in os.listdir(os.path.dirname(os.path.abspath(new)))
+
+
 def normalization_hint(path: "str | os.PathLike[str]") -> "str | None":
     """
     The "did you mean" hint for a path that does not exist while a Unicode-

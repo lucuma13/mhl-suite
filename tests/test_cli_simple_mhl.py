@@ -865,3 +865,46 @@ class TestRefactor:
         assert rc == 2
         assert "'b.txt' is empty and cannot be sealed" in err
         assert list(dest.glob("*.mhl")) == []
+
+
+class TestRename:
+    """`rename`: the CLI face of classic_rename."""
+
+    def test_rename_success_output(self, mhl_cli, tmp_path):
+        card = tmp_path / "A001"
+        make_tree(card, {"a.mov": b"aa"})
+        manifest = seal_helper(mhl_cli, card)
+        rc, out, err = mhl_cli(["rename", "-v", card / "a.mov", card / "b.mov"])
+        assert (rc, err) == (0, "")
+        assert f"Updated MHL: {manifest} (1 entry renamed)" in out
+        assert (card / "b.mov").exists()
+        rc, out, _ = mhl_cli(["rename", card / "b.mov", card / "c.mov"])
+        assert (rc, out) == (0, f"Updated MHL: {manifest} (1 entry renamed)\n")  # edits listed even without -v
+
+        assert mhl_cli(["seal", card])[0] == 0  # a second seal records the first manifest
+        second = next(m for m in card.glob("*.mhl") if m != manifest)
+        rc, out, _ = mhl_cli(["rename", card / "c.mov", card / "d.mov"])
+        assert rc == 0
+        assert sorted(out.splitlines()) == sorted(
+            [
+                f"Updated MHL: {manifest} (1 entry renamed)",
+                f"Updated MHL: {second} (1 entry renamed, 1 MHL record re-hashed)",
+            ]
+        )
+
+    def test_rename_aborts_on_failed_size_check(self, mhl_cli, tmp_path):
+        card = tmp_path / "A001"
+        make_tree(card, {"a.mov": b"aa"})
+        seal_helper(mhl_cli, card)
+        (card / "a.mov").write_bytes(b"longer")
+        rc, out, _ = mhl_cli(["rename", card / "a.mov", card / "b.mov"])
+        assert rc == 13
+        assert "rename aborted: size check failed" in out
+        assert "Updated MHL" not in out
+        assert not (card / "b.mov").exists()
+
+    def test_rename_usage_errors_exit_2(self, mhl_cli, tmp_path):
+        (tmp_path / "a.mov").write_bytes(b"aa")
+        rc, _, err = mhl_cli(["rename", tmp_path / "a.mov", tmp_path / "b.mov"])
+        assert rc == 2
+        assert err == f"Error: '{tmp_path / 'a.mov'}' is not recorded in any classic MHL above it\n"

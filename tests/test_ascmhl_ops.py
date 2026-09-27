@@ -143,6 +143,19 @@ class TestRenameFile:
         assert (root / "Clips" / "a.mov").exists()
         assert not (root / "Footage").exists()
 
+    def test_case_only_rename(self, tmp_path):
+        """
+        On a case-insensitive volume the new name resolves to the old entry;
+        that is not a clash.
+        """
+        root = generated_tree(tmp_path, {"clip.mov": b"aa"})
+        if not (root / "CLIP.mov").exists():
+            pytest.skip("volume is case-sensitive")
+        manifest, report = rename_ascmhl(root / "clip.mov", root / "CLIP.mov")
+        assert (report.code, manifest is not None) == (0, True)
+        assert "CLIP.mov" in os.listdir(root)
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
     def test_rename_updates_only_the_closest_history(self, tmp_path):
         base = tmp_path / "day"
         make_tree(base, {"A001/c1.mov": b"c1", "loose.txt": b"l"})
