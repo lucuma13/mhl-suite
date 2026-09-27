@@ -31,29 +31,36 @@ def report_job(
     fmt=("shotput", "csv"),
     labels=("MD5",),
     destinations=1,
+    beside=0,
 ):
     """
-    A copied tree at tmp_path/copy (and copy2...) plus a transfer report of the
-    job in the format `fmt`. A trailing slash marks a directory: ShotPut gives
-    it a row of its own (with a folder digest), OffShoot names directories only
+    A copied tree at tmp_path/copy (and copy2...; or at the tmp_path-relative
+    dirs `destinations` names) plus a transfer report of the job in the format
+    `fmt`, in a `<dest>_Reports` folder beside destination `beside`, where the
+    offload tools put it. A trailing slash marks a directory: ShotPut gives it
+    a row of its own (with a folder digest), OffShoot names directories only
     inside file paths.
     """
     tool, suffix = fmt
     src = tmp_path / "card"
-    dests = [tmp_path / ("copy" if n == 1 else f"copy{n}") for n in range(1, destinations + 1)]
+    if isinstance(destinations, int):
+        destinations = ["copy" if n == 1 else f"copy{n}" for n in range(1, destinations + 1)]
+    dests = [tmp_path / d for d in destinations]
+    reports = dests[beside].parent / f"{dests[beside].name}_Reports"
+    reports.mkdir(parents=True, exist_ok=True)
     for dest in dests:
         make_tree(
             dest, {rel.rstrip("/"): None if rel.endswith("/") else f"data of {rel}".encode() for rel in rel_paths}
         )
     files = [r for r in rel_paths if not r.endswith("/")]
     if tool == "offshoot":
-        assert destinations == 1
+        assert len(dests) == 1
         report = make_offshoot_report(
-            tmp_path / f"job.{suffix}", src, dests[0], files, hash_type=labels[0], extra_labels=labels[1:]
+            reports / f"job.{suffix}", src, dests[0], files, hash_type=labels[0], extra_labels=labels[1:]
         )
     else:
         report = make_shotput_report(
-            tmp_path / f"job.{suffix}",
+            reports / f"job.{suffix}",
             src,
             dests,
             [r.rstrip("/") for r in rel_paths],
@@ -70,12 +77,14 @@ def tool(request, mhl_cli, ascmhl_cli):
         return SimpleNamespace(
             run=mhl_cli,
             write_verb="seal",
+            records_directories=False,
             manifests=lambda dest: sorted(dest.glob("*.mhl")),
             provenance=lambda manifest: etree.parse(str(manifest)).findtext(".//log") or "",
         )
     return SimpleNamespace(
         run=ascmhl_cli,
         write_verb="generate",
+        records_directories=True,
         manifests=lambda dest: sorted((dest / "ascmhl").glob("*.mhl")),
         provenance=lambda manifest: etree.parse(str(manifest)).findtext(".//{urn:ASC:MHL:v2.0}comment") or "",
     )
@@ -225,34 +234,72 @@ class TestRefactorContract:
         assert "inconsistent checksum columns" in err
         assert tool.manifests(dest) == []
 
-    def test_one_manifest_per_existing_destination(self, tool, tmp_path):
-        (dest1, dest2), report = report_job(tmp_path, destinations=2)
+    def test_manifest_goes_into_the_destination_beside_the_report(self, tool, tmp_path):
+        """
+        The report names two destinations; only the one beside it is written
+        to, and it is where the report says.
+        """
+        (dest1, dest2), report = report_job(tmp_path, destinations=("A/copy", "B/copy"), beside=1)
         rc, _, err = tool.run(["refactor", report])
         assert (rc, err) == (0, "")
-        assert len(tool.manifests(dest1)) == 1
+        assert tool.manifests(dest1) == []
         assert len(tool.manifests(dest2)) == 1
 
-    def test_absent_destination_is_warned_about(self, tool, tmp_path):
-        (dest1, dest2), report = report_job(tmp_path, destinations=2)
-        shutil.rmtree(dest2)
-        rc, _, err = tool.run(["refactor", report])
+    @pytest.mark.parametrize("fmt", REPORT_FORMATS)
+    def test_report_moved_with_its_media_finds_it_beside_itself(self, tool, tmp_path, fmt):
+        """
+        The report's folder and the copy moved together: the copy beside the
+        report is read.
+        """
+        dests, report = report_job(tmp_path, fmt=fmt, destinations=1 + (fmt[0] != "offshoot"))
+        shuttle = tmp_path / "shuttle"
+        shutil.move(report.parent, shuttle / report.parent.name)
+        shutil.move(dests[0], shuttle / "copy")
+        rc, _, err = tool.run(["refactor", shuttle / report.parent.name / report.name])
+        assert (rc, err) == (0, "")
+        assert len(tool.manifests(shuttle / "copy")) == 1
+        assert all(tool.manifests(dest) == [] for dest in dests[1:])
+
+    @pytest.mark.parametrize("suffix", ["txt", "csv"])
+    def test_absent_empty_folder_does_not_stop_the_manifest(self, tool, tmp_path, suffix):
+        """
+        An empty folder the report lists but the disk lacks, or one holding only
+        empty folders: the manifest records files only, so it is still written.
+        A classic MHL could never have named them ([SKIP] under -v); an ASC MHL
+        of the transfer would have, so advanced-mhl warns.
+        """
+        rel_paths = ("Clips/a.mov", "Clips/empty/", "General/Sony/Planning/", "b.txt")
+        (dest,), report = report_job(tmp_path, rel_paths=rel_paths, fmt=("shotput", suffix))
+        (dest / "Clips" / "empty").rmdir()
+        shutil.rmtree(dest / "General")
+        rc, out, err = tool.run(["refactor", "-v", report])
+        absent = ["Clips/empty", "General", "General/Sony", "General/Sony/Planning"]
         assert rc == 0
-        assert err == f"[WARNING] destination not found: {dest2}\n"
-        assert len(tool.manifests(dest1)) == 1
+        assert len(tool.manifests(dest)) == 1
+        if tool.records_directories:
+            assert sorted(err.splitlines()) == [f"[WARNING] missing directory: {rel}" for rel in absent]
+            assert "not on disk" not in out
+        else:
+            assert err == ""
+            assert sorted(line for line in out.splitlines() if "not on disk" in line) == [
+                f"[SKIP] {rel} (empty directory, not on disk)" for rel in absent
+            ]
 
-    def test_no_destination_present_is_an_error(self, tool, tmp_path):
-        (dest,), report = report_job(tmp_path)
-        shutil.rmtree(dest)
-        rc, _, err = tool.run(["refactor", report])
-        assert rc == 1
-        assert "none of the report's destinations exists" in err
-
-    def test_missing_file_writes_nothing_and_exits_10(self, tool, tmp_path):
-        (dest,), report = report_job(tmp_path)
+    def test_missing_file_or_directory_writes_nothing_and_exits_10(self, tool, tmp_path):
+        """
+        A listed folder absent with the files it held: each is named for what it
+        is.
+        """
+        (dest,), report = report_job(tmp_path, rel_paths=("Clips/a.mov", "b.txt", "c.txt"))
         (dest / "b.txt").unlink()
+        shutil.rmtree(dest / "Clips")
         rc, out, _ = tool.run(["refactor", report])
         assert rc == 10
-        assert out == "[ERROR] missing file: b.txt\n"
+        assert out.splitlines() == [
+            "[ERROR] missing directory: Clips",
+            "[ERROR] missing file: Clips/a.mov",
+            "[ERROR] missing file: b.txt",
+        ]
         assert tool.manifests(dest) == []
 
     def test_unsupported_checksum_is_warned_and_the_rest_used(self, tool, tmp_path):

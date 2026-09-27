@@ -137,13 +137,13 @@ def seal(path: str, algorithms: "list[str]", verbose: bool, output_dir: "str | N
 # -----------------------------------------------------------------------------
 
 
-def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None") -> None:
+def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None", root: "str | None" = None) -> None:
     """
     Write a classic MHL from an offload tool's transfer report: digests and
     dates are refactored from the report, the exact size comes from a stat of
     each file (and the dates too where the report has none), all of it disclosed
-    in <log>. One manifest per destination the report names, written as `seal`
-    would; an unusable checksum set or a seal error is exit 2.
+    in <log>. The manifest goes into the directory the report describes -
+    `root`, else the sibling of the report's folder named as its destination.
     """
 
     def write(report: TransferReport, resolved: ResolvedRoot) -> int:
@@ -156,7 +156,7 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
                 "Error: the report carries no checksum a classic MHL can record (md5, sha1, xxh64)\n"
                 "  advanced-mhl refactor can record xxh3, xxh128 and c4 in an ASC MHL.\n"
             )
-            sys.exit(2)  # the same report for every destination: no point going on
+            sys.exit(2)
         records = [replace(f, entries=[e for e in f.entries if e.fmt in representable]) for f in resolved.files]
         log = provenance(report, resolved)  # disclosed in <log>, next to the seal context
         sink = line_sink(verbose)
@@ -166,7 +166,7 @@ def refactor(report_paths: "list[str]", verbose: bool, output_dir: "str | None")
             return fail(e)
         return 0
 
-    run_refactor(report_paths, verbose, write)
+    run_refactor(report_paths, verbose, write, root=root, records_directories=False)
 
 
 # -----------------------------------------------------------------------------
@@ -301,7 +301,7 @@ def _main() -> None:
         metavar="DIR",
         help="directory to write the MHL into (default: directory root)",
     )
-    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.output_dir))
+    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.output_dir, a.root))
 
     add_schema_check_parser(subparsers, global_opts, path_help="path to MHL file", report=classic_schema_report)
 

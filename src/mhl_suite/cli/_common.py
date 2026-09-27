@@ -16,7 +16,8 @@ from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.errors import MhlError
 from mhl_suite.osutils import to_terminal_sep
-from mhl_suite.refactor import ResolvedRoot, TransferReport, load_job, resolve_root
+from mhl_suite.refactor import ResolvedRoot, TransferReport, load_job, locate_root, resolve_root, retarget
+from mhl_suite.sorting import sort_key
 from mhl_suite.verify import VERIFY_ALL, OnLine
 
 if TYPE_CHECKING:
@@ -82,11 +83,17 @@ def add_refactor_parser(
     subparsers: "argparse._SubParsersAction", global_opts: argparse.ArgumentParser, *, verb_help: str, report_help: str
 ) -> argparse.ArgumentParser:
     """
-    The `refactor` verb's parser with its `report` positional; the dialect adds
-    its own options.
+    The `refactor` verb's parser with its `report` positional and `--root`; the
+    dialect adds its own options.
     """
     refactor_p = subparsers.add_parser("refactor", help=verb_help, parents=[global_opts])
     refactor_p.add_argument("report", nargs="+", help=report_help)
+    refactor_p.add_argument(
+        "--root",
+        default=None,
+        metavar="DIR",
+        help="the directory the report describes (default: the folder beside the report named as its destination)",
+    )
     return refactor_p
 
 
@@ -226,21 +233,24 @@ def existing_file(value: str) -> str:
 
 
 def run_refactor(
-    report_paths: "list[str]", verbose: bool, write: "Callable[[TransferReport, ResolvedRoot], int]"
+    report_paths: "list[str]",
+    verbose: bool,
+    write: "Callable[[TransferReport, ResolvedRoot], int]",
+    *,
+    root: "str | None",
+    records_directories: bool,
 ) -> None:
     """
     The `refactor` command around a dialect's own manifest writer: load the job,
-    then for every destination that exists resolve the report against it and
-    call `write(report, resolved)`, which returns 0 or the exit code of its
-    failure. A destination that fails is reported and the others are still
-    written; the worst code exits (10 for a listed file absent from a
-    destination, for which nothing is written).
+    find the directory it describes (see load_report_root), resolve the report
+    against it and call `write(report, resolved)`, which returns 0 or the exit
+    code of its failure; 10 when a listed path is absent from disk, for which
+    nothing is written.
     """
-    report, roots = load_report_roots(report_paths)
-    code = 0  # includes usage-error 2, which is no ExitCode, hence a plain int
-    for root in roots:
-        resolved = resolve_report_root(report, root, verbose)
-        code = max(code, int(ExitCode.MISSING) if resolved is None else write(report, resolved))
+    report = load_report_root(report_paths, root)
+    (directory,) = report.destinations
+    resolved = resolve_report_root(report, directory, verbose, warn_absent_empty_dirs=records_directories)
+    code = int(ExitCode.MISSING) if resolved is None else write(report, resolved)
     if code:
         sys.exit(code)
 
@@ -260,38 +270,32 @@ def provenance(report: TransferReport, resolved: ResolvedRoot, *, creation_date:
     return report.provenance(disclosures)
 
 
-def load_report_roots(report_paths: "list[str]") -> "tuple[TransferReport, list[str]]":
+def load_report_root(report_paths: "list[str]", root: "str | None" = None) -> TransferReport:
     """
-    Load the report(s), exiting 2 when they are not usable, and return the job
-    with the roots to write for: every destination root the report names that
-    exists on this system - absent ones are warned about, none at all is exit 1.
-    Checksum types no MHL can record are warned about once here.
+    Load the report(s) and return the job retargeted onto the one directory it
+    describes: `root`, else the sibling of the report's folder named as one of
+    its destinations.
     """
+    if root is not None and not os.path.isdir(root):
+        sys.exit(fail(f"--root '{root}' is not a directory"))
     try:
         report = load_job(report_paths)
+        report = locate_root(report) if root is None else retarget(report, root)
     except MhlError as e:
         sys.exit(fail(e))
     for label in report.unsupported_labels:
         sys.stderr.write(f"[WARNING] {label} digests cannot be recorded in an MHL; ignored\n")
-    # A single-file job's .csv names the copied file as its destination (see
-    # mhl_suite.refactor): the manifest then goes into that file's directory.
-    roots = [os.path.dirname(root) if os.path.isfile(root) else root for root in report.destinations]
-    present = [root for root in roots if os.path.isdir(root)]
-    for root in roots:
-        if root not in present:
-            sys.stderr.write(f"[WARNING] destination not found: {root}\n")
-    if not present:
-        sys.stderr.write("Error: none of the report's destinations exists on this system\n")
-        sys.exit(ExitCode.ERROR)
-    return report, present
+    return report
 
 
-def resolve_report_root(report: TransferReport, root: str, verbose: bool) -> "ResolvedRoot | None":
+def resolve_report_root(
+    report: TransferReport, root: str, verbose: bool, *, warn_absent_empty_dirs: bool = False
+) -> "ResolvedRoot | None":
     """
     Check the report's entries under `root` against disk. Directories and OS
-    metadata show as [SKIP] lines (verbose); a listed file absent from disk is
-    an [ERROR] line and makes the root unusable (None) - a manifest attesting
-    to files that are not there would be no manifest at all.
+    metadata show as [SKIP] lines (verbose); absent empty folders as [WARNING]
+    lines (`warn_absent_empty_dirs`) or verbose [SKIP] ones. Any other listed
+    path absent from disk is an [ERROR] line and makes the root unusable (None).
     """
     try:
         resolved = resolve_root(report, root)
@@ -302,9 +306,16 @@ def resolve_report_root(report: TransferReport, root: str, verbose: bool) -> "Re
             print(to_terminal_sep(f"[SKIP] {rel} (directory)"))
         for rel, reason in resolved.skipped:
             print(to_terminal_sep(f"[SKIP] {rel} ({reason})"))
-    for rel in resolved.missing:
-        print(to_terminal_sep(f"[ERROR] missing file: {rel}"))
-    if resolved.missing:
+        if not warn_absent_empty_dirs:
+            for rel in resolved.absent_empty_directories:
+                print(to_terminal_sep(f"[SKIP] {rel} (empty directory, not on disk)"))
+    if warn_absent_empty_dirs:
+        for rel in resolved.absent_empty_directories:
+            sys.stderr.write(to_terminal_sep(f"[WARNING] missing directory: {rel}") + "\n")
+    absent = [(rel, "directory") for rel in resolved.missing_directories] + [(rel, "file") for rel in resolved.missing]
+    for rel, kind in sorted(absent, key=lambda a: sort_key(a[0], is_dir=a[1] == "directory")):
+        print(to_terminal_sep(f"[ERROR] missing {kind}: {rel}"))
+    if absent:
         return None
     if not resolved.files:
         sys.stderr.write(f"Error: the report lists no files under '{root}'\n")

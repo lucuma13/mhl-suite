@@ -248,13 +248,13 @@ def flatten(path: str, destination: str, verbose: bool) -> None:
         print(f"Updated collection: {collection}")
 
 
-def refactor(report_paths: "list[str]", verbose: bool) -> None:
+def refactor(report_paths: "list[str]", verbose: bool, root: "str | None" = None) -> None:
     """
     Initiate an ASC MHL history from an offload tool's transfer report: digests
     and dates are refactored from the report, the exact size comes from a stat
     of each file (and the dates too where the report has none) - all of it
-    disclosed in creatorinfo's <comment>. One history per destination the
-    report names; an existing history is exit 2.
+    disclosed in creatorinfo's <comment>. The history goes into the directory
+    the report describes.
     """
 
     def write(report: TransferReport, resolved: ResolvedRoot) -> int:
@@ -262,7 +262,7 @@ def refactor(report_paths: "list[str]", verbose: bool) -> None:
             sys.stderr.write(
                 f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))})\n"
             )
-            sys.exit(2)  # the same report for every destination: no point going on
+            sys.exit(2)
         try:
             manifest = initiate_from_records(
                 resolved.root,
@@ -277,7 +277,7 @@ def refactor(report_paths: "list[str]", verbose: bool) -> None:
             print(f"Created new generation: {manifest}")
         return 0
 
-    run_refactor(report_paths, verbose, write)
+    run_refactor(report_paths, verbose, write, root=root, records_directories=True)
 
 
 # -----------------------------------------------------------------------------
@@ -408,7 +408,7 @@ def _main() -> None:
         verb_help="refactor a transfer report into an ASC MHL history",
         report_help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
     )
-    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose))
+    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose, a.root))
 
     add_schema_check_parser(
         subparsers,

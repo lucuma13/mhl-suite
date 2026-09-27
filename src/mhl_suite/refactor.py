@@ -18,14 +18,16 @@ resolve_root() hands the writers complete MediaRecords (mhl_suite.record).
 Never prints, never exits: problems raise ReportError with a CLI-ready message.
 """
 
+import bisect
 import csv
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
-from mhl_suite.algorithms import ASC_FORMATS, asc_canonical_name
+from mhl_suite._exit_codes import ExitCode
+from mhl_suite.algorithms import ALGORITHMS, ASC_FORMATS, asc_canonical_name
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import normalization_variant_on_disk, relative_posix
@@ -299,6 +301,84 @@ def _merge_shotput_pair(report: TransferReport, companion: TransferReport) -> Tr
     )
 
 
+def locate_root(report: TransferReport) -> TransferReport:
+    """
+    The report read against the directory it describes, found beside it: the
+    report's folder has a sibling named as one of the report's destinations
+    (ShotPut's `<job>_Reports`, OffShoot's `Transfer_Logs`, both written beside
+    the destination).
+    """
+    folders = list(dict.fromkeys(os.path.dirname(os.path.abspath(p)) for p in (report.path, report.companion) if p))
+    names: list[str] = []
+    found: list[tuple[int, str]] = []
+    for index in range(len(report.destinations)):
+        base = _destination_base(report, index)
+        name = os.path.basename(base)
+        if name not in names:
+            names.append(name)
+        for folder in folders:
+            candidate = os.path.join(os.path.dirname(folder), name)
+            if os.path.isdir(candidate):
+                if candidate == base:
+                    return retarget(report, candidate, index)
+                found.append((index, candidate))
+    if found:
+        index, candidate = found[0]
+        return retarget(report, candidate, index)
+    if not names:
+        raise ReportError("names no destination", subject=report.name)
+    raise ReportError(
+        f"has no sibling named {' or '.join(repr(n) for n in names)}",
+        subject=folders[0],
+        hint="Pass --root with the directory the report describes.",
+        code=ExitCode.ERROR,
+    )
+
+
+def retarget(report: TransferReport, root: str, index: int = 0) -> TransferReport:
+    """
+    The report read against `root`, the directory standing in for its
+    destination number `index` + 1 (Destination 1 by default) - the copy beside
+    the report, or one named with --root. Each item keeps that destination's
+    entry, re-rooted onto `root` with its path below the destination root
+    unchanged; the other destinations are dropped (their rows carry the same
+    digests).
+    """
+    root = os.path.normpath(os.path.abspath(root))
+    if len(report.destinations) <= index:
+        raise ReportError("names no destination", subject=report.name)
+    base = _destination_base(report, index)
+    items: list[ReportItem] = []
+    for item in report.items:
+        if len(item.destinations) <= index:
+            continue
+        entry = item.destinations[index]
+        path = os.path.normpath(entry.path)
+        if not _is_within(path, base):
+            raise ReportError(f"lists '{entry.path}' outside its destination '{base}'", subject=report.name)
+        moved = replace(entry, path=os.path.normpath(os.path.join(root, os.path.relpath(path, base))))
+        items.append(ReportItem(item.source, [moved]))
+    return replace(
+        report,
+        destinations=[root],
+        items=items,
+        explicit_destinations=True,
+    )
+
+
+def _destination_base(report: TransferReport, index: int) -> str:
+    """
+    The root of destination `index` as the report gives it - except that a
+    one-file .csv job's inferred destination is the copied file itself (see
+    _shotput_csv_destinations), whose directory is the root.
+    """
+    base = os.path.normpath(report.destinations[index])
+    paths = [os.path.normpath(item.destinations[index].path) for item in report.items if len(item.destinations) > index]
+    if not report.explicit_destinations and paths == [base]:
+        return os.path.dirname(base)
+    return base
+
+
 def _is_within(path: str, root: str) -> bool:
     return path == root or path.startswith(root + os.sep)
 
@@ -552,7 +632,10 @@ class ResolvedRoot:
     files: "list[MediaRecord]"
     directories: "list[str]"  # rel paths of the report's directory rows (optional in ShotPutPro)
     skipped: "list[tuple[str, str]]"  # (rel path, reason) - OS metadata the suite never records
-    missing: "list[str]"  # rel paths the report lists that are not on disk
+    missing: "list[str]"  # rel paths of files the report lists that are not on disk
+    # rel paths of directories the report lists that are not on disk
+    missing_directories: "list[str]"
+    absent_empty_directories: "list[str]"
     formats: "list[str]"  # the canonical digest formats every file carries, report order
     date_source: str  # the report's (see TransferReport.date_source)
 
@@ -575,7 +658,11 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     directories: list[str] = []
     skipped: list[tuple[str, str]] = []
     missing: list[str] = []
+    missing_directories: list[str] = []
+    absent_empty_directories: list[str] = []
     seen: set[str] = set()
+    by_path = {os.path.normpath(e.path): e for item in report.items for e in item.destinations}
+    listed = sorted(by_path)
 
     for item in report.items:
         for entry in item.destinations:
@@ -588,7 +675,13 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
             if not os.path.lexists(abs_path):
                 variant = normalization_variant_on_disk(abs_path)
                 if variant is None:
-                    missing.append(relative_posix(abs_path, root))
+                    rel = relative_posix(abs_path, root)
+                    if _holds_no_file(abs_path, listed, by_path):
+                        absent_empty_directories.append(rel)
+                    elif _rows_beneath(abs_path, listed):
+                        missing_directories.append(rel)
+                    else:
+                        missing.append(rel)
                     continue
                 abs_path = variant
             rel = relative_posix(abs_path, root)
@@ -614,12 +707,61 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     directories.sort(key=lambda d: sort_key(d, is_dir=True))
     skipped.sort(key=lambda s: sort_key(s[0]))
     missing.sort(key=sort_key)
+    missing_directories.sort(key=lambda d: sort_key(d, is_dir=True))
+    absent_empty_directories.sort(key=lambda d: sort_key(d, is_dir=True))
 
     formats = list(files[0].digests) if files else []
     for f in files:
         if set(f.digests) != set(formats):
             raise ReportError(f"lacks {', '.join(formats)} (inconsistent checksum columns)", subject=f.path)
-    return ResolvedRoot(root, files, directories, skipped, missing, formats, report.date_source)
+    return ResolvedRoot(
+        root,
+        files,
+        directories,
+        skipped,
+        missing,
+        missing_directories,
+        absent_empty_directories,
+        formats,
+        report.date_source,
+    )
+
+
+def _holds_no_file(path: str, listed: "list[str]", by_path: "dict[str, ReportEntry]") -> bool:
+    """
+    Whether the report shows `path` to hold no file: every row at or below it
+    that has no row beneath it - `path` itself when it is such a row - carries
+    only its formats' digests of no input. ShotPut's folder digest is the ASC
+    content hash of the folder's children, so an empty folder's is that of
+    nothing, and a folder of empty folders lists them beneath it. `listed` is
+    every destination path, sorted; `by_path` their entries.
+    """
+    below = _rows_beneath(path, listed)
+    subtree = [path, *below]
+    leaves = [p for p in subtree if not any(q.startswith(p + os.sep) for q in below)]
+    return all(
+        bool(by_path[leaf].digests) and all(_is_empty_digest(f, d) for f, d in by_path[leaf].digests.items())
+        for leaf in leaves
+    )
+
+
+def _rows_beneath(path: str, listed: "list[str]") -> "list[str]":
+    """The paths in `listed` (sorted) strictly below `path`."""
+    prefix = path + os.sep
+    start = bisect.bisect_left(listed, prefix)
+    below = []
+    for other in listed[start:]:
+        if not other.startswith(prefix):
+            break
+        below.append(other)
+    return below
+
+
+def _is_empty_digest(fmt: str, digest: str) -> bool:
+    """Whether `digest` is `fmt`'s digest of no input (hex case-insensitively, C4 exactly)."""
+    algo = ALGORITHMS[fmt]
+    empty = algo.factory().hexdigest()
+    return digest.lower() == empty if algo.hex_encoded else digest == empty
 
 
 # -----------------------------------------------------------------------------
