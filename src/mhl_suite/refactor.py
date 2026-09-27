@@ -157,15 +157,24 @@ def _digests(path: str, labelled: "Iterable[tuple[str, str]]", unsupported: "lis
     return out
 
 
+# ShotPut's closed set of checksum types. Which ones an MHL can record is the
+# alias table's call. Other per-file key are clip metadata and skipped
+# unannounced.
+_SHOTPUT_CHECKSUMS = ("MD5", "SHA-1", "xxHash64", "xxHash3-64", "xxHash-128", "C4", "SHA-2 256", "SHA-2 512", "CRC-32")
+_NON_ALNUM = re.compile(r"[^a-z0-9]")
+_SHOTPUT_CHECKSUM_KEYS = frozenset(_NON_ALNUM.sub("", label.lower()) for label in _SHOTPUT_CHECKSUMS)
+
+
+def _is_shotput_checksum(label: str) -> bool:
+    return _NON_ALNUM.sub("", label.lower()) in _SHOTPUT_CHECKSUM_KEYS
+
+
 # -----------------------------------------------------------------------------
 # Parsing
 # -----------------------------------------------------------------------------
 
 SHOTPUT, OFFSHOOT = "ShotPutPro", "OffShoot"
 
-_CSV_FIXED_COLUMNS = frozenset(
-    {"Group", "Name", "Path", "Size", "Date Created", "Date Modified", "Status", "Reference File"}
-)
 # An entry line of the ShotPut .txt: unindented, an absolute posix path or a
 # Windows drive path (accepted so a Windows report fails loudly rather than
 # parsing to nothing - resolving its paths is not supported).
@@ -320,11 +329,11 @@ def _iso_cell(value: "str | None") -> "datetime | None":
 def _parse_shotput_csv(text: str) -> _Parsed:
     """
     Rows of one Group are one item: the first row is the source, the following
-    rows its destinations in order. Checksum columns are every header outside
-    the fixed set.
+    rows its destinations in order. Checksum columns are the headers naming a
+    checksum type; the others are clip metadata.
     """
     reader = csv.DictReader(text.splitlines())
-    labels = [h for h in (reader.fieldnames or []) if h not in _CSV_FIXED_COLUMNS]
+    labels = [h for h in (reader.fieldnames or []) if _is_shotput_checksum(h)]
     unsupported: list[str] = []
     groups: dict[str, list[ReportEntry]] = {}
     for row in reader:
@@ -452,6 +461,8 @@ class _TxtEntry:
         elif key in _TXT_METADATA_KEYS:
             if key in _TXT_DATE_KEYS:
                 self.sides[-1 if depth >= _TXT_DESTINATION_DEPTH else 0].dates[key] = value
+        elif not _is_shotput_checksum(key):
+            pass
         elif depth == _TXT_SOURCE_DEPTH:
             self.source.pairs.append((key, value))
         elif depth >= _TXT_DESTINATION_DEPTH and self.destinations:

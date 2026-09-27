@@ -256,14 +256,14 @@ class TestRefactorContract:
         assert tool.manifests(dest) == []
 
     def test_unsupported_checksum_is_warned_and_the_rest_used(self, tool, tmp_path):
-        (dest,), report = report_job(tmp_path, labels=("SHA256", "MD5"))
+        (dest,), report = report_job(tmp_path, labels=("SHA-2 256", "MD5"))
         rc, _, err = tool.run(["refactor", report])
         assert rc == 0
-        assert err == "[WARNING] SHA256 digests cannot be recorded in an MHL; ignored\n"
+        assert err == "[WARNING] SHA-2 256 digests cannot be recorded in an MHL; ignored\n"
         assert len(tool.manifests(dest)) == 1
 
     def test_only_unsupported_checksums_is_an_error(self, tool, tmp_path):
-        (dest,), report = report_job(tmp_path, labels=("SHA256",))
+        (dest,), report = report_job(tmp_path, labels=("SHA-2 256",))
         rc, _, err = tool.run(["refactor", report])
         assert rc == 2
         assert "no checksum a" in err  # "...a classic MHL can record" / "...an ASC MHL can record"

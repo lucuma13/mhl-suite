@@ -61,6 +61,8 @@ class TestParse:
         assert digests["c4"].startswith("c4")
         assert len(digests["c4"]) == 90
         assert (len(digests["xxh3"]), len(digests["xxh128"])) == (16, 32)
+        media = report.items[0]
+        assert set(media.source.digests) == set(media.destinations[0].digests) == set(digests)
         assert sorted(report.unsupported_labels) == ["CRC-32", "SHA-2 256", "SHA-2 512"]
 
     def test_txt_and_csv_agree(self):
@@ -152,9 +154,9 @@ class TestParse:
     def test_unsupported_labels_are_collected(self, tmp_path, suffix):
         src, dst = tmp_path / "card", tmp_path / "copy"
         make_tree(dst, {"a.bin": b"a"})
-        report = make_shotput_report(tmp_path / f"r.{suffix}", src, [dst], ["a.bin"], labels=("SHA256", "MD5"))
+        report = make_shotput_report(tmp_path / f"r.{suffix}", src, [dst], ["a.bin"], labels=("SHA-2 256", "MD5"))
         parsed = parse_report(str(report))
-        assert parsed.unsupported_labels == ["SHA256"]
+        assert parsed.unsupported_labels == ["SHA-2 256"]
         assert list(parsed.items[-1].source.digests) == ["md5"]
 
 

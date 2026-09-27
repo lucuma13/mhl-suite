@@ -36,6 +36,17 @@ Details for root source: Transfer
 	SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
 	C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
 	CRC-32: 1a960ca5
+	Audio Bit Rate: 1.5 MB/s
+	Audio Format: Linear PCM
+	Camera Model: Blackmagic
+	Codec: Apple ProRes 4444
+	Frame Rate: 23.98 FPS
+	Media Format: QuickTime
+	Sample Rate: 48 kHz
+	Timecode: 00:03:57:20
+	Total Frames: 155
+	Video Duration: 0:00:06
+	Video Resolution: HD - 1920 x 1080
 	Destination 1: /Volumes/RAID/Transfer/subfolder/Clip 2.mov
 		Size: 2 MB
 		Created: 15/09/2026, 19:33
@@ -120,6 +131,17 @@ Details for root source: Transfer
 	SHA-2 512: 890bfbc6d02f7e9fdfc5734931240c9e658c30de61324161a994cc8f49c2cc94df1687ae31d6d55c726b763676f32cd00c08659def55bf0fea69535221f6bf07
 	C4: c43jvNoCx99BVzC3XyZGmsj5m9L2mvUw62jb6odY17yH1T87pKUH7FSN1zC45mGetiMNZYUQFRW8Cf2zc85L3SuHh8
 	CRC-32: 1a960ca5
+	Audio Bit Rate: 1.5 MB/s
+	Audio Format: Linear PCM
+	Camera Model: Blackmagic
+	Codec: Apple ProRes 4444
+	Frame Rate: 23.98 FPS
+	Media Format: QuickTime
+	Sample Rate: 48 kHz
+	Timecode: 00:04:04:12
+	Total Frames: 281
+	Video Duration: 0:00:11
+	Video Resolution: HD - 1920 x 1080
 	Destination 1: /Volumes/RAID/Transfer/Clip 1.mov
 		Size: 2 MB
 		Created: 15/09/2026, 19:33
