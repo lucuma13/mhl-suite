@@ -34,6 +34,7 @@ from mhl_suite.ascmhl_generate import (
     append_generation,
     latest_dir_entries,
     record_in_directory_file,
+    records_directory,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import (
@@ -47,11 +48,12 @@ from mhl_suite.ascmhl_history import (
     merged_ignore_patterns,
     resolve_file,
     scan_disk_files,
+    scope_path,
 )
-from mhl_suite.osutils import normalization_hint, resolve_on_disk, seal_context, unreadable_message
+from mhl_suite.osutils import normalization_hint, resolve_on_disk, seal_context, unreadable_message, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
-from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport
+from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport, verify_exit_code
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
 
@@ -193,7 +195,17 @@ def _rehashed_file_entry(
     if original is None:
         return None
     fmt, expected = original
-    computed = hashing.get_hashes(os.fspath(root / old_rel), [ASC_FORMATS[fmt].factory])[0]
+    try:
+        computed = hashing.get_hashes(os.fspath(root / old_rel), [ASC_FORMATS[fmt].factory])[0]
+        stat_result = (root / old_rel).stat()
+    except FileNotFoundError:
+        entries.append(VerifyEntry(path=old_rel, status=Status.MISSING))
+        return None
+    except OSError as exc:
+        entries.append(
+            VerifyEntry(path=old_rel, status=Status.ERROR, error=ErrorKind.IO, detail=unreadable_message(old_rel, exc))
+        )
+        return None
     hashdate = iso_timestamp(datetime.now(UTC))
     check = asc_check(fmt, expected)
     matched = check is not None and check.matches(computed)
@@ -205,7 +217,6 @@ def _rehashed_file_entry(
             recorded_size=resolved.size,
         )
     )
-    stat_result = (root / old_rel).stat()
     created, modified = file_dates(stat_result)
     return MediaRecord(
         path=new_rel,
@@ -217,17 +228,48 @@ def _rehashed_file_entry(
     )
 
 
-def _copied_dir_entry(history: History, old_rel: str, new_rel: str) -> "MediaRecord | None":
+def _recorded_beneath_is_complete(history: History, root: Path, rel: str, recorded: "set[str]") -> bool:
     """
-    The directoryhash record for a renamed directory: content/structure
-    copied from the latest recorded values - a pure rename cannot change
-    either, since a directory's own name is not part of its own hashes (spec
-    6.5.2, whose example does exactly this). None when the history never
-    recorded hashes for the directory.
+    Whether the history's records still describe everything beneath `rel` on
+    disk: the latest generation recorded this directory's own hashes, and every
+    non-ignored file under it is one of `recorded`.
+
+    Both halves are needed before a recorded directory hash may be copied
+    forward. A file added since the last generation is unrecorded, so nothing
+    else in the rename would notice it - yet it changes the directory's hashes
+    (they fold over every child), which would make the copied value a lie. A
+    generation that recorded files but no directory hashes leaves the newest
+    hashes older than the newest records, with the same result. A nested
+    history below counts as incomplete: its files are not this history's
+    records, so we cannot tell whether they moved.
     """
+    latest = history.generations[-1] if history.generations else None
+    own = latest.by_path.get(rel) if latest is not None else None
+    if own is None or not own.dir_content or not own.dir_structure:
+        return False
+    ignore = IgnoreMatcher(History(root=history.root, generations=history.generations))
+
+    def skip(_abs_path: str, walked: str, is_dir: bool) -> bool:
+        scoped = scope_path(rel, walked)
+        return ignore.match_file(scoped + "/" if is_dir else scoped)
+
+    tree = walk_tree(os.fspath(root / rel), skip=skip)
+    return all(scope_path(rel, walked) in recorded for _abs, walked, _stat in tree.ordered_files())
+
+
+def _copied_dir_entry(
+    history: History, root: Path, old_rel: str, new_rel: str, recorded: "set[str]"
+) -> "MediaRecord | None":
+    """
+    The directoryhash record for a renamed directory: content/structure copied
+    from the latest recorded values. None when the history never recorded hashes
+    for the directory.
+    """
+    if not records_directory(history, old_rel):
+        return None  # never recorded as a directory: there is no rename to map
     content, structure = latest_dir_entries(history, old_rel)
-    if not content or not structure:
-        return None
+    if not _recorded_beneath_is_complete(history, root, old_rel, recorded):
+        content, structure = {}, {}
     return MediaRecord(
         path=new_rel,
         previous_path=old_rel,
@@ -274,23 +316,25 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []
     records: list[MediaRecord] = []
+    recorded_files = {r.path for r in moved if not r.is_directory}
     for r in moved:
         moved_new = new_rel + r.path[len(old_rel) :]
         if r.is_directory:
-            copied = _copied_dir_entry(history, r.path, moved_new)
+            copied = _copied_dir_entry(history, history_root, r.path, moved_new, recorded_files)
         else:
             copied = _rehashed_file_entry(history, history_root, r.path, moved_new, entries)
         if copied is not None:
             records.append(copied)
     if is_directory and all(not (d.is_directory and d.path == new_rel) for d in records):
-        copied = _copied_dir_entry(history, old_rel, new_rel)
+        copied = _copied_dir_entry(history, history_root, old_rel, new_rel, recorded_files)
         if copied is not None:
             records.append(copied)
 
-    if any(e.status == Status.MISMATCH for e in entries):
+    code = verify_exit_code(entries)
+    if code != ExitCode.OK:
         return None, VerifyReport(
             entries=entries,
-            code=ExitCode.HASH_MISMATCH,
+            code=code,
             notices=["[ERROR] rename aborted: verification failed, nothing was renamed"],
         )
 

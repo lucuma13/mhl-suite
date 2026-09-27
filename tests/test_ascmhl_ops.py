@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite import ascmhl_history, hashing
+from mhl_suite.algorithms import ASC_FORMATS
 from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, generate_ascmhl
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
 from mhl_suite.verify import Status
@@ -172,6 +173,83 @@ class TestRenameDirectory:
         assert "<previousPath>Clips/Sub/b.mov</previousPath>" in text
         assert ascmhl_history.verify_ascmhl(root).code == 0
 
+    def test_stale_directory_hashes_are_not_carried_forward(self, tmp_path):
+        """
+        The copy is only as good as the recorded values. A file added since the
+        last generation is unrecorded, so nothing else in the rename notices it
+        - but it changes the directory's hashes, so the copied pair would be a
+        lie.
+        """
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        (root / "Clips" / "new.mov").write_bytes(b"nn")  # added, never recorded
+
+        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+        assert report.code == 0
+        assert manifest is not None
+        dirhash = re.search(
+            r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", manifest.read_text(), re.DOTALL
+        )
+        assert dirhash is not None
+        assert "<previousPath>Clips</previousPath>" in dirhash.group(0)  # the rename is still tracked
+        assert "<xxh64" not in dirhash.group(0), "a pair that no longer describes the directory must not be asserted"
+        assert ascmhl_schema_report(str(manifest))[0] == 0
+
+        # The next generation records the directory as it really is.
+        result = generate(root)
+        text = result.manifests_written[-1].read_text()
+        # generate writes the path with its date attributes; rename writes it bare.
+        fresh = re.search(r"<directoryhash>.*?<path[^>]*>Footage</path>.*?</directoryhash>", text, re.DOTALL)
+        assert fresh is not None
+        assert "<xxh64" in fresh.group(0)
+
+    def test_a_generation_without_directory_hashes_also_blocks_the_copy(self, tmp_path):
+        """
+        The same hazard from the other direction: the newest records are newer
+        than the newest directory hashes, so those hashes are already behind.
+        """
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        (root / "Clips" / "b.mov").write_bytes(b"bb")
+        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",), directory_hashes=False))
+
+        manifest, _report = rename_ascmhl(root / "Clips", root / "Footage")
+        assert manifest is not None
+        dirhash = re.search(
+            r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", manifest.read_text(), re.DOTALL
+        )
+        assert dirhash is not None
+        assert "<previousPath>Clips</previousPath>" in dirhash.group(0)
+        assert "<xxh64" not in dirhash.group(0)
+
+    def test_a_directory_recorded_without_hashes_still_tracks_the_rename(self, tmp_path):
+        """
+        `ascmhl create -n` records directories with empty content/structure, and
+        so does our own guard. The rename must still map the old path to the new
+        one - without that record the old path stays recorded and every later
+        verify reports it missing.
+        """
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        # Restate the directory the way a -n history does: recorded, no hashes.
+        manifest = max((root / "ascmhl").glob("[0-9]*.mhl"))
+        text = manifest.read_text()
+        manifest.write_text(re.sub(r"<content>.*?</content>", "<content/>", text, flags=re.DOTALL))
+        text = manifest.read_text()
+        manifest.write_text(re.sub(r"<structure>.*?</structure>", "<structure/>", text, flags=re.DOTALL))
+
+        # the chain records the manifest's hash, so re-chain it before loading
+        chain = root / "ascmhl" / "ascmhl_chain.xml"
+        digest = hashing.get_hashes(str(manifest), [ASC_FORMATS["c4"].factory])[0]
+        chain.write_text(re.sub(r"<c4>[^<]+</c4>", f"<c4>{digest}</c4>", chain.read_text()))
+
+        new_manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+        assert report.code == 0
+        assert new_manifest is not None
+        dirhash = re.search(
+            r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", new_manifest.read_text(), re.DOTALL
+        )
+        assert dirhash is not None, "the rename must be recorded even with no hashes to carry"
+        assert "<previousPath>Clips</previousPath>" in dirhash.group(0)
+        assert ascmhl_history.verify_ascmhl(root).code == 0, "the old path must not read as missing"
+
     def test_reference_tool_verifies_after_our_directory_rename(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
         rename_ascmhl(root / "Clips", root / "Footage")
@@ -192,6 +270,23 @@ class TestRenameValidation:
         generate(base)
         with pytest.raises(AscmhlGenerateError, match="across ASC MHL history boundaries"):
             rename_ascmhl(base / "A001" / "c1.mov", base / "c1.mov")
+
+    def test_a_deleted_recorded_file_aborts_the_rename(self, tmp_path):
+        """
+        A file the history records but disk no longer has is a finding, not a
+        traceback: the rename aborts with nothing moved and no generation
+        written, exactly as a mismatch does.
+        """
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
+        (root / "Clips" / "b.mov").unlink()
+
+        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+
+        assert manifest is None
+        assert report.code == 10  # missing, not 11
+        assert statuses(report) == {"Clips/a.mov": Status.OK, "Clips/b.mov": Status.MISSING}
+        assert not (root / "Footage").exists(), "nothing may move when the rename aborts"
+        assert len(list((root / "ascmhl").glob("[0-9]*.mhl"))) == 1, "no generation may be written on abort"
 
     def test_rejects_unrecorded_existing_and_ascmhl_targets(self, tmp_path):
         root = generated_tree(tmp_path, {"a.txt": b"x", "b.txt": b"y"})

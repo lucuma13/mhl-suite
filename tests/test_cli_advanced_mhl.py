@@ -630,7 +630,6 @@ class TestRefactor:
         assert ascmhl_cli(["refactor", report])[0] == 0
         tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
         assert tree.findtext(f".//{self.NS}process") == "transfer"
-        assert "; directory hashes derived from the report's digests; " in (tree.findtext(f".//{self.NS}comment") or "")
         hashes = tree.findall(f".//{self.NS}hash")
         assert [h.findtext(f"{self.NS}path") for h in hashes] == ["Clips/a.mov", "b.txt"]
         path = _find(hashes[0], f"{self.NS}path")
@@ -639,31 +638,20 @@ class TestRefactor:
         digest = _find(hashes[0], f"{self.NS}xxh64")
         assert (digest.text, digest.get("action")) == (xxhash.xxh64(b"data of Clips/a.mov").hexdigest(), "original")
         assert digest.get("hashdate") is not None
-        assert tree.find(f".//{self.NS}roothash") is not None
         assert "Thumbs.db" in [p.text for p in tree.findall(f".//{self.NS}pattern")]
 
-    @pytest.mark.parametrize(
-        ("fmt", "directories"), [(("shotput", "csv"), ["Clips", "Clips/empty"]), (("offshoot", "txt"), ["Clips"])]
-    )
-    def test_only_what_the_report_lists_is_recorded(self, ascmhl_cli, tmp_path, fmt, directories):
+    @pytest.mark.parametrize("fmt", REPORT_FORMATS)
+    def test_only_what_the_report_lists_is_recorded(self, ascmhl_cli, tmp_path, fmt):
         """
-        The generation attests to the report. ShotPut's optional folder rows get
-        the empty one recorded; an OffShoot log names directories only inside
-        file paths, so the empty folder is absent.
+        The generation attests to the report.
         """
         dest, report = _job(tmp_path, fmt=fmt)
         (dest / "added-later.txt").write_bytes(b"x")
         assert ascmhl_cli(["refactor", report])[0] == 0
         tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
         assert [h.findtext(f"{self.NS}path") for h in tree.findall(f".//{self.NS}hash")] == ["Clips/a.mov", "b.txt"]
-        assert [d.findtext(f"{self.NS}path") for d in tree.findall(f".//{self.NS}directoryhash")] == directories
-
-    def test_no_directory_hashes(self, ascmhl_cli, tmp_path):
-        dest, report = _job(tmp_path)
-        assert ascmhl_cli(["refactor", "--no-directory-hashes", report])[0] == 0
-        tree = etree.parse(str(next((dest / "ascmhl").glob("*.mhl"))))
-        assert tree.find(f".//{self.NS}roothash") is None
         assert tree.findall(f".//{self.NS}directoryhash") == []
+        assert tree.find(f".//{self.NS}roothash") is None
 
     def test_existing_history_is_refused(self, ascmhl_cli, tmp_path):
         dest, report = _job(tmp_path)

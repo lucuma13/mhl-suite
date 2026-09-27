@@ -24,10 +24,12 @@ from mhl_suite.ascmhl_generate import (
     GenerateOptions,
     ManifestOut,
     generate_ascmhl,
+    latest_dir_entries,
     manifest_filename,
     write_directory_file,
     write_manifest,
 )
+from mhl_suite.ascmhl_history import Generation, History
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
@@ -548,6 +550,55 @@ class TestReferenceToolInterop:
             return re.findall(r">([^<\s]+)</", block(r"<roothash>.*?</roothash>", text))
 
         assert roothash_digests(ours) == roothash_digests(refs)
+
+
+class TestLatestDirEntries:
+    """
+    A directory's recorded pair comes from one generation - spec 6.5.2 requires
+    both halves to carry the same formats, and a pair describes one moment.
+    """
+
+    @staticmethod
+    def _gen(number, content, structure):
+        rec = MediaRecord(
+            path="Clips",
+            is_directory=True,
+            dir_content=[HashEntry(f, d) for f, d in content],
+            dir_structure=[HashEntry(f, d) for f, d in structure],
+        )
+        return Generation(number=number, file_path=Path(f"/x/{number}.mhl"), records=[rec], ignore_patterns=[])
+
+    def _history(self, *generations):
+        return History(root=Path("/x"), generations=list(generations))
+
+    def test_a_format_recorded_on_one_side_only_is_dropped(self):
+        """A manifest that already breaks 6.5.2 must not push the breakage into ours."""
+        gen = self._gen(1, [("md5", "c" * 32), ("xxh64", "3" * 16)], [("xxh64", "4" * 16)])
+        content, structure = latest_dir_entries(self._history(gen), "Clips")
+        assert (content, structure) == ({"xxh64": "3" * 16}, {"xxh64": "4" * 16})
+
+    def test_halves_are_never_assembled_across_generations(self):
+        """
+        The older generation carries md5 for both halves, the newer only xxh64.
+        Filling md5 in from the older one would pair hashes of two different
+        states, so the newer generation's pair stands alone.
+        """
+        old = self._gen(1, [("md5", "a" * 32), ("xxh64", "1" * 16)], [("md5", "b" * 32), ("xxh64", "2" * 16)])
+        new = self._gen(2, [("xxh64", "3" * 16)], [("xxh64", "4" * 16)])
+        content, structure = latest_dir_entries(self._history(old, new), "Clips")
+        assert (content, structure) == ({"xxh64": "3" * 16}, {"xxh64": "4" * 16})
+
+    def test_a_generation_without_usable_hashes_falls_through_to_an_older_one(self):
+        """An empty pair (`create -n`, or our own rename guard) records nothing to carry."""
+        old = self._gen(1, [("xxh64", "1" * 16)], [("xxh64", "2" * 16)])
+        empty = self._gen(2, [], [])
+        assert latest_dir_entries(self._history(old, empty), "Clips") == ({"xxh64": "1" * 16}, {"xxh64": "2" * 16})
+        assert latest_dir_entries(self._history(empty), "Clips") == ({}, {})
+
+    def test_failed_entries_never_count(self):
+        gen = self._gen(1, [("xxh64", "1" * 16)], [("xxh64", "2" * 16)])
+        gen.records[0].dir_content[0] = HashEntry("xxh64", "9" * 16, "failed")
+        assert latest_dir_entries(self._history(gen), "Clips") == ({}, {})
 
 
 def _file_entry(path, hashes, previous_path=None):

@@ -380,11 +380,7 @@ def _probe_slots(paths: list[str], sizes: list[int], stream_count: int) -> "list
     seek-collapse signal the probe exists to catch still fires.
 
     Only files that can feed a stream its share of the byte floor are
-    candidates (all files when none can): a sidecar (a clip's .xml, a card's
-    MEDIAPRO.xml) ends its stream within one read, silently shrinking the probe
-    to fewer real streams - on a spinning disk two streams over neighbouring
-    clips barely seek, so the collapse went unseen and a card offload picked
-    parallel at ~0.75x sequential.
+    candidates (all files when none can).
     """
     cand = list(zip(paths, sizes, strict=True))
     share = _AUTO_PROBE_MIN_BYTES // stream_count

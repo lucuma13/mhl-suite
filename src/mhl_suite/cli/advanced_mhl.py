@@ -248,14 +248,13 @@ def flatten(path: str, destination: str, verbose: bool) -> None:
         print(f"Updated collection: {collection}")
 
 
-def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -> None:
+def refactor(report_paths: "list[str]", verbose: bool) -> None:
     """
     Initiate an ASC MHL history from an offload tool's transfer report: digests
     and dates are refactored from the report, the exact size comes from a stat
-    of each file (and the dates too where the report has none), directory hashes
-    are derived from the refactored digests - all of it disclosed in
-    creatorinfo's <comment>. One history per destination the report names; an
-    existing history is exit 2.
+    of each file (and the dates too where the report has none) - all of it
+    disclosed in creatorinfo's <comment>. One history per destination the
+    report names; an existing history is exit 2.
     """
 
     def write(report: TransferReport, resolved: ResolvedRoot) -> int:
@@ -264,15 +263,12 @@ def refactor(report_paths: "list[str]", directory_hashes: bool, verbose: bool) -
                 f"Error: the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))})\n"
             )
             sys.exit(2)  # the same report for every destination: no point going on
-        derived = {"directory hashes": "derived from the report's digests"} if directory_hashes else {}
         try:
             manifest = initiate_from_records(
                 resolved.root,
                 resolved.files,
                 algorithms=resolved.formats,
-                directories=resolved.directories,
-                directory_hashes=directory_hashes,
-                comment=provenance(report, resolved, creation_date=True, **derived),
+                comment=provenance(report, resolved, creation_date=True),
                 on_line=line_sink(verbose),
             )
         except MhlError as e:
@@ -412,13 +408,7 @@ def _main() -> None:
         verb_help="refactor a transfer report into an ASC MHL history",
         report_help="the offload tool's transfer report, or both reports (.txt and .csv) of a ShotPut Pro job",
     )
-    refactor_p.add_argument(
-        "--no-directory-hashes",
-        dest="directory_hashes",
-        action="store_false",
-        help="skip directory hashes",
-    )
-    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.directory_hashes, a.verbose))
+    refactor_p.set_defaults(func=lambda a: refactor(a.report, a.verbose))
 
     add_schema_check_parser(
         subparsers,

@@ -773,18 +773,28 @@ def _completeness(level: _Level, entries: "list[VerifyEntry]") -> None:
 
 
 def latest_dir_entries(history: History, rel: str) -> "tuple[dict[str, str], dict[str, str]]":
-    """The most recent recorded (content, structure) digests per format for a directory path."""
-    content: dict[str, str] = {}
-    structure: dict[str, str] = {}
+    """
+    The recorded (content, structure) digests per format for a directory path,
+    both taken from the newest generation that records a usable pair.
+    """
     for gen in reversed(history.generations):
         rec = gen.by_path.get(rel)
         if rec is None or not rec.is_directory:
             continue
-        for target, recorded_entries in ((content, rec.dir_content), (structure, rec.dir_structure)):
-            for entry in recorded_entries:
-                if entry.action != "failed":
-                    target.setdefault(entry.fmt, entry.digest)
-    return content, structure
+        content = {e.fmt: e.digest for e in rec.dir_content if e.action != "failed"}
+        structure = {e.fmt: e.digest for e in rec.dir_structure if e.action != "failed"}
+        shared = content.keys() & structure.keys()
+        if shared:
+            return (
+                {f: d for f, d in content.items() if f in shared},
+                {f: d for f, d in structure.items() if f in shared},
+            )
+    return {}, {}
+
+
+def records_directory(history: History, rel: str) -> bool:
+    """Whether any generation records `rel` as a directory."""
+    return any((rec := gen.by_path.get(rel)) is not None and rec.is_directory for gen in history.generations)
 
 
 def _pair_entries(pairs: "dict[str, tuple[str, str]]") -> "tuple[list[HashEntry], list[HashEntry]]":
@@ -975,19 +985,13 @@ def initiate_from_records(
     records: "list[MediaRecord]",
     *,
     algorithms: "Sequence[str]",
-    directories: "Sequence[str]" = (),
-    directory_hashes: bool = True,
     comment: "str | None" = None,
     process: str = "transfer",
     on_line: "OnLine | None" = None,
 ) -> Path:
     """
     Initiate an ASC MHL history for `root` from pre-computed records, reading no
-    media: generation 0001 records every file's digests as `original`, and -
-    unless `directory_hashes` is off - the directory hashes derived from them,
-    with `directories` naming the directories of the scope so empty ones take
-    part in their parent's structure hash exactly as a walk would find them.
-    Returns the manifest path. Never prints, never exits.
+    media. Returns the manifest path. Never prints, never exits.
 
     Raises AscmhlGenerateError for an unusable root, an existing history (a
     refactored generation must not masquerade as a verification - `generate` is
@@ -1011,8 +1015,8 @@ def initiate_from_records(
     merged_ignores = _inherited_ignores(history)
     matcher = IgnoreMatcher(_level_view(history, merged_ignores))
 
-    # The directory tree the directory hashes fold over, built from the
-    # recorded paths (files and explicit directories).
+    # The directory tree the collision guard folds over, built from the
+    # recorded paths.
     tree = _DirItem(rel="", stat=_stat_or_none(root))
     nodes: dict[str, _DirItem] = {"": tree}
 
@@ -1023,10 +1027,6 @@ def initiate_from_records(
             nodes[rel] = node
             node_for(os.path.dirname(rel)).subdirs.append(node)
         return node
-
-    for rel in directories:
-        if rel and not matcher.match_file(rel + "/"):
-            node_for(rel)
 
     files: list[_FileItem] = []
     for record in sorted(records, key=lambda r: sort_key(r.path)):
@@ -1056,17 +1056,11 @@ def initiate_from_records(
     entries: list[VerifyEntry] = []
     for item in level.files:
         _label(level, item, entries, on_line)
-    out_records = level.records
-    root_hash = None
-    if directory_hashes:
-        root_hash = _pair_entries(_directory_hashes(level, GenerateOptions(algorithms, True, ()), out_records))
-
     manifest = ManifestOut(
         creation_date=iso_timestamp(op_start),
         process=process,
         ignore_patterns=merged_ignores,
-        root_hash=root_hash,
-        records=out_records,
+        records=level.records,
         seal_context=seal_context(os.fspath(root)),
         comment=comment,
     )
