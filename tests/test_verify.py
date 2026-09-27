@@ -2,38 +2,16 @@
 The shared verify core (mhl_suite.verify): its semantic result model and its
 renderer.
 
-VerifyReport is the single type both dialects return; the first tests pin its
-derived behaviour (`ok`, the mismatch predicates), independent of either
-engine. render_verify_lines is the only place [OK]/[ERROR] terminal text is
-built; the render tests pin that a semantic VerifyReport reproduces the terminal
-form in both quiet and verbose modes. The engine (verify_records) is exercised
-through the dialect drivers in test_classic_verify / test_ascmhl_history.
+VerifyReport is the single type both dialects return; the first tests pin the
+semantics of its entries (defaults, the hash-mismatch predicate), independent of
+either engine. render_verify_lines is the only place [OK]/[ERROR] terminal text
+is built; the render tests pin that a semantic VerifyReport reproduces the
+terminal form in both quiet and verbose modes. The engine (verify_records) is
+exercised through the dialect drivers in test_classic_verify /
+test_ascmhl_history.
 """
 
-import pytest
-
-from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport, render_verify_lines
-
-
-def _report(kinds, *, code=0):
-    """A VerifyReport whose entries carry the given per-file statuses."""
-    entries = [VerifyEntry(path=f"f{i}", status=s) for i, s in enumerate(kinds)]
-    return VerifyReport(entries=entries, code=code)
-
-
-class TestOk:
-    """`ok` is purely a code==0 predicate, regardless of entries."""
-
-    def test_clean_report_is_ok(self):
-        assert VerifyReport(code=0).ok is True
-
-    @pytest.mark.parametrize("code", [10, 11, 13, 40, 41])
-    def test_any_nonzero_code_is_not_ok(self, code):
-        assert VerifyReport(code=code).ok is False
-
-    def test_ok_ignores_entries(self):
-        # code is the source of truth: a stray entry doesn't flip `ok`.
-        assert _report(["ok"], code=0).ok is True
+from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport, render_verify_lines
 
 
 class TestVerifyEntrySemantics:
@@ -58,11 +36,6 @@ class TestVerifyEntrySemantics:
         bad = HashComparison(tag="md5", expected="aa", computed="bb", ok=False)
         assert VerifyEntry(path="f", status=Status.MISMATCH, hashes=[ok, bad]).hash_mismatch is True
         assert VerifyEntry(path="f", status=Status.OK, hashes=[ok]).hash_mismatch is False
-
-    def test_size_mismatch_requires_both_sizes(self):
-        assert VerifyEntry(path="f", status=Status.MISMATCH, recorded_size=10, actual_size=9).size_mismatch is True
-        assert VerifyEntry(path="f", status=Status.OK, recorded_size=10, actual_size=10).size_mismatch is False
-        assert VerifyEntry(path="f", status=Status.OK, recorded_size=None, actual_size=9).size_mismatch is False
 
 
 class TestRenderMismatchVerboseDetail:
@@ -115,4 +88,40 @@ class TestRenderLines:
             f"[OK] ok.txt  xxh64: {'a' * 16}",
             "[ERROR] size mismatch: bad.txt",
             "        (calc size: 9 | stored size: 4)",
+        ]
+
+
+class TestRenderUnstoredFormat:
+    """
+    A requested format no file of the manifest records is one line for the
+    manifest; the per-file lines stay whenever any file could be checked.
+    """
+
+    @staticmethod
+    def _unstored(path, detail="xxh128"):
+        return VerifyEntry(path=path, status=Status.ERROR, error=ErrorKind.HASH_NOT_STORED, detail=detail)
+
+    def test_no_file_records_it_collapses_to_one_line(self):
+        report = VerifyReport(entries=[self._unstored("a"), self._unstored("b")], code=11)
+        assert render_verify_lines(report, verbose=True) == [
+            "[ERROR] requested hash xxh128 not stored for any of 2 files"
+        ]
+
+    def test_a_file_that_was_hashed_keeps_the_per_file_lines(self):
+        hashed = VerifyEntry(
+            path="c",
+            status=Status.OK,
+            hashes=[HashComparison(tag="xxh128", expected="a", computed="a", ok=True)],
+        )
+        report = VerifyReport(entries=[self._unstored("a"), self._unstored("b"), hashed], code=11)
+        assert render_verify_lines(report, verbose=False) == [
+            "[ERROR] requested hash xxh128 not stored: a",
+            "[ERROR] requested hash xxh128 not stored: b",
+        ]
+
+    def test_differing_missing_formats_keep_the_per_file_lines(self):
+        report = VerifyReport(entries=[self._unstored("a"), self._unstored("b", "md5, xxh128")], code=11)
+        assert render_verify_lines(report, verbose=False) == [
+            "[ERROR] requested hash xxh128 not stored: a",
+            "[ERROR] requested hashes md5, xxh128 not stored: b",
         ]

@@ -14,9 +14,9 @@ never to the raise site, so the line reads the same wherever it comes from.
 
 Subclasses live in the module that raises them, and exist only where a caller
 dispatches on the kind: the history-integrity errors, whose pinned 3x codes are
-part of the tool's contract, and the classic parser's not-a-manifest trio, which
-mhlver presents three different ways. They set `code` and compose the message;
-the CLI catches the base and never enumerates them.
+part of the tool's contract, and the classic parser's failures, which verify
+presents each its own way. They set `code` and compose the message; the CLI
+catches the base and never enumerates them.
 """
 
 from mhl_suite._exit_codes import ExitCode
@@ -43,5 +43,5 @@ class MhlError(Exception):
             self.code = code
 
     def __str__(self) -> str:
-        line = self.message if self.subject is None else f"'{self.subject}' {self.message}"
+        line = (self.message if self.subject is None else f"'{self.subject}' {self.message}").replace("\n", "\n       ")
         return f"{line}\n  {self.hint}" if self.hint else line

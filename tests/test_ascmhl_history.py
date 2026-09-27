@@ -9,9 +9,7 @@ histories in the wild) and hand-written histories (helpers.make_asc_package -
 covering spec-conformant XML no generator here can produce):
 
   - load_history / verify_ascmhl - clean and every failure mode, asserting on
-    the structured VerifyReport and the pinned exit codes (10/11/20/21/30-33).
-  - verify_ascmhl(size_only=True) - the suite's size-only extension, exit 13
-    for a size mismatch, kept distinct from hash mismatch 11.
+    the structured VerifyReport and the pinned exit codes (10/11/20/21/30-34).
   - The spec-mandated behaviours (TestSpecConformance and beyond): rename
     chains across generations, original-or-verified entries vouching, ignore
     pattern scoping, default ignore patterns always applying,
@@ -44,16 +42,6 @@ def _write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     return str(path)
-
-
-def verify_ascmhl_size_only(root, **kwargs):
-    """verify_ascmhl in size-only mode (named to keep each test body to one line)."""
-    return verify.verify_ascmhl(root, size_only=True, **kwargs)
-
-
-def size_entries(package):
-    """{path: VerifyEntry} from a size-only verify of a real, loadable package."""
-    return {e.path: e for e in verify_ascmhl_size_only(package).entries}
 
 
 class TestLoadHistory:
@@ -113,6 +101,14 @@ class TestLoadHistory:
         make_asc_package(root, [[record]])
         rec = verify.load_history(root).generations[0].by_path["a.txt"]
         assert [e.fmt for e in rec.entries] == ["xxh64"]
+
+    def test_tampered_manifest_is_exit_31(self, package):
+        manifest = Path(glob.glob(str(package / "ascmhl" / "*.mhl"))[0])
+        manifest.write_text(manifest.read_text().replace("<creatorinfo>", "<creatorinfo> "))
+        report = verify.verify_ascmhl(package)
+        assert report.code == 31
+        assert report.entries == []
+        assert report.notices
 
     def test_missing_chain_file_is_exit_32(self, package):
         (package / "ascmhl" / "ascmhl_chain.xml").unlink()
@@ -215,7 +211,7 @@ class TestVerifyPackage:
         report = verify.verify_ascmhl(package)
         assert report.code == 11
         entry = next(e for e in report.entries if e.path == "top.txt")
-        assert entry.size_mismatch
+        assert (entry.recorded_size, entry.actual_size) == (6, 16)
         assert entry.hashes == []  # no comparison was ever computed
         assert "top.txt" not in read, "size-mismatched file must not be read for hashing"
 
@@ -562,155 +558,37 @@ class TestSchemaCheck:
         assert code == 1
         assert lines
 
-    def test_missing_bundled_xsd_surfaces_error_code(self, package, monkeypatch):
-        """
-        A broken install (bundled XSD absent) is reported as the generic error
-        code rather than raising out of the schema check.
-        """
-        manifest = glob.glob(str(package / "ascmhl" / "*.mhl"))[0]
-        monkeypatch.setattr(
-            xsd_check, "bundled_xsd_path", lambda name: (_ for _ in ()).throw(FileNotFoundError(f"missing: {name}"))
-        )
-        code, lines = xsd_check.ascmhl_schema_report(manifest)
-        assert code == 1
-        assert lines
-        assert "missing" in lines[0]
 
-    def test_bundled_xsd_path_raises_for_unknown_schema(self):
-        """
-        The path resolver raises FileNotFoundError for a schema name that isn't
-        shipped in the mhl_suite.xsd package.
-        """
-        with pytest.raises(FileNotFoundError, match="Could not locate"):
-            xsd_check.bundled_xsd_path("does-not-exist.xsd")
-
-
-class TestSizeOnlyVerify:
+class TestRecordedSet:
     """
-    verify_ascmhl(size_only=True) compares recorded sizes to disk, reading no
-    media bytes; the history load doubles as the integrity gate.
+    verify_ascmhl covers the recorded verifiable set: original generation sizes,
+    nested child histories, no directory entries, and traversal/stat guards.
     """
-
-    def test_clean_package_passes_without_hashing(self, package):
-        seen = []
-        report = verify_ascmhl_size_only(package, on_progress=seen.append)
-        assert report.code == 0
-        assert set(statuses(report).values()) == {"ok"}
-        assert seen == []  # size-only reads no file bytes, so progress never ticks
-
-    def test_clean_entries_are_flagged_size_only(self, package):
-        report = verify_ascmhl_size_only(package)
-        assert report.size_only_mode
-        assert all(e.size_only for e in report.entries)
-
-    def test_size_change_is_exit_13_not_11(self, package):
-        # Append bytes: the file's hash AND size now differ, but size-only
-        # reports the size mismatch (13) without ever hashing - distinct from
-        # hash 11.
-        (package / "top.txt").write_bytes(b"hello\nplus more\n")
-        report = verify_ascmhl_size_only(package)
-        assert report.code == 13
-        assert statuses(report)["top.txt"] == "mismatch"
-
-    def test_size_mismatch_carries_semantic_sizes(self, package):
-        (package / "top.txt").write_bytes(b"hello\nplus more\n")
-        report = verify_ascmhl_size_only(package)
-        entry = next(e for e in report.entries if e.status == Status.MISMATCH)
-        assert entry.size_mismatch
-        assert entry.recorded_size == len(b"hello\n")
-        assert entry.actual_size == len(b"hello\nplus more\n")
-
-    def test_missing_file_is_exit_10(self, package):
-        (package / "top.txt").unlink()
-        report = verify_ascmhl_size_only(package)
-        assert report.code == 10
-        assert statuses(report)["top.txt"] == "missing"
-
-    def test_integrity_gate_failure_passes_through(self, tmp_path):
-        # No ASC MHL history at all: the history load (which doubles as the
-        # integrity gate) fails (30) before any size check, and its code/notice
-        # surface instead of a size verdict.
-        (tmp_path / "loose.txt").write_bytes(b"x")
-        report = verify_ascmhl_size_only(tmp_path)
-        assert report.code == 30
-        assert report.entries == []
-        assert report.notices
-
-    def test_tampered_manifest_surfaces_gate_error(self, package):
-        # The history load is the integrity gate: corrupting a generation
-        # manifest so it no longer matches its own recorded chain hash makes
-        # the load fail (31), and size-only reports that manifest error instead
-        # of a size verdict.
-        manifest = Path(glob.glob(str(package / "ascmhl" / "*.mhl"))[0])
-        manifest.write_text(manifest.read_text().replace("<creatorinfo>", "<creatorinfo> "))
-        report = verify_ascmhl_size_only(package)
-        assert report.code == 31
-        assert report.entries == []
-        assert report.notices
-
-
-class TestSizeOnlyRecordedSet:
-    """
-    The size-only pass covers exactly the recorded verifiable set: original
-    generation sizes, nested child histories, no directory entries.
-    """
-
-    def test_matching_size_is_ok(self, package):
-        assert size_entries(package)["top.txt"].status == Status.OK
-
-    def test_wrong_size_is_mismatch_with_sizes(self, package):
-        (package / "top.txt").write_bytes(b"x")  # 1 byte on disk, 6 recorded
-        e = size_entries(package)["top.txt"]
-        assert e.status == Status.MISMATCH
-        assert (e.actual_size, e.recorded_size) == (1, 6)
-
-    def test_absent_file_is_missing(self, package):
-        (package / "top.txt").unlink()
-        assert size_entries(package)["top.txt"].status == Status.MISSING
-
-    def test_missing_recorded_size_is_ok_not_a_failure(self, tmp_path):
-        # The size attribute is optional, and some writers omit it for a
-        # 0-byte file (as the fixture generator does here). Absence carries no
-        # meaning, so an existing file with no recorded size is verified for
-        # existence only and passes.
-        pkg = make_package(tmp_path / "pkg", {"empty.mov": b"", "full.mov": b"data"})
-        results = size_entries(pkg)
-        assert results["empty.mov"].status == Status.OK
-        assert results["empty.mov"].recorded_size is None
-        assert results["full.mov"].status == Status.OK
-
-    def test_missing_recorded_size_still_checks_existence(self, tmp_path):
-        # A sizeless record is existence-checked, not blindly passed: if its
-        # file is gone it is still reported missing.
-        pkg = make_package(tmp_path / "pkg", {"empty.mov": b""})
-        (pkg / "empty.mov").unlink()
-        assert size_entries(pkg)["empty.mov"].status == Status.MISSING
 
     def test_directory_and_child_reference_entries_are_skipped(self, package):
         # The recorded set includes the A/ directory hash; only real files
         # carry verifiable content, so the directory entry never leaks into
         # the results.
-        assert set(size_entries(package)) == {"top.txt", "A/a1.txt", "A/a2.txt"}
+        assert set(statuses(verify.verify_ascmhl(package))) == {"top.txt", "A/a1.txt", "A/a2.txt"}
 
     def test_nested_child_history_files_are_covered(self, tmp_path):
         # A sub-folder generated as its own ASC MHL history, then wrapped by a
-        # parent generate. The parent's size verify must descend into the child,
-        # matching the hash path (nested histories are processed recursively).
+        # parent generate. The parent's verify must descend into the child.
         root = tmp_path / "pkg"
         make_package(root / "sub", {"child.mov": b"child\n"})  # child history first
         make_package(root, {"top.txt": b"top\n"})  # parent wraps it (references the child)
-        results = size_entries(root)
-        assert results["sub/child.mov"].status == Status.OK
-        assert results["top.txt"].status == Status.OK
+        results = statuses(verify.verify_ascmhl(root))
+        assert results["sub/child.mov"] == Status.OK
+        assert results["top.txt"] == Status.OK
 
     def test_failed_generation_size_is_not_used(self, tmp_path):
         # Generate a.mov at 100 bytes, then grow it to 200 and re-generate
-        # (creating gen 2).The comparison uses gen 1's 100 and the on-disk 200
+        # (creating gen 2). The comparison uses gen 1's 100 and the on-disk 200
         # mismatches.
         pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
         (pkg / "a.mov").write_bytes(b"x" * 200)
         CliRunner().invoke(commands.create, [str(pkg), "-h", "xxh64"])  # gen 2 records size 200
-        e = size_entries(pkg)["a.mov"]
+        e = _entry(verify.verify_ascmhl(pkg), "a.mov")
         assert e.status == Status.MISMATCH
         assert (e.actual_size, e.recorded_size) == (200, 100)
 
@@ -725,21 +603,11 @@ class TestSizeOnlyRecordedSet:
                 verify.ResolvedFile(path="../escape.txt", entries={"md5": HashEntry("md5", "0" * 32)}, size=3)
             ],
         )
-        report = verify.verify_ascmhl(package, size_only=True, history=history)
-        (entry,) = report.entries
+        report = verify.verify_ascmhl(package, history=history)
+        entry = _entry(report, "../escape.txt")
         assert entry.status == Status.ERROR
         assert entry.error == ErrorKind.TRAVERSAL
-        assert report.code == 13  # a blocked path is a size-only failure, not a pass
-
-    def test_file_vanishing_after_resolution_is_missing(self, package, monkeypatch):
-        # Models the resolve->getsize race: the entry resolves, then getsize
-        # raises. (os.path is a shared module: patching it here is seen by the
-        # engine's stat call.)
-        def _raise(_path):
-            raise OSError(2, "vanished")
-
-        monkeypatch.setattr("mhl_suite.verify.os.path.getsize", _raise)
-        assert size_entries(package)["top.txt"].status == Status.MISSING
+        assert report.code == 11
 
 
 class TestDiskScanIdentityAmbiguity:

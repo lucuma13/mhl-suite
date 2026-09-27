@@ -56,9 +56,9 @@ def make_tree(root: Path, spec: dict):
             p.write_bytes(content)
 
 
-def seal_helper(mhl_cli, path: Path, algo="md5"):
+def seal_helper(mhl, path: Path, algo="md5"):
     """Seal a directory and return the manifest path."""
-    rc, _, _ = mhl_cli(["seal", str(path), "-a", algo])
+    rc, _, _ = mhl(["seal", str(path), "-a", algo])
     assert rc == 0
     return next(path.glob("*.mhl"))
 

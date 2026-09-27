@@ -106,8 +106,9 @@ class TestClassicXxhashEndianness:
 
 class TestMatchesDecimal:
     """The legacy decimal <xxhash> rule: a decimal stored value is compared
-    numerically against the computed hex digest, and a non-numeric string is
-    rejected rather than raising."""
+    numerically against the computed hex digest. A non-numeric value is not
+    decimal, so it gets the XXH64 hex rule and fails to match rather than
+    raising."""
 
     def test_compares_decimal_string_to_hex_digest(self):
         check = algorithms.classic_check("xxhash", "42")
@@ -117,4 +118,5 @@ class TestMatchesDecimal:
         assert check.matches(format(41, "08x")) is False
         non_numeric = algorithms.classic_check("xxhash", "not-a-number")
         assert non_numeric is not None
+        assert non_numeric.algorithm.name == "xxh64"
         assert non_numeric.matches("2a") is False

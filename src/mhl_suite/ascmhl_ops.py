@@ -1,16 +1,15 @@
 """
 ASC MHL operations beyond generation: diff, rename, flatten.
 
-Diff (spec 5.6.3) compares a history's recorded set against the file system
-without hashing anything: files on disk but never recorded are unknown, files
-recorded but absent are missing. Rename (spec 5.6.6) verifies a file or
-directory against its recorded hashes, moves it on disk, and appends one
-generation - to the closest enclosing history only (spec 5.3.2; nested updates
-never propagate upward) - recording the former name in previousPath. Flatten (spec 5.6.7)
-consolidates a history, nested histories included, into one standalone "packing
-list" manifest plus an ascmhl_collection.xml entry (spec 5.5), copying the
-earliest usable hash per (file, format) with its action preserved and skipping
-`failed` entries.
+Diff (spec 5.6.3) compares a manifest's or history's recorded set against the
+file system without hashing anything: files on disk but never recorded are
+unknown, files recorded but absent are missing, and a recorded size that differs
+from the disk is a size mismatch. Rename (spec 5.6.6) verifies a file or
+directory against its recorded hashes, and appends one generation recording the
+former name in previousPath. Flatten (spec 5.6.7) consolidates a history, nested
+histories included, into one standalone "packing list" manifest plus an
+ascmhl_collection.xml entry (spec 5.5), copying the earliest usable hash per
+(file, format) with its action preserved and skipping `failed` entries.
 
 All manifest/collection output goes through the writers in
 mhl_suite.ascmhl_generate; loading and record resolution reuse
@@ -19,11 +18,14 @@ AscmhlGenerateError, history-integrity problems raise HistoryError (diff maps
 them into its report, matching verify_ascmhl).
 """
 
+import contextlib
 import os
 import unicodedata
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
@@ -33,26 +35,29 @@ from mhl_suite.ascmhl_generate import (
     ManifestOut,
     append_generation,
     latest_dir_entries,
+    next_generation_path,
     record_in_directory_file,
     records_directory,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
+    CHAIN_FILENAME,
     History,
     HistoryError,
     IgnoreMatcher,
-    NoHistoryError,
     collect_recorded,
     load_history,
+    load_manifest,
     merged_ignore_patterns,
     resolve_file,
     scan_disk_files,
     scope_path,
 )
 from mhl_suite.osutils import (
-    normalization_hint,
-    rename_target_taken,
+    discard,
+    filename_timestamp,
+    replace_file,
     resolve_on_disk,
     seal_context,
     unreadable_message,
@@ -60,7 +65,22 @@ from mhl_suite.osutils import (
 )
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
-from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport, verify_exit_code
+from mhl_suite.verify import (
+    DiskIndex,
+    ErrorKind,
+    FileRecord,
+    HashComparison,
+    Status,
+    VerifyEntry,
+    VerifyReport,
+    diff_exit_code,
+    diff_records,
+    unusable_hash_entry,
+    verify_exit_code,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
 
@@ -70,35 +90,31 @@ COLLECTION_FILENAME = "ascmhl_collection.xml"
 # -----------------------------------------------------------------------------
 
 
-def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) -> VerifyReport:
+def diff_ascmhl(
+    root_path: "str | Path", *, history: "History | None" = None, manifest: "str | Path | None" = None
+) -> VerifyReport:
     """
-    Report unknown files (on disk, neither recorded nor ignored) and missing
-    files (recorded, absent from disk) for the media directory rooted at
-    `root_path`. No hashes are computed. Report codes: unknown-files 21 beats
-    missing 10; history-integrity failures surface as their pinned 3x codes,
-    exactly like verify_ascmhl. `history` lets a caller that already loaded the
-    History hand it over.
+    Diff (spec 5.6.3) the media directory rooted at `root_path` against its
+    History - or, with `manifest`, against that standalone ASC MHL Manifest:
+    unknown files (on disk, neither recorded nor ignored), missing files
+    (recorded, absent) and recorded sizes that differ from the disk. Codes: size
+    mismatch 13 beats unknown files 21, which beats missing 10
+    (verify.diff_exit_code); history-integrity failures surface as their pinned
+    3x codes, exactly like verify_ascmhl.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:
         if history is None:
-            history = load_history(root)
+            history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
     except OSError as err:
-        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable_message(root, err)])
+        return VerifyReport(
+            code=ExitCode.ERROR, notices=[unreadable_message(root if manifest is None else manifest, err)]
+        )
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
-    recorded_paths = {r.path for r in recorded}
-
-    # Byte-exact matching first, NFC-equivalence fallback only where it cannot
-    # guess wrong: a record falls back only while no other record shares its
-    # identity (resolve_on_disk refuses disk-side ambiguity itself), and a
-    # disk file is "known" beyond an exact hit only while it and exactly one
-    # record are the sole carriers of that identity. Ambiguity on either side
-    # degrades to the plain byte-level facts: missing + new.
-    recorded_identities = Counter(unicodedata.normalize("NFC", p) for p in recorded_paths)
     notices: list[str] = []
     skipped: list[tuple[str, str]] = []
 
@@ -108,38 +124,31 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
         else:
             skipped.append((rel, reason))
 
-    disk_rels = [rel for rel, _path, _stat in scan_disk_files(root, ignore, on_skip)]
-    disk_identities = Counter(unicodedata.normalize("NFC", rel) for rel in disk_rels)
+    disk = DiskIndex()
+    for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_skip):
+        disk.add(rel, abs_path, stat_result.st_size)
 
+    files = [FileRecord(path=r.path, recorded_size=r.size) for r in recorded if not r.is_directory]
+    entries = diff_records(root, files, disk)
+
+    # Recorded directories (directory hashes) can only be missing. Byte-exact
+    # first; the NFC fallback only while no other record shares the identity.
+    recorded_identities = Counter(unicodedata.normalize("NFC", r.path) for r in recorded)
     dir_index: dict[str, dict[str, str | None]] = {}
-    entries: list[VerifyEntry] = [
+    entries.extend(
         VerifyEntry(path=r.path, status=Status.MISSING)
         for r in recorded
-        if resolve_on_disk(
+        if r.is_directory
+        and resolve_on_disk(
             str(root),
             r.path.replace("/", os.sep),
             dir_index,
             allow_fallback=recorded_identities[unicodedata.normalize("NFC", r.path)] == 1,
         )
         is None
-    ]
-
-    def _has_record(rel: str) -> bool:
-        if rel in recorded_paths:
-            return True
-        identity = unicodedata.normalize("NFC", rel)
-        return disk_identities[identity] == 1 and recorded_identities.get(identity) == 1
-
-    entries.extend(VerifyEntry(path=rel, status=Status.NEW) for rel in disk_rels if not _has_record(rel))
+    )
     entries.sort(key=lambda e: sort_key(e.path))
-
-    if any(e.status == Status.NEW for e in entries):
-        code = ExitCode.NEW_FILES
-    elif entries:
-        code = ExitCode.MISSING
-    else:
-        code = ExitCode.OK
-    return VerifyReport(entries=entries, code=code, notices=notices, skipped=skipped)
+    return VerifyReport(entries=entries, code=diff_exit_code(entries), notices=notices, skipped=skipped)
 
 
 # -----------------------------------------------------------------------------
@@ -147,7 +156,7 @@ def diff_ascmhl(root_path: "str | Path", *, history: "History | None" = None) ->
 # -----------------------------------------------------------------------------
 
 
-def _enclosing_history_root(path: Path) -> "Path | None":
+def enclosing_history_root(path: Path) -> "Path | None":
     """The closest ancestor directory of `path` that carries an ascmhl/ folder."""
     for candidate in path.parents:
         if (candidate / ASCMHL_FOLDER).is_dir():
@@ -160,25 +169,16 @@ def _rel_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
-def _validate_rename(old: Path, new: Path) -> Path:
-    """Validate a rename request and return the owning history root."""
-    if not os.path.lexists(old):
-        raise AscmhlGenerateError("not found", subject=old, hint=normalization_hint(old))
-    if old == new:
-        raise AscmhlGenerateError("old and new path are identical")
-    if rename_target_taken(old, new):
-        raise AscmhlGenerateError("already exists", subject=new)
-    if not new.parent.is_dir():
-        raise AscmhlGenerateError("is not a directory", subject=new.parent)
-    history_root = _enclosing_history_root(old)
-    if history_root is None:
-        raise NoHistoryError(old)
-    if _enclosing_history_root(new) != history_root:
+def _validate_rename(old: Path, new: Path, history_root: Path) -> None:
+    """
+    Refuse a rename that leaves the history at `history_root` or touches its
+    ascmhl folder.
+    """
+    if enclosing_history_root(new) != history_root:
         raise AscmhlGenerateError("cannot rename across ASC MHL history boundaries")
     for rel in (old.relative_to(history_root), new.relative_to(history_root)):
         if ASCMHL_FOLDER in rel.parts:
             raise AscmhlGenerateError("cannot rename inside an ascmhl folder")
-    return history_root
 
 
 def _rehashed_file_entry(
@@ -192,14 +192,15 @@ def _rehashed_file_entry(
     Verify one file against its recorded hash and build the record carrying
     previousPath. The file is read at `old_rel`, since the move has not happened
     yet, and recorded under `new_rel`. The report entry names the old path - the
-    only one that exists when a mismatch aborts the rename. An unrecorded file
-    yields None (there is no record to carry forward).
+    only one that exists when a failure aborts the rename. A file with nothing
+    usable recorded fails like a mismatch; it yields None, as does a file that
+    is missing or unreadable.
     """
     resolved = resolve_file(history, old_rel)
-    if resolved is None:
-        return None
     original = resolved.original
     if original is None:
+        present = (root / old_rel).exists()
+        entries.append(unusable_hash_entry(old_rel) if present else VerifyEntry(path=old_rel, status=Status.MISSING))
         return None
     fmt, expected = original
     try:
@@ -214,8 +215,7 @@ def _rehashed_file_entry(
         )
         return None
     hashdate = iso_timestamp(datetime.now(UTC))
-    check = asc_check(fmt, expected)
-    matched = check is not None and check.matches(computed)
+    matched = asc_check(fmt, expected).matches(computed)
     entries.append(
         VerifyEntry(
             path=old_rel,
@@ -235,20 +235,25 @@ def _rehashed_file_entry(
     )
 
 
-def _recorded_beneath_is_complete(history: History, root: Path, rel: str, recorded: "set[str]") -> bool:
+def _recorded_beneath_is_complete(
+    history: History, root: Path, rel: str, recorded_files: "set[str]", recorded_dirs: "set[str]"
+) -> bool:
     """
     Whether the history's records still describe everything beneath `rel` on
-    disk: the latest generation recorded this directory's own hashes, and every
-    non-ignored file under it is one of `recorded`.
+    disk: the latest generation recorded this directory's own hashes, every
+    subdirectory could be read, the non-ignored subdirectories are exactly
+    `recorded_dirs` beneath `rel`, and every non-ignored file is one of
+    `recorded_files`.
 
-    Both halves are needed before a recorded directory hash may be copied
-    forward. A file added since the last generation is unrecorded, so nothing
-    else in the rename would notice it - yet it changes the directory's hashes
-    (they fold over every child), which would make the copied value a lie. A
-    generation that recorded files but no directory hashes leaves the newest
-    hashes older than the newest records, with the same result. A nested
-    history below counts as incomplete: its files are not this history's
-    records, so we cannot tell whether they moved.
+    All of it is needed before a recorded directory hash may be copied forward.
+    A file added since the last generation is unrecorded, so nothing else in the
+    rename would notice it - yet it changes the directory's hashes (they fold
+    over every child), which would make the copied value a lie. So does an empty
+    subdirectory added or removed, and so may whatever an unreadable
+    subdirectory holds. A generation that recorded files but no directory hashes
+    leaves the newest hashes older than the newest records, with the same
+    result. A nested history below counts as incomplete: its files are not this
+    history's records, so we cannot tell whether they moved.
     """
     latest = history.generations[-1] if history.generations else None
     own = latest.by_path.get(rel) if latest is not None else None
@@ -260,12 +265,23 @@ def _recorded_beneath_is_complete(history: History, root: Path, rel: str, record
         scoped = scope_path(rel, walked)
         return ignore.match_file(scoped + "/" if is_dir else scoped)
 
-    tree = walk_tree(os.fspath(root / rel), skip=skip)
-    return all(scope_path(rel, walked) in recorded for _abs, walked, _stat in tree.ordered_files())
+    unreadable: list[str] = []
+
+    def on_skip(walked: str, _reason: str, is_warning: bool) -> None:
+        if is_warning:
+            unreadable.append(walked)
+
+    tree = walk_tree(os.fspath(root / rel), skip=skip, on_skip=on_skip)
+    if unreadable:
+        return False
+    on_disk_dirs = {scope_path(rel, node.rel) for node in tree.walk() if node.rel}
+    if on_disk_dirs != {d for d in recorded_dirs if d.startswith(rel + "/")}:
+        return False
+    return all(scope_path(rel, walked) in recorded_files for _abs, walked, _stat in tree.ordered_files())
 
 
 def _copied_dir_entry(
-    history: History, root: Path, old_rel: str, new_rel: str, recorded: "set[str]"
+    history: History, root: Path, old_rel: str, new_rel: str, recorded_files: "set[str]", recorded_dirs: "set[str]"
 ) -> "MediaRecord | None":
     """
     The directoryhash record for a renamed directory: content/structure copied
@@ -275,7 +291,7 @@ def _copied_dir_entry(
     if not records_directory(history, old_rel):
         return None  # never recorded as a directory: there is no rename to map
     content, structure = latest_dir_entries(history, old_rel)
-    if not _recorded_beneath_is_complete(history, root, old_rel, recorded):
+    if not _recorded_beneath_is_complete(history, root, old_rel, recorded_files, recorded_dirs):
         content, structure = {}, {}
     return MediaRecord(
         path=new_rel,
@@ -286,12 +302,34 @@ def _copied_dir_entry(
     )
 
 
-def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path | None, VerifyReport]":
+class AscmhlNotRecordedError(AscmhlGenerateError):
+    """The closest ASC MHL history does not record the item being renamed."""
+
+
+@dataclass
+class AscmhlRenamePlan:
     """
-    Rename `old_path` to `new_path` on disk and record the rename in a new
-    generation of the closest enclosing ASC MHL history (spec 5.6.6/5.3.2).
-    Returns (manifest written, report of the verification performed), with the
-    manifest None when the rename was aborted.
+    A rename verified but not yet carried out: the records the rename generation
+    will hold and the report of the verification (a failure means nothing may be
+    moved or written).
+    """
+
+    history: History
+    records: list[MediaRecord]
+    report: VerifyReport
+    op_start: datetime
+
+    @property
+    def aborted(self) -> bool:
+        return self.report.code != ExitCode.OK
+
+
+def plan_rename_ascmhl(old_path: "str | Path", new_path: "str | Path", history_root: Path) -> AscmhlRenamePlan:
+    """
+    Verify the rename of `old_path` to `new_path` against the ASC MHL history at
+    `history_root` - the closest one enclosing `old_path` (spec 5.6.6/5.3.2) -
+    and work out the generation recording it, without changing anything on
+    disk.
 
     A renamed file is rehashed in its recorded format and recorded with
     previousPath. For a renamed directory, its directoryhash values are copied
@@ -300,10 +338,14 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     5.3.3) keeps working for the directory's contents. Only files the history
     itself records are touched - a nested history inside the renamed directory
     needs no update, since its records are relative to its own root.
+
+    Raises AscmhlNotRecordedError when the history records nothing at
+    `old_path`, and the other MhlErrors of an invalid request or a broken
+    history.
     """
     old = Path(os.path.abspath(os.fspath(old_path)))
     new = Path(os.path.abspath(os.fspath(new_path)))
-    history_root = _validate_rename(old, new)
+    _validate_rename(old, new, history_root)
     history = load_history(history_root)  # chain gate before any change
 
     old_rel = _rel_posix(old, history_root)
@@ -318,44 +360,70 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
     else:
         moved = [r for r in collect_recorded(level, ignore) if r.path == old_rel]
     if not moved:
-        raise AscmhlGenerateError(f"is not recorded in the ASC MHL history at {history_root}", subject=old_rel)
+        raise AscmhlNotRecordedError(f"is not recorded in the ASC MHL history at {history_root}", subject=old_rel)
 
     op_start = datetime.now(UTC)
     entries: list[VerifyEntry] = []
     records: list[MediaRecord] = []
     recorded_files = {r.path for r in moved if not r.is_directory}
+    recorded_dirs = {r.path for r in moved if r.is_directory}
     for r in moved:
         moved_new = new_rel + r.path[len(old_rel) :]
         if r.is_directory:
-            copied = _copied_dir_entry(history, history_root, r.path, moved_new, recorded_files)
+            copied = _copied_dir_entry(history, history_root, r.path, moved_new, recorded_files, recorded_dirs)
         else:
             copied = _rehashed_file_entry(history, history_root, r.path, moved_new, entries)
         if copied is not None:
             records.append(copied)
     if is_directory and all(not (d.is_directory and d.path == new_rel) for d in records):
-        copied = _copied_dir_entry(history, history_root, old_rel, new_rel, recorded_files)
+        copied = _copied_dir_entry(history, history_root, old_rel, new_rel, recorded_files, recorded_dirs)
         if copied is not None:
             records.append(copied)
 
     code = verify_exit_code(entries)
     if code != ExitCode.OK:
-        return None, VerifyReport(
+        report = VerifyReport(
             entries=entries,
             code=code,
             notices=["[ERROR] rename aborted: verification failed, nothing was renamed"],
         )
+    else:
+        report = VerifyReport(entries=entries, code=ExitCode.OK)
+    return AscmhlRenamePlan(history, records, report, op_start)
 
-    os.rename(old, new)
+
+def record_rename_ascmhl(plan: AscmhlRenamePlan) -> "tuple[Path, Callable[[], None]]":
+    """
+    Append the generation recording a rename already made on disk. A failed
+    append cleans up its own partial writes the same way before the error
+    propagates.
+    """
+    history = plan.history
+    chain = history.root / ASCMHL_FOLDER / CHAIN_FILENAME
+    chain_before = chain.read_bytes()
+    target = next_generation_path(history, plan.op_start)
+
+    def undo() -> None:
+        with contextlib.suppress(OSError):
+            target.unlink()
+        with contextlib.suppress(OSError):
+            replace_file(chain, chain_before)
 
     manifest = ManifestOut(
-        creation_date=iso_timestamp(op_start),
+        creation_date=iso_timestamp(plan.op_start),
         process="in-place",
         ignore_patterns=merged_ignore_patterns(history.latest_ignore_patterns()),
-        records=records,
-        seal_context=seal_context(os.fspath(history_root)),
+        records=plan.records,
+        seal_context=seal_context(os.fspath(history.root)),
     )
-    manifest_path, _c4 = append_generation(history, manifest, op_start)
-    return manifest_path, VerifyReport(entries=entries, code=ExitCode.OK)
+    existed = target.exists()
+    try:
+        manifest_path, _c4 = append_generation(history, manifest, plan.op_start)
+    except BaseException:
+        if not existed:  # never remove a file this call did not create
+            undo()
+        raise
+    return manifest_path, undo
 
 
 # -----------------------------------------------------------------------------
@@ -365,7 +433,7 @@ def rename_ascmhl(old_path: "str | Path", new_path: "str | Path") -> "tuple[Path
 
 def _packinglist_path(destination: Path, op_start: datetime) -> Path:
     """A non-colliding packinglist__<date>_<time>.mhl path."""
-    stem = f"packinglist__{op_start.strftime('%Y-%m-%d_%H%M%S')}"
+    stem = f"packinglist__{filename_timestamp(op_start)}"
     path = destination / f"{stem}.mhl"
     suffix = 0
     while path.exists():
@@ -406,8 +474,19 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
         # were read there, not at the destination it is written to.
         seal_context=seal_context(os.fspath(history.root)),
     )
-    write_manifest(packinglist, manifest)
+    try:
+        write_manifest(packinglist, manifest)
+    except OSError as exc:
+        raise AscmhlGenerateError(
+            f"cannot be written: {exc.strerror or exc}", subject=packinglist, code=ExitCode.ERROR
+        ) from exc
 
     collection = destination_dir / COLLECTION_FILENAME
-    record_in_directory_file(collection, packinglist)
+    try:
+        record_in_directory_file(collection, packinglist)
+    except OSError as exc:
+        discard(packinglist)  # a packing list its collection does not list: leave nothing behind
+        raise AscmhlGenerateError(
+            f"cannot be written: {exc.strerror or exc}", subject=collection, code=ExitCode.ERROR
+        ) from exc
     return packinglist, collection

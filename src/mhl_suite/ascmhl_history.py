@@ -53,6 +53,7 @@ from mhl_suite.osutils import resolve_on_disk, unreadable_message, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import (
+    DiskIndex,
     FileRecord,
     Status,
     VerifyEntry,
@@ -324,8 +325,6 @@ def _validate_chain(ascmhl_dir: Path) -> set[str]:
         if not manifest.exists():
             raise MissingManifestError(manifest)
         check = asc_check(hash_format, digest)
-        if check is None:  # unverifiable chain entry: treat as tampering
-            raise ModifiedManifestError(manifest)
         computed = hashing.get_hashes(str(manifest), [check.algorithm.factory])[0]
         if not check.matches(computed):
             raise ModifiedManifestError(manifest)
@@ -494,10 +493,9 @@ class ResolvedFile:
         )
 
 
-def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
+def resolve_file(history: History, rel_path: str) -> ResolvedFile:
     """
-    Fold a file's current path to the records that describe it within one
-    history. None when the path is unknown entirely.
+    Fold a recorded path to the records that describe it within one history.
 
     The current name is hopped back through recorded previousPath elements,
     newest generation first - each generation records at most one rename per
@@ -505,8 +503,8 @@ def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
     rename) to the earliest name. The generations are then searched
     oldest-first, tracking the name forward through recorded renames.
 
-    The fold keeps:
-    - `entries`: the earliest usable entry per hash format, with its action
+    The fold keeps: - `entries`: the earliest usable entry per hash format, with
+    its action
       and hashdate (spec 5.6.7)
     - path attributes: each from the most recent record that contributed a
       usable entry and actually carries it (since they are optional).
@@ -517,7 +515,7 @@ def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
         if rec is not None and rec.previous_path:
             name = rec.previous_path
 
-    seen: MediaRecord | None = None
+    found: list[MediaRecord] = []
     entries: dict[str, HashEntry] = {}
     vouching: list[MediaRecord] = []
     for gen in history.generations:
@@ -526,15 +524,13 @@ def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
             continue
         if rec.previous_path == name:
             name = rec.path  # the rename this generation recorded
-        seen = seen or rec
+        found.append(rec)
         usable = [e for e in rec.entries if e.fmt in ASC_FORMATS and e.action in ("original", "verified")]
         if usable:
             vouching.append(rec)
         for entry in usable:
             entries.setdefault(entry.fmt, entry)
 
-    if seen is None:
-        return None
     return ResolvedFile(
         path=rel_path,
         entries=entries,
@@ -544,7 +540,7 @@ def resolve_file(history: History, rel_path: str) -> "ResolvedFile | None":
             (r.last_modification_date for r in reversed(vouching) if r.last_modification_date is not None), None
         ),
         previous_path=next((r.previous_path for r in reversed(vouching) if r.previous_path is not None), None),
-        is_directory=seen.is_directory,
+        is_directory=found[0].is_directory,
     )
 
 
@@ -603,8 +599,6 @@ def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[ResolvedFi
             if ignore.match_file(top_rel):
                 continue
             resolved = resolve_file(sub, name)
-            if resolved is None:
-                continue
             previous = resolved.previous_path
             out.setdefault(
                 top_rel,
@@ -656,20 +650,16 @@ def scan_disk_files(
         yield rel, abs_path, stat_result
 
 
-class _DiskScan:
+class _DiskScan(DiskIndex):
     """
     One scandir pass over the managed data set, shared by the hash and
     completeness phases so a verify walks (and stats) the tree exactly once.
-    Lookups mirror resolve_on_disk: literal bytes first, then the NFC form -
-    and a miss here is not final, callers fall back to resolve_on_disk (which
-    also matches case-insensitive-filesystem spellings the walk can't know).
-    Like resolve_on_disk, the NFC fallback refuses to guess: an identity
-    carried by two walked names maps to None and never matches.
+    Lookups are verify.DiskIndex's (literal bytes, then an unambiguous NFC
+    match; a miss falls back to resolve_on_disk).
     """
 
     def __init__(self, root: Path, ignore: IgnoreMatcher) -> None:
-        self.files: dict[str, tuple[str, int]] = {}  # rel as on disk → (abs path, size)
-        self._nfc: dict[str, tuple[str, int] | None] = {}
+        super().__init__()
         self.unreadable: list[VerifyEntry] = []
         self.skipped: list[tuple[str, str]] = []  # (rel, reason), walk order
 
@@ -680,27 +670,7 @@ class _DiskScan:
                 self.skipped.append((rel, reason))
 
         for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_skip):
-            info = (abs_path, stat_result.st_size)
-            self.files[rel] = info
-            identity = unicodedata.normalize("NFC", rel)
-            self._nfc[identity] = None if identity in self._nfc else info
-
-    def resolve(self, rel: str, allow_fallback: bool = True) -> "tuple[str, int] | None":
-        """
-        The real path and size recorded for `rel`, or None on a walk miss.
-        `allow_fallback=False` restricts the lookup to literal bytes - callers
-        pass it when `rel`'s identity is ambiguous on the *record* side (two
-        manifest records sharing one NFC identity), where any equivalence match
-        would be a guess.
-        """
-        hit = self.files.get(rel)
-        if hit is not None or not allow_fallback:
-            return hit
-        return self._nfc.get(unicodedata.normalize("NFC", rel))
-
-    def identity_is_unique(self, rel: str) -> bool:
-        """True when `rel` is the only walked name carrying its NFC identity."""
-        return self._nfc.get(unicodedata.normalize("NFC", rel)) is not None
+            self.add(rel, abs_path, stat_result.st_size)
 
 
 def _completeness_entries(
@@ -775,7 +745,6 @@ def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
 def verify_ascmhl(
     root_path: "str | Path",
     *,
-    size_only: bool = False,
     selection: "str | list[str] | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     history: "History | None" = None,
@@ -786,23 +755,20 @@ def verify_ascmhl(
     parent of the `ascmhl/` folder) and return a structured VerifyReport. Never
     prints and never exits.
 
-    Loading the history is the integrity gate: a broken chain, modified
-    manifest or unparsable XML surfaces as its code (3x, or 40) with the
-    reason as a notice, before any media is read. With `manifest`, the data set
-    is verified against that standalone manifest (a Manifest Verify, spec
-    5.6.4) instead of the history on disk, which is not consulted. `selection` picks
-    which recorded hash(es) to check: None checks a single hash per file,
-    VERIFY_ALL checks every recorded format, and a list of format names checks
-    exactly those (an unrecorded one is a hash-not-stored error). `size_only`
-    compares recorded sizes without hashing (ASC MHL's size attribute is
-    optional, so a record without one is existence-checked, never failed); it
-    ignores `selection`. `on_progress` receives per-chunk byte counts from the
-    engine's adaptive hasher and may fire from worker threads.
+    Loading the history is the integrity gate: a broken chain, modified manifest
+    or unparsable XML surfaces as its code (3x, or 40) with the reason as a
+    notice, before any media is read. With `manifest`, the data set is verified
+    against that standalone manifest (a Manifest Verify, spec 5.6.4) instead of
+    the history on disk, which is not consulted. `selection` picks which
+    recorded hash(es) to check: None checks a single hash per file, VERIFY_ALL
+    checks every recorded format, and a list of format names checks exactly
+    those (an unrecorded one is a hash-not-stored error). `on_progress` receives
+    per-chunk byte counts from the engine's adaptive hasher and may fire from
+    worker threads.
 
     Report codes follow a fixed precedence (pinned for tool interop): hash
     mismatch / per-file failure 11 beats unknown-files 21, which beats
-    nothing-verifiable-found 20, which beats missing-files 10; size-only
-    failures report 13.
+    nothing-verifiable-found 20, which beats missing-files 10.
 
     `history` lets a caller that already loaded the History (mhl_suite.
     discovery, for progress weights) hand it over instead of paying the load -
@@ -813,10 +779,10 @@ def verify_ascmhl(
         if history is None:
             history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
-        return VerifyReport(code=err.code, notices=[str(err)], size_only_mode=size_only)
+        return VerifyReport(code=err.code, notices=[str(err)])
     except OSError as err:
         unreadable = unreadable_message(root if manifest is None else manifest, err)
-        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable], size_only_mode=size_only)
+        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable])
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
@@ -827,18 +793,8 @@ def verify_ascmhl(
     verifiable = [r for r in recorded if r.usable and not r.is_directory]
     file_records: list[FileRecord] = []
     for r in verifiable:
-        checks = [c for fmt, digest in r.usable if (c := asc_check(fmt, digest)) is not None]
+        checks = [asc_check(fmt, digest) for fmt, digest in r.usable]
         file_records.append(FileRecord(path=r.path, checks=checks, recorded_size=r.size))
-
-    if size_only:
-        # No disk scan: size-only stats only the recorded files, which can be
-        # far fewer than the tree holds. Directories and unverifiable records
-        # are skipped (nothing recorded to compare); missing/mismatch already
-        # classified.
-        entries = verify_core.verify_records(
-            root, file_records, selection=selection, size_only=True, missing_size_is_error=False
-        )
-        return VerifyReport(entries=entries, code=verify_exit_code(entries, size_only=True), size_only_mode=True)
 
     # One disk scan feeds both phases: the hash phase resolves paths and sizes
     # from it instead of stat-ing each record, and the completeness pass reuses
@@ -848,7 +804,6 @@ def verify_ascmhl(
         root,
         file_records,
         selection=selection,
-        missing_size_is_error=False,
         on_progress=on_progress,
         resolved=disk.resolve,
     )

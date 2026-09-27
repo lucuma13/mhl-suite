@@ -1,17 +1,18 @@
 """
-mhlver's report model and renderer (mhl_suite.report).
+The verification report model and renderer.
 
 _render_report and _format_file_result are pure functions writing to a buffer,
-and ManifestResult over the engines' VerifyEntries is the model they render. The mhlver CLI run
-tests only feed the renderer empty/all-OK results, so the per-status summaries,
-the Details section, the Issues roll-up, and the size-only/existence-only
-verdict downgrades are exercised here against hand-built ManifestResults.
+and ManifestResult over the engines' VerifyEntries is the model they render. The
+CLI run tests (test_cli_verify) only feed the renderer empty/all-OK results, so
+the per-status summaries, the Details section, the Issues roll-up, and the
+size-only/existence-only verdict downgrades are exercised here against
+hand-built ManifestResults.
 """
 
 import io
 from pathlib import Path
 
-from mhl_suite import report
+from mhl_suite import __version__, report
 from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry
 
 
@@ -72,7 +73,7 @@ class TestRenderReportDetails:
                 VerifyEntry(path="ok.mxf", status=Status.OK),
                 VerifyEntry(path="gone.mxf", status=Status.MISSING),
                 VerifyEntry(path="bad.mxf", status=Status.MISMATCH),
-                VerifyEntry(path="boom.mxf", status=Status.ERROR, detail="boom"),
+                VerifyEntry(path="boom.mxf", status=Status.ERROR, error=ErrorKind.IO, detail="boom"),
                 VerifyEntry(path="extra.mxf", status=Status.NEW),
             ],
         )
@@ -207,6 +208,7 @@ class TestRenderReportDetails:
         out = self._render([], exit_status=0)
         for label in ("Tool:", "Host:", "User:", "Source:", "Started:", "Finished:"):
             assert label in out
+        assert f"Tool:       mhl-suite {__version__}\n" in out
 
     def test_operator_falls_back_when_lookup_fails(self, monkeypatch):
         """

@@ -15,10 +15,10 @@ recorded format and the record's size, digests, <hashdate> and
 import contextlib
 import os
 import re
-import tempfile
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 from xml.sax.saxutils import escape
 
 from lxml import etree
@@ -29,13 +29,13 @@ from mhl_suite.algorithms import HashCheck, classic_check
 from mhl_suite.classic_verify import NotManifestError, ParsedManifest, parse_classic_manifest
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
-from mhl_suite.osutils import normalization_hint, rename_target_taken
+from mhl_suite.osutils import discard, normalization_hint, rename_target_taken, replace_file, stage_replacement
 from mhl_suite.record import iso_timestamp
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport, verify_exit_code, verify_records
 from mhl_suite.xmlutil import localname
 
-# The ASC MHL history folder name.
-_ASCMHL_FOLDER = "ascmhl"
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # A <file> element, optionally namespace-prefixed, and its raw text bytes.
 _FILE_ELEMENT = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?file)(?:\s[^>]*)?>(.*?)</\1\s*>", re.DOTALL)
@@ -63,17 +63,6 @@ class ManifestEdit:
     edited: bytes
     renamed: int
     rehashed: int = 0
-
-
-@dataclass
-class ClassicRenameResult:
-    """
-    The rename's outcome: the size-gate report and the manifests rewritten
-    (empty when the gate aborted the rename).
-    """
-
-    report: VerifyReport
-    edits: list[ManifestEdit] = field(default_factory=list)
 
 
 # -----------------------------------------------------------------------------
@@ -174,10 +163,7 @@ def _file_spans(manifest: str, data: bytes) -> "list[tuple[int, int, str]]":
     order. The regex's reading must agree with the XML parser's - same count,
     same decoded text - or the manifest is refused as not safely editable.
     """
-    try:
-        root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, huge_tree=True))
-    except etree.XMLSyntaxError as exc:  # pragma: no cover - parse_classic_manifest read it already
-        raise MhlError(f"cannot be edited safely: {exc}", subject=manifest, code=ExitCode.MALFORMED_XML) from exc
+    root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, huge_tree=True))
     encoding = root.getroottree().docinfo.encoding or "UTF-8"
     if encoding.lower() not in ("utf-8", "utf8"):
         raise MhlError(f"cannot be edited safely: {encoding} encoding", subject=manifest, code=ExitCode.ERROR)
@@ -274,13 +260,18 @@ def _note_rename(manifest: str, data: bytes) -> bytes:
 def _hash_spans(manifest: str, data: bytes) -> "list[tuple[re.Match[bytes], etree._Element]]":
     """
     Each <hash> record's regex match paired with the parser's element for it.
+    The regex's reading must agree with the XML parser's - same count, same
+    <file> text - or the manifest is refused as not safely editable.
     """
     root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, huge_tree=True))
     elements = [el for el in root if localname(el.tag) == "hash"]
     matches = list(_HASH_ELEMENT.finditer(data))
-    files = [m.group(2) for m in (_FILE_ELEMENT.search(match.group(2)) for match in matches)]
+    files = [None if m is None else m.group(2) for m in (_FILE_ELEMENT.search(match.group(2)) for match in matches)]
     parsed = [next((c.text or "" for c in el if localname(c.tag) == "file"), None) for el in elements]
-    decoded = [None if f is None else etree.fromstring(b"<f>" + f + b"</f>").text or "" for f in files]
+    try:
+        decoded = [None if f is None else etree.fromstring(b"<f>" + f + b"</f>").text or "" for f in files]
+    except etree.XMLSyntaxError:  # the regex matched markup the parser skips, e.g. inside a comment
+        decoded = None
     if len(matches) != len(elements) or decoded != parsed:
         raise MhlError("cannot be edited safely: unexpected <hash> markup", subject=manifest, code=ExitCode.ERROR)
     return list(zip(matches, elements, strict=True))
@@ -398,51 +389,48 @@ def _refresh_nested(
 # -----------------------------------------------------------------------------
 
 
-def _write_temp(edit: ManifestEdit, mtime: "float | None" = None) -> str:
-    """
-    The edited bytes in a hidden temp file beside the manifest, mode copied,
-    modification time set to `mtime` when given.
-    """
-    directory, name = os.path.split(edit.path)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(edit.edited)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, os.stat(edit.path).st_mode & 0o7777)
-        if mtime is not None:
-            os.utime(tmp, (mtime, mtime))
-    except BaseException:
-        _discard(tmp)
-        raise
-    return tmp
-
-
-def _discard(path: str) -> None:
-    with contextlib.suppress(OSError):
-        os.unlink(path)
-
-
 def _restore(edit: ManifestEdit) -> None:
     """Put a manifest's original bytes back (best effort, during a rollback)."""
     with contextlib.suppress(OSError):
-        tmp = _write_temp(ManifestEdit(edit.path, edit.edited, edit.original, 0))
-        os.replace(tmp, edit.path)
+        replace_file(edit.path, edit.original)
 
 
-def _commit(old: str, new: str, edits: "list[ManifestEdit]", mtime: float) -> None:
+def commit_rename_classic(
+    plan: "ClassicRenamePlan",
+    *,
+    after_move: "Callable[[], None] | None" = None,
+    undo_after_move: "Callable[[], None] | None" = None,
+) -> None:
     """
-    Stage every edited manifest, move the media, then swap the manifests in.
+    Carry out a planned rename: stage every edited manifest, move the media,
+    run `after_move` (another dialect's own write, e.g. the ASC MHL rename
+    generation), then swap the manifests in. Any failure puts everything back
+    - `after_move` cleans up its own partial writes before raising, and
+    `undo_after_move` reverses a completed one - and raises MhlError, so the
+    rename happens in full or not at all.
     """
+    old, new, edits = plan.old, plan.new, plan.edits
+    mtime = plan.moment.timestamp()
     temps: list[str] = []
     try:
-        temps.extend(_write_temp(edit, mtime) for edit in edits)
+        temps.extend(stage_replacement(edit.path, edit.edited, mtime=mtime) for edit in edits)
         os.rename(old, new)
     except OSError as exc:
         for tmp in temps:
-            _discard(tmp)
+            discard(tmp)
         raise MhlError(f"cannot be renamed: {exc.strerror or exc}", subject=old, code=ExitCode.ERROR) from exc
+
+    if after_move is not None:
+        try:
+            after_move()
+        except (OSError, MhlError) as exc:
+            for tmp in temps:
+                discard(tmp)
+            os.rename(new, old)
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+            raise MhlError(
+                f"cannot be recorded: {reason}; the rename was undone", subject=old, code=ExitCode.ERROR
+            ) from exc
 
     replaced: list[ManifestEdit] = []
     for edit, tmp in zip(edits, temps, strict=True):
@@ -452,7 +440,9 @@ def _commit(old: str, new: str, edits: "list[ManifestEdit]", mtime: float) -> No
             for done in replaced:
                 _restore(done)
             for leftover in temps[len(replaced) :]:
-                _discard(leftover)
+                discard(leftover)
+            if undo_after_move is not None:
+                undo_after_move()
             os.rename(new, old)
             raise MhlError(
                 f"cannot be updated: {exc.strerror or exc}; the rename was undone",
@@ -463,20 +453,49 @@ def _commit(old: str, new: str, edits: "list[ManifestEdit]", mtime: float) -> No
 
 
 # -----------------------------------------------------------------------------
-# Entry point
+# Entry points
 # -----------------------------------------------------------------------------
 
 
-def rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.PathLike[str]") -> ClassicRenameResult:
+@dataclass
+class ClassicRenamePlan:
     """
-    Rename `old_path` to `new_path` and rewrite every classic manifest above it
-    that records it. Returns the size-gate report and the edits made; the edits
-    are empty when the gate aborted the rename.
+    A rename worked out but not yet carried out: the gate's report, the
+    manifests to rewrite (empty when none records the item, or when the gate
+    failed), and every classic manifest found above the item as (directory,
+    path, parsed) - what a caller renaming in another dialect alongside checks
+    against.
+    """
 
-    Raises MhlError when the rename cannot be attempted: bad arguments, the item
-    sits inside an ASC MHL history, no classic manifest records it, or the new
-    path would leave the folder of a manifest that does. A malformed manifest
-    above the item raises too.
+    old: str
+    new: str
+    report: VerifyReport
+    edits: list[ManifestEdit]
+    scanned: "list[tuple[str, str, ParsedManifest]]"
+    moment: datetime
+
+    @property
+    def aborted(self) -> bool:
+        """Whether the gate failed: nothing may be moved or written."""
+        return self.report.code != ExitCode.OK
+
+    @property
+    def recorded(self) -> bool:
+        """Whether any classic manifest above the item records it."""
+        return bool(self.edits)
+
+
+def plan_rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.PathLike[str]") -> ClassicRenamePlan:
+    """
+    Work out the rename of `old_path` to `new_path` without changing anything:
+    every classic manifest above the item that records it with its edited bytes,
+    the refreshed records of the manifests above those, and the gate over it
+    all. `plan.edits` is empty when no classic manifest records the item.
+
+    Raises MhlError when the rename cannot be attempted: bad arguments, the new
+    path would leave the folder of a manifest that records the item, or a
+    manifest above it cannot be edited safely. A malformed or unreadable
+    manifest above the item raises too.
     """
     old = os.path.abspath(os.fspath(old_path))
     new = os.path.abspath(os.fspath(new_path))
@@ -486,12 +505,6 @@ def rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.PathL
     entries: list[VerifyEntry] = []
     scanned: list[tuple[str, str, ParsedManifest]] = []
     for directory in _ancestors(os.path.dirname(old)):
-        if os.path.isdir(os.path.join(directory, _ASCMHL_FOLDER)):
-            raise MhlError(
-                "holds an ASC MHL history",
-                subject=directory,
-                hint="advanced-mhl rename records the rename in the history",
-            )
         for manifest in _manifests_in(directory):
             try:
                 parsed = parse_classic_manifest(manifest)
@@ -505,16 +518,16 @@ def rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.PathL
             new_rel = _rel_posix(new, directory)
             if new_rel == ".." or new_rel.startswith("../"):
                 raise MhlError(f"is outside the folder of {manifest}", subject=new)
-            entries += verify_records(directory, records, size_only=True, missing_size_is_error=False)
+            entries += verify_records(directory, records, size_only=True)
             with open(manifest, "rb") as fh:
                 data = fh.read()
             edited, renamed = _edit(manifest, data, old_parts, new_rel)
             edits.append(ManifestEdit(manifest, data, _note_rename(manifest, edited), renamed))
 
-    if not edits:
-        raise MhlError("is not recorded in any classic MHL above it", subject=old)
-
     moment = datetime.now(UTC).replace(microsecond=0)
+    if not edits:
+        return ClassicRenamePlan(old, new, VerifyReport(size_only_mode=True), [], scanned, moment)
+
     by_path = {edit.path: edit for edit in edits}
     nested_entries = _refresh_nested(by_path, scanned, iso_timestamp(moment))
     entries += nested_entries
@@ -524,15 +537,12 @@ def rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.PathL
     else:
         code, check = verify_exit_code(entries, size_only=True), "size check"
     if code != ExitCode.OK:
-        return ClassicRenameResult(
-            VerifyReport(
-                entries=entries,
-                code=code,
-                notices=[f"[ERROR] rename aborted: {check} failed, nothing was renamed"],
-                size_only_mode=True,
-            )
+        report = VerifyReport(
+            entries=entries,
+            code=code,
+            notices=[f"[ERROR] rename aborted: {check} failed, nothing was renamed"],
+            size_only_mode=True,
         )
-
-    ordered = list(by_path.values())
-    _commit(old, new, ordered, moment.timestamp())
-    return ClassicRenameResult(VerifyReport(entries=entries, code=ExitCode.OK, size_only_mode=True), ordered)
+        return ClassicRenamePlan(old, new, report, [], scanned, moment)
+    report = VerifyReport(entries=entries, code=ExitCode.OK, size_only_mode=True)
+    return ClassicRenamePlan(old, new, report, list(by_path.values()), scanned, moment)

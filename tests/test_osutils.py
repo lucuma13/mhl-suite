@@ -1,12 +1,13 @@
 """
-Tests for mhl_suite.osutils - friendly_hostname, supports_color, scan_directory
-and resolve_on_disk.
+Tests for mhl_suite.osutils - friendly_hostname, supports_color, scan_directory,
+resolve_on_disk and the durable-write helpers.
 
 The CLI wiring that consumes the resolver (the "did you mean" not-found hint)
 lives with the CLI tests; the resolver tests here pin it against a simulated
 normalization-sensitive filesystem.
 """
 
+import errno
 import os
 import sys
 import unicodedata
@@ -23,7 +24,7 @@ from .helpers import _sensitive_fs
 class TestFriendlyHostname:
     """
     friendly_hostname prefers the macOS ComputerName, with fallbacks. Shared by
-    simple_mhl (manifest <hostname>) and mhlver (report Host field).
+    seal/generate (manifest <hostname>) and verify (report Host field).
     """
 
     def test_macos_uses_computer_name(self, monkeypatch):
@@ -89,7 +90,7 @@ class TestFriendlyHostname:
         not the bare network hostname.
         """
         monkeypatch.setattr(core_seal, "friendly_hostname", lambda: "Luis's MacBook Pro")
-        info = core_seal._creatorinfo_element("simple-mhl test", "2026-01-01T00:00:00Z")
+        info = core_seal._creatorinfo_element("mhl-suite test", "2026-01-01T00:00:00Z")
         assert info.findtext("hostname") == "Luis's MacBook Pro"
 
 
@@ -593,3 +594,41 @@ class TestCollidingIdentityGroups:
         p1 = "ros\u00e9/clip.mov"
         p2 = "rose\u0301/clip.mov"
         assert osutils.colliding_identity_groups([p1, p2, "ros\u00e9/other.mov"]) == [[p1, p2]]
+
+
+class TestDurableWrites:
+    """
+    replace_file / stage_replacement - how a file with previous content is
+    rewritten: synced beside the target, then renamed over it.
+    """
+
+    def test_failed_sync_keeps_the_previous_content_and_no_temp(self, tmp_path, monkeypatch):
+        target = tmp_path / "ascmhl_chain.xml"
+        target.write_bytes(b"previous")
+
+        def eio(_fd):
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(os, "fsync", eio)
+        with pytest.raises(OSError, match="Input/output error"):
+            osutils.replace_file(target, b"next")
+        assert target.read_bytes() == b"previous"
+        assert [p.name for p in tmp_path.iterdir()] == ["ascmhl_chain.xml"]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_replacement_keeps_the_mode_and_a_new_file_gets_the_umask_default(self, tmp_path):
+        """
+        An existing file keeps its permission bits; a new one gets what a plain
+        open would give it.
+        """
+        existing = tmp_path / "kept.xml"
+        existing.write_bytes(b"old")
+        existing.chmod(0o640)
+        osutils.replace_file(existing, b"new")
+        assert (existing.read_bytes(), existing.stat().st_mode & 0o777) == (b"new", 0o640)
+
+        plain = tmp_path / "plain"
+        plain.write_bytes(b"")  # the mode a plain open gives under this umask
+        created = tmp_path / "created.xml"
+        osutils.replace_file(created, b"new")
+        assert created.stat().st_mode & 0o777 == plain.stat().st_mode & 0o777

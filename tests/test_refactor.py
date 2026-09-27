@@ -21,6 +21,8 @@ from mhl_suite.refactor import (
     DATES_FROM_DISK_NONE,
     DATES_FROM_REPORT,
     ReportError,
+    _is_within,
+    group_jobs,
     load_job,
     parse_local_datetime,
     parse_report,
@@ -253,6 +255,23 @@ class TestResolve:
         with pytest.raises(ReportError, match="inconsistent checksum columns"):
             resolve_root(parse_report(str(report)), str(dst))
 
+    @pytest.mark.parametrize(
+        ("path", "root", "inside"),
+        [
+            ("/Volumes/A", "/Volumes/A", True),
+            ("/Volumes/A/clip.mov", "/Volumes/A", True),
+            ("/Volumes/AB/clip.mov", "/Volumes/A", False),
+            ("/Volumes/A/clip.mov", "/", True),
+            ("/", "/", True),
+        ],
+    )
+    def test_destination_containment(self, path, root, inside):
+        """
+        A destination at the filesystem root contains every path, as any other
+        root contains its own.
+        """
+        assert _is_within(os.path.normpath(path), os.path.normpath(root)) == inside
+
 
 def disk_dates(path):
     """(modified, created) as the record carries them when taken from disk."""
@@ -352,6 +371,21 @@ class TestDates:
         resolved = resolve_root(parse_report(str(report)), str(dst))
         assert (resolved.files[0].last_modification_date, resolved.files[0].creation_date) == disk_dates(dst / "a.mov")
         assert resolved.date_source == DATES_FROM_DISK_NONE
+
+
+class TestGroupJobs:
+    """
+    group_jobs splits the reports passed to `refactor` into jobs: one folder and
+    one name make one job.
+    """
+
+    def test_same_folder_same_name_is_one_job_in_the_order_given(self, tmp_path):
+        paths = [str(tmp_path / n) for n in ("a.txt", "b.txt", "a.csv", "c/a.csv")]
+        assert group_jobs(paths) == [[paths[0], paths[2]], [paths[1]], [paths[3]]]
+
+    def test_a_path_named_twice_counts_once(self, tmp_path):
+        (tmp_path / "a.txt").write_text("")
+        assert group_jobs([str(tmp_path / "a.txt"), str(tmp_path / "." / "a.txt")]) == [[str(tmp_path / "a.txt")]]
 
 
 class TestJob:

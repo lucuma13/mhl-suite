@@ -9,60 +9,33 @@ module, one return shape: (ExitCode, error lines); never prints or exits.
 """
 
 import importlib.resources
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lxml import etree
 
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.osutils import unreadable_message
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 CLASSIC_SCHEMA = "MediaHashList_v1_1.xsd"
 ASCMHL_SCHEMA = "ASCMHL.xsd"
 ASCMHL_DIRECTORY_SCHEMA = "ASCMHLDirectory__combined.xsd"
 
 
-def bundled_xsd_path(schema_name: str) -> str:
+def _schema_report(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str]]":
     """
-    Absolute path to a bundled XSD shipped in the mhl_suite.xsd package.
-
-    Looks first at the importlib.resources location used when this package is
-    installed normally, then at the package's sibling 'xsd/' folder for the
-    case where the suite is run directly from a checkout. Raises
-    FileNotFoundError if the schema is missing (a broken install).
+    Validate `file_path` against a bundled schema, returning (code, lines): 0
+    (valid), 41 (well-formed but schema non-compliant), 40 (malformed XML), or 1
+    when the file cannot be read.
     """
-    try:
-        resource = importlib.resources.files("mhl_suite.xsd").joinpath(schema_name)
-        if resource.is_file():
-            return str(resource)
-    except (ImportError, FileNotFoundError, TypeError):
-        pass
-
-    # Source-checkout fallback: mhl_suite/xsd_check.py → mhl_suite/xsd/.
-    local = Path(__file__).resolve().parent / "xsd" / schema_name
-    if local.exists():
-        return str(local)
-
-    raise FileNotFoundError(f"Could not locate {schema_name} (tried {local})")
-
-
-def _validate(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str]]":
-    """
-    Validate `file_path` against a bundled schema, returning (code, lines):
-    0 (valid), 41 (well-formed but schema non-compliant), 40
-    (malformed/unreadable XML), or 1 for a broken install (missing bundled
-    XSD - an installation fact, not a manifest fact, so it gets the generic
-    error code rather than its own).
-    """
-    try:
-        xsd_path = bundled_xsd_path(schema_name)
-    except FileNotFoundError as exc:
-        return ExitCode.ERROR, [f"Error: {exc}"]
-
+    xsd_path = str(importlib.resources.files("mhl_suite.xsd") / schema_name)
     try:
         # Parse both documents and compile the schema. lxml's XMLSchema
-        # constructor compiles the validator; the cost is small (a few KiB
-        # schema) and not worth caching for a single-file CLI tool.
-        tree = etree.parse(str(file_path))
+        # constructor compiles the validator.
+        with open(file_path, "rb") as f:
+            tree = etree.parse(f)
         xsd = etree.XMLSchema(etree.parse(xsd_path))
     except etree.XMLSyntaxError as exc:
         return ExitCode.MALFORMED_XML, [f"Error: '{file_path}' is not well-formed XML: {exc}"]
@@ -78,7 +51,7 @@ def _validate(file_path: "str | Path", schema_name: str) -> "tuple[int, list[str
 
 def classic_schema_report(mhl_file: "str | Path") -> "tuple[int, list[str]]":
     """Validate a classic manifest against MediaHashList_v1_1.xsd."""
-    return _validate(mhl_file, CLASSIC_SCHEMA)
+    return _schema_report(mhl_file, CLASSIC_SCHEMA)
 
 
 def ascmhl_schema_report(file_path: "str | Path", *, directory_file: bool = False) -> "tuple[int, list[str]]":
@@ -90,4 +63,4 @@ def ascmhl_schema_report(file_path: "str | Path", *, directory_file: bool = Fals
     hash-mismatch.
     """
     schema = ASCMHL_DIRECTORY_SCHEMA if directory_file else ASCMHL_SCHEMA
-    return _validate(file_path, schema)
+    return _schema_report(file_path, schema)

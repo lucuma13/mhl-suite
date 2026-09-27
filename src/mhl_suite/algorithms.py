@@ -326,10 +326,7 @@ def _matches_decimal(expected: str) -> "Callable[[str], bool]":
     """Accept a legacy decimal-integer stored value against the computed hex digest."""
 
     def match(calc: str) -> bool:
-        try:
-            return int(expected) == int(calc, 16)
-        except ValueError:
-            return False
+        return int(expected) == int(calc, 16)
 
     return match
 
@@ -401,15 +398,13 @@ def asc_canonical_name(name: str) -> "str | None":
     return _ASC_INPUT_ALIASES.get(key)
 
 
-def asc_check(hash_format: str, expected: str) -> "HashCheck | None":
+def asc_check(hash_format: str, expected: str) -> HashCheck:
     """
-    Build the HashCheck for an ASC MHL hash entry, or None for an unknown
-    format. ASC MHL digests are plain hex (case-insensitive) except C4, whose
-    mixed-case alphabet is compared exactly.
+    Build the HashCheck for an ASC MHL hash entry; `hash_format` is one of
+    ASC_FORMATS. ASC MHL digests are plain hex (case-insensitive) except C4,
+    whose mixed-case alphabet is compared exactly.
     """
-    algo = ASC_FORMATS.get(hash_format)
-    if algo is None:
-        return None
+    algo = ASC_FORMATS[hash_format]
     expected = expected.strip()
     matcher = _ci_hex_matcher(expected) if algo.hex_encoded else _exact_matcher(expected)
     return HashCheck(hash_format, hash_format, algo, expected, matcher)

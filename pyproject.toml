@@ -4,11 +4,10 @@ requires = [ "hatchling" ]
 
 [project]
 name = "mhl-suite"
-version = "1.4.0"
-description = "Simple MHL verification and sealing tools"
+version = "2.0.0"
+description = "One MHL tool for classic MHL and ASC MHL"
 readme = "README.md"
 keywords = [
-  "advanced-mhl",
   "asc-mhl",
   "ascmhl",
   "c4",
@@ -21,9 +20,7 @@ keywords = [
   "mhl",
   "mhl-suite",
   "mhl-tool",
-  "mhlver",
   "sha1",
-  "simple-mhl",
   "xxhash",
   "xxhash3",
   "xxhash64",
@@ -52,9 +49,7 @@ dependencies = [
   "xxhash>=4.0.1",
 ]
 urls.Homepage = "https://github.com/lucuma13/mhl-suite"
-scripts.advanced-mhl = "mhl_suite.cli.advanced_mhl:main"
-scripts.mhlver = "mhl_suite.cli.mhlver:main"
-scripts.simple-mhl = "mhl_suite.cli.simple_mhl:main"
+scripts.mhl = "mhl_suite.cli.mhl:main"
 
 [dependency-groups]
 dev = [

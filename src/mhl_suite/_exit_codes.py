@@ -23,7 +23,7 @@ class ExitCode(IntEnum):
     MISSING = 10  # PINNED (ascmhl CompletenessCheckFailedException): referenced files absent
     HASH_MISMATCH = 11  # PINNED (ascmhl VerificationFailedException): recomputed hash differs
     DIRECTORY_HASH_MISMATCH = 12  # PINNED (ascmhl VerificationDirectoriesFailedException)
-    SIZE_MISMATCH = 13  # size differs (size-only mode), distinct from a hash failure
+    SIZE_MISMATCH = 13  # size differs, distinct from a hash failure
 
     # --- 2x: file-presence anomalies (ASC MHL) -------------------------------
     SINGLE_FILE_NOT_FOUND = 20  # PINNED (ascmhl SingleFileNotFoundException)

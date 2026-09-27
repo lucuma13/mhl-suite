@@ -23,9 +23,13 @@ verify-specific):
     the terminal cannot drift. Line order (render_verify_lines): manifest- level
     notices first, then [SKIP] and [OK] lines (verbose only, entry order), then
     all missing files, then every other failure; verbose adds each failure's
-    indented detail continuation. An engine that streams (seal, ASC MHL
-    generate) sends each file's progress_line to an OnLine sink as it happens
-    and renders the rest - notices, missing files, failures - at the end.
+    indented detail continuation. A requested format that no file of the
+    manifest stores gets one line for all of them rather than one per file. An
+    engine that streams (seal, generate) sends each file's progress_line to an
+    OnLine sink as it happens and renders the rest - notices, missing files,
+    failures - at the end. render_verify_tagged gives the same lines tagged
+    finding or progress (RenderedLine), for the CLI to route to stderr and
+    stdout.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
 than tearing down the run, and nothing here maps to "malformed XML" - parse
@@ -38,6 +42,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
@@ -56,16 +61,18 @@ class Status(StrEnum):
     MISSING = "missing"  # file not found on disk
     MISMATCH = "mismatch"  # a hash or size differs from the manifest
     ERROR = "error"  # any other per-file failure (see ErrorKind)
-    NEW = "new"  # on disk but not recorded (ASC MHL only)
+    NEW = "new"  # on disk but not recorded (ASC MHL verify, diff in both dialects)
 
 
 class ErrorKind(StrEnum):
-    """Category of a Status.ERROR entry; `VerifyEntry.detail` carries kind-specific text."""
+    """
+    Category of a Status.ERROR entry; `VerifyEntry.detail` carries kind-specific
+    text.
+    """
 
     IO = "io"  # open/read failed; detail is the OS error text
     TRAVERSAL = "traversal"  # recorded path escapes the manifest root
     MALFORMED_SIZE = "malformed-size"  # <size> text is not a decimal integer
-    NO_SIZE = "no-size"  # size-only check requested but no size recorded
     HASH_NOT_STORED = "hash-not-stored"  # requested format(s) absent; detail lists them
     NO_SUPPORTED_HASH = "no-supported-hash"  # nothing recognised recorded at all
     UNUSABLE_HASH = "unusable-hash"  # entries exist but none may be used (ASC MHL: not original/verified)
@@ -111,13 +118,6 @@ class VerifyEntry:
     def hash_mismatch(self) -> bool:
         """True when any recorded hash failed its comparison."""
         return any(not c.ok for c in self.hashes)
-
-    @property
-    def size_mismatch(self) -> bool:
-        """True when a recorded size disagrees with the file on disk."""
-        return (
-            self.recorded_size is not None and self.actual_size is not None and self.recorded_size != self.actual_size
-        )
 
     @property
     def failed(self) -> bool:
@@ -174,11 +174,6 @@ class VerifyReport:
     skipped: list[tuple[str, str]] = field(default_factory=list)
     size_only_mode: bool = False
 
-    @property
-    def ok(self) -> bool:
-        """True when the manifest verified cleanly (exit code 0)."""
-        return self.code == 0
-
 
 def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -> ExitCode:
     """
@@ -192,6 +187,19 @@ def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -
     if any(e.status == Status.MISSING for e in entries):
         return ExitCode.MISSING
     return ExitCode.OK
+
+
+def diff_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
+    """
+    The diff exit code, both dialects: a size mismatch or per-file failure (13)
+    beats unknown files (21), which beat missing files (10), else 0 - the same
+    order ASC MHL verify gives hash failures, unknown and missing files.
+    """
+    if any(e.failed for e in entries):
+        return ExitCode.SIZE_MISMATCH
+    if any(e.status == Status.NEW for e in entries):
+        return ExitCode.NEW_FILES
+    return verify_exit_code(entries)
 
 
 # -----------------------------------------------------------------------------
@@ -321,7 +329,6 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     *,
     selection: "str | list[str] | None" = None,
     size_only: bool = False,
-    missing_size_is_error: bool = True,
     on_progress: "Callable[[int], None] | None" = None,
     resolved: "Callable[[str, bool], tuple[str, int] | None] | None" = None,
 ) -> list[VerifyEntry]:
@@ -332,10 +339,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     `selection` picks which recorded hash(es) to check (see _select_checks);
     callers validate CLI names into canonical tags before reaching here.
     `size_only` skips hashing and checks recorded sizes with one stat() per
-    entry; `missing_size_is_error` is the one dialect policy knob - classic
-    MHL's schema makes <size> mandatory, so its absence in a size-only run is an
-    error, while ASC MHL's size attribute is optional and its absence means the
-    file is existence-checked only.
+    entry (a record without a recorded size is existence-checked only).
 
     `on_progress`, if given, is called with each chunk's byte count as files are
     hashed (per-chunk, not per-file); it may fire from a worker thread under the
@@ -431,18 +435,15 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 
         # --- Size-only mode ---------------------------------------------------
         if size_only:
-            if record.recorded_size is None and missing_size_is_error:
-                results.append(VerifyEntry(path=record.path, status=Status.ERROR, error=ErrorKind.NO_SIZE))
-            else:
-                results.append(
-                    VerifyEntry(
-                        path=record.path,
-                        status=Status.OK,
-                        size_only=True,
-                        recorded_size=record.recorded_size,
-                        actual_size=actual_size if record.recorded_size is not None else None,
-                    )
+            results.append(
+                VerifyEntry(
+                    path=record.path,
+                    status=Status.OK,
+                    size_only=True,
+                    recorded_size=record.recorded_size,
+                    actual_size=actual_size if record.recorded_size is not None else None,
                 )
+            )
             continue
 
         # --- Hash selection ---------------------------------------------------
@@ -479,11 +480,82 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 
 
 # -----------------------------------------------------------------------------
+# Diff (spec 5.6.3)
+# -----------------------------------------------------------------------------
+
+
+class DiskIndex:
+    """
+    The files one walk of a data set found, keyed by their scope-relative posix
+    path, for lookups that mirror resolve_on_disk: literal bytes first, then the
+    NFC form. The NFC fallback refuses to guess - an identity carried by two
+    walked names maps to None and never matches - and a miss is not final:
+    verify_records falls back to resolve_on_disk (case-insensitive spellings).
+    """
+
+    def __init__(self) -> None:
+        self.files: dict[str, tuple[str, int]] = {}  # rel as on disk → (abs path, size)
+        self._nfc: dict[str, tuple[str, int] | None] = {}
+
+    def add(self, rel: str, abs_path: str, size: int) -> None:
+        """Index one walked file."""
+        info = (abs_path, size)
+        self.files[rel] = info
+        identity = unicodedata.normalize("NFC", rel)
+        self._nfc[identity] = None if identity in self._nfc else info
+
+    def resolve(self, rel: str, allow_fallback: bool = True) -> "tuple[str, int] | None":
+        """
+        The real path and size walked for `rel`, or None on a miss.
+        `allow_fallback=False` restricts the lookup to literal bytes - callers
+        pass it when `rel`'s identity is ambiguous on the *record* side (two
+        records sharing one NFC identity), where any equivalence match would be
+        a guess.
+        """
+        hit = self.files.get(rel)
+        if hit is not None or not allow_fallback:
+            return hit
+        return self._nfc.get(unicodedata.normalize("NFC", rel))
+
+    def identity_is_unique(self, rel: str) -> bool:
+        """True when `rel` is the only walked name carrying its NFC identity."""
+        return self._nfc.get(unicodedata.normalize("NFC", rel)) is not None
+
+
+def diff_records(base_dir: "str | os.PathLike[str]", records: "list[FileRecord]", disk: DiskIndex) -> list[VerifyEntry]:
+    """
+    The findings of a diff (spec 5.6.3) of `records` against the walked `disk`:
+    missing files, unknown files, and every recorded size compared with the
+    walked one. Per record this is verify_records' size-only path, fed by the
+    walk. A record without a size is only existence-checked. Only findings are
+    returned: a record that passes leaves no entry.
+
+    A walked file is known beyond an exact hit only while it and exactly one
+    record are the sole carriers of its NFC identity; ambiguity on either side
+    degrades to the plain byte-level facts: missing + unknown.
+    """
+    checked = verify_records(base_dir, records, size_only=True, resolved=disk.resolve)
+    entries = [e for e in checked if e.status != Status.OK]
+    recorded_paths = {r.path for r in records}
+    recorded_identities = Counter(unicodedata.normalize("NFC", p) for p in recorded_paths)
+
+    def _has_record(rel: str) -> bool:
+        if rel in recorded_paths:
+            return True
+        return disk.identity_is_unique(rel) and recorded_identities.get(unicodedata.normalize("NFC", rel)) == 1
+
+    entries.extend(VerifyEntry(path=rel, status=Status.NEW) for rel in disk.files if not _has_record(rel))
+    return entries
+
+
+# -----------------------------------------------------------------------------
 # The renderer
 # -----------------------------------------------------------------------------
 
 # Indent for the verbose "(calc … | stored …)" continuation lines.
 _DETAIL_INDENT = "        "
+# A lone "hash not stored" entry is already one line; collapsing starts at two.
+_MIN_COLLAPSED = 2
 
 # Where an engine streams its per-entry lines as they happen: the CLI's stdout
 # under -v, None to discard.
@@ -494,7 +566,6 @@ _ERROR_LABELS = {
     ErrorKind.IO: "cannot verify",
     ErrorKind.TRAVERSAL: "blocked traversal attempt",
     ErrorKind.MALFORMED_SIZE: "malformed size field",
-    ErrorKind.NO_SIZE: "no size recorded",
     ErrorKind.NO_SUPPORTED_HASH: "no supported hash found",
     ErrorKind.UNUSABLE_HASH: "no usable hash entry",
 }
@@ -517,7 +588,7 @@ def failure_label(entry: VerifyEntry) -> str:
     if entry.error == ErrorKind.HASH_NOT_STORED:
         label = "hash" if "," not in entry.detail else "hashes"
         return f"requested {label} {entry.detail} not stored"
-    return _ERROR_LABELS.get(entry.error, "error")
+    return _ERROR_LABELS[entry.error]
 
 
 def failure_paren(entry: VerifyEntry) -> str:
@@ -576,8 +647,6 @@ def status_line(entry: VerifyEntry, size_only_mode: bool = False) -> str:
     label = failure_label(entry)
     if entry.status == Status.ERROR and entry.error == ErrorKind.IO:
         return f"[ERROR] cannot verify {entry.path}: {entry.detail}"
-    if entry.status == Status.ERROR and entry.error == ErrorKind.NO_SIZE:
-        return f"[ERROR] no size recorded: {entry.path} (try 'simple-mhl verify' for full hash verification)"
     return f"[ERROR] {label}: {entry.path}"
 
 
@@ -596,11 +665,28 @@ def detail_lines(entry: VerifyEntry) -> list[str]:
     return [f"{_DETAIL_INDENT}({paren})"] if paren else []
 
 
+class RenderedLine(NamedTuple):
+    """
+    One terminal line and its kind: a finding - a notice, a missing file, a
+    failure or its detail, what the operator must see - or progress ([SKIP],
+    [OK], [NEW]). The CLI sends findings to stderr and progress to stdout,
+    whatever the manifest's outcome.
+    """
+
+    text: str
+    finding: bool
+
+
 def render_verify_lines(report: VerifyReport, verbose: bool) -> list[str]:
     """
-    Render a VerifyReport to the exact stdout lines the CLIs emit (see module
+    Render a VerifyReport to the exact lines the CLIs emit (see module
     docstring for the ordering contract).
     """
+    return [line.text for line in render_verify_tagged(report, verbose)]
+
+
+def render_verify_tagged(report: VerifyReport, verbose: bool) -> list[RenderedLine]:
+    """The lines of render_verify_lines, in the same order, each tagged finding or progress."""
     return _render_lines(report, verbose, new_files_recorded=False)
 
 
@@ -611,23 +697,48 @@ def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool
     "[NEW] path" (verbose only). `streamed` leaves out the [SKIP]/[OK]/[NEW]
     lines an OnLine sink already showed as each file completed.
     """
-    return _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)
+    return [line.text for line in _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)]
 
 
 def _render_lines(
     report: VerifyReport, verbose: bool, *, new_files_recorded: bool, streamed: bool = False
-) -> list[str]:
-    out: list[str] = list(report.notices)
+) -> list[RenderedLine]:
+    out = [RenderedLine(notice, finding=True) for notice in report.notices]
     if verbose and not streamed:
-        out.extend(f"[SKIP] {path} ({reason})" for path, reason in report.skipped)
-        out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
+        progress = [f"[SKIP] {path} ({reason})" for path, reason in report.skipped]
+        progress.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
         if new_files_recorded:
-            out.extend(_new_file_line(e) for e in report.entries if e.status == Status.NEW)
-    out.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING)
+            progress.extend(_new_file_line(e) for e in report.entries if e.status == Status.NEW)
+        out.extend(RenderedLine(line, finding=False) for line in progress)
+    findings = [status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING]
     failures = (Status.MISMATCH, Status.ERROR) if new_files_recorded else (Status.MISMATCH, Status.ERROR, Status.NEW)
+    collapsed = _unstored_everywhere(report)
+    collapsed_shown = False
     for e in report.entries:
-        if e.status in failures:
-            out.append(status_line(e, report.size_only_mode))
-            if verbose:
-                out.extend(detail_lines(e))
+        if e.status not in failures:
+            continue
+        if collapsed is not None and e.error == ErrorKind.HASH_NOT_STORED:
+            if not collapsed_shown:  # once, where the first such entry stands
+                findings.append(collapsed)
+                collapsed_shown = True
+            continue
+        findings.append(status_line(e, report.size_only_mode))
+        if verbose:
+            findings.extend(detail_lines(e))
+    out.extend(RenderedLine(line, finding=True) for line in findings)
     return out
+
+
+def _unstored_everywhere(report: VerifyReport) -> "str | None":
+    """
+    The one line standing for every "requested hash not stored" entry when no
+    file of the manifest could be checked in the requested format(s) - none was
+    hashed and every such entry lacks the same format(s), e.g. `-a xxh128` on a
+    classic MHL - so the terminal gets one line for the manifest instead of one
+    per file. None otherwise. The entries themselves are unchanged.
+    """
+    unstored = [e for e in report.entries if e.error == ErrorKind.HASH_NOT_STORED]
+    hashed_any = any(e.hashes for e in report.entries)
+    if len(unstored) < _MIN_COLLAPSED or hashed_any or len({e.detail for e in unstored}) != 1:
+        return None
+    return f"[ERROR] {failure_label(unstored[0])} for any of {len(unstored)} files"

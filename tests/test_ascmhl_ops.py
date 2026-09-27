@@ -8,6 +8,7 @@ packing list with a collection entry (spec 5.6.7 + 5.5). Interop: the
 reference `ascmhl` library must keep verifying packages after our renames.
 """
 
+import errno
 import os
 import re
 import sys
@@ -20,8 +21,10 @@ from lxml import etree
 from mhl_suite import ascmhl_history, hashing
 from mhl_suite.algorithms import ASC_FORMATS
 from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, generate_ascmhl
-from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl, rename_ascmhl
-from mhl_suite.verify import Status
+from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl
+from mhl_suite.errors import MhlError
+from mhl_suite.rename import rename
+from mhl_suite.verify import ErrorKind, Status
 from mhl_suite.xsd_check import ascmhl_schema_report
 
 from .helpers import asc_hash_record, make_asc_package, make_tree, statuses
@@ -50,7 +53,7 @@ class TestDiff:
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
         (root / "new.txt").write_bytes(b"n")
         (root / "Clips" / "b.mov").unlink()
-        (root / "Clips" / "a.mov").write_bytes(b"tampered")  # content is invisible to diff
+        (root / "Clips" / "a.mov").write_bytes(b"zz")  # same size: content is invisible to diff
 
         real_get_hashes = hashing.get_hashes
 
@@ -69,6 +72,25 @@ class TestDiff:
         root = generated_tree(tmp_path, {"a.txt": b"x"})
         (root / "a.txt").unlink()
         assert diff_ascmhl(root).code == 10
+
+    def test_unrecorded_size_is_not_a_finding(self, tmp_path):
+        # <size> is optional in ASC MHL: a record without one is existence-checked only.
+        root = tmp_path / "pkg"
+        make_tree(root, {"a.txt": b"x"})
+        make_asc_package(root, [[asc_hash_record("a.txt", XXH64_X, "original")]])
+        (root / "a.txt").write_bytes(b"xx")
+        report = diff_ascmhl(root)
+        assert (report.code, report.entries) == (0, [])
+
+    def test_flattened_manifest_diffs_against_its_root(self, tmp_path):
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
+        packinglist, _ = flatten_ascmhl(root, tmp_path / "flat")
+        assert diff_ascmhl(root, manifest=packinglist).code == 0
+        (root / "Clips" / "b.mov").unlink()
+        (root / "extra.txt").write_bytes(b"e")
+        report = diff_ascmhl(root, manifest=packinglist)
+        assert report.code == 21
+        assert statuses(report) == {"extra.txt": Status.NEW, "Clips/b.mov": Status.MISSING}
 
     @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")
     def test_unreadable_directory_is_a_notice_not_silence(self, tmp_path):
@@ -95,9 +117,10 @@ class TestDiff:
 class TestRenameFile:
     def test_rename_records_previous_path_and_stays_verifiable(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
-        manifest, report = rename_ascmhl(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
+        result = rename(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
+        manifest = result.generation
 
-        assert report.code == 0
+        assert result.code == 0
         assert manifest is not None
         assert not (root / "Clips" / "a.mov").exists()
         assert (root / "Clips" / "b.mov").exists()
@@ -109,15 +132,15 @@ class TestRenameFile:
 
     def test_rename_chain_across_generations_resolves(self, tmp_path):
         root = generated_tree(tmp_path, {"a.mov": b"aa"})
-        rename_ascmhl(root / "a.mov", root / "b.mov")
-        rename_ascmhl(root / "b.mov", root / "c.mov")
+        rename(root / "a.mov", root / "b.mov")
+        rename(root / "b.mov", root / "c.mov")
         report = ascmhl_history.verify_ascmhl(root)
         assert report.code == 0
         assert statuses(report) == {"c.mov": Status.OK}
 
     def test_reference_tool_verifies_after_our_rename(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
-        rename_ascmhl(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
+        rename(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
         result = CliRunner().invoke(commands.verify, [str(root)])
         assert result.exit_code == 0, result.output
 
@@ -125,10 +148,10 @@ class TestRenameFile:
         root = generated_tree(tmp_path, {"a.mov": b"aa"})
         (root / "a.mov").write_bytes(b"XX")
         generations = len(list((root / "ascmhl").glob("*.mhl")))
-        manifest, report = rename_ascmhl(root / "a.mov", root / "b.mov")
+        result = rename(root / "a.mov", root / "b.mov")
 
-        assert report.code == 11
-        assert manifest is None
+        assert result.code == 11
+        assert result.generation is None
         assert (root / "a.mov").exists()  # nothing moved
         assert not (root / "b.mov").exists()
         assert len(list((root / "ascmhl").glob("*.mhl"))) == generations  # nothing written
@@ -136,10 +159,10 @@ class TestRenameFile:
     def test_directory_rename_aborts_whole_move_on_one_tampered_file(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
         (root / "Clips" / "b.mov").write_bytes(b"XX")
-        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+        result = rename(root / "Clips", root / "Footage")
 
-        assert report.code == 11
-        assert manifest is None
+        assert result.code == 11
+        assert result.generation is None
         assert (root / "Clips" / "a.mov").exists()
         assert not (root / "Footage").exists()
 
@@ -151,8 +174,8 @@ class TestRenameFile:
         root = generated_tree(tmp_path, {"clip.mov": b"aa"})
         if not (root / "CLIP.mov").exists():
             pytest.skip("volume is case-sensitive")
-        manifest, report = rename_ascmhl(root / "clip.mov", root / "CLIP.mov")
-        assert (report.code, manifest is not None) == (0, True)
+        result = rename(root / "clip.mov", root / "CLIP.mov")
+        assert (result.code, result.generation is not None) == (0, True)
         assert "CLIP.mov" in os.listdir(root)
         assert ascmhl_history.verify_ascmhl(root).code == 0
 
@@ -163,7 +186,7 @@ class TestRenameFile:
         generate(base)
         parent_generations = len(list((base / "ascmhl").glob("*.mhl")))
         child_generations = len(list((base / "A001" / "ascmhl").glob("*.mhl")))
-        rename_ascmhl(base / "A001" / "c1.mov", base / "A001" / "c2.mov")
+        rename(base / "A001" / "c1.mov", base / "A001" / "c2.mov")
 
         assert len(list((base / "A001" / "ascmhl").glob("*.mhl"))) == child_generations + 1
         assert len(list((base / "ascmhl").glob("*.mhl"))) == parent_generations  # no upward propagation
@@ -172,32 +195,62 @@ class TestRenameFile:
 
 class TestRenameDirectory:
     def test_directory_rename_copies_dir_hashes_and_maps_children(self, tmp_path):
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/Sub/b.mov": b"bb"})
-        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+        root = tmp_path / "pkg"
+        make_tree(root, {"Clips/a.mov": b"aa", "Clips/Sub/b.mov": b"bb"})
+        (root / "Clips" / "Empty").mkdir()  # recorded too, so it doesn't block the copy
+        generate(root)
+        result = rename(root / "Clips", root / "Footage")
+        manifest = result.generation
 
-        assert report.code == 0
+        assert result.code == 0
         assert manifest is not None
         text = manifest.read_text()
         dirhash = re.search(r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", text, re.DOTALL)
         assert dirhash is not None
         assert "<previousPath>Clips</previousPath>" in dirhash.group(0)
+        assert "<xxh64" in dirhash.group(0)  # nothing changed beneath it: the recorded pair is copied
         assert "action=" not in dirhash.group(0)  # copied values, unlabeled like every directory hash
         assert "<previousPath>Clips/a.mov</previousPath>" in text
         assert "<previousPath>Clips/Sub/b.mov</previousPath>" in text
         assert ascmhl_history.verify_ascmhl(root).code == 0
 
-    def test_stale_directory_hashes_are_not_carried_forward(self, tmp_path):
+    @pytest.mark.parametrize(
+        "change", ["added file", "added empty folder", "removed empty folder", "unreadable folder"]
+    )
+    def test_stale_directory_hashes_are_not_carried_forward(self, tmp_path, change):
         """
-        The copy is only as good as the recorded values. A file added since the
-        last generation is unrecorded, so nothing else in the rename notices it
-        - but it changes the directory's hashes, so the copied pair would be a
+        The copy is only as good as the recorded values. A change beneath the
+        directory that the rename itself never reads - a file added since the
+        last generation, an empty folder added or removed, a folder it cannot
+        list - changes the directory's hashes, so the copied pair would be a
         lie.
         """
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
-        (root / "Clips" / "new.mov").write_bytes(b"nn")  # added, never recorded
+        if change == "unreadable folder" and (sys.platform == "win32" or os.getuid() == 0):
+            pytest.skip("POSIX file modes, not root")
+        root = tmp_path / "pkg"
+        make_tree(root, {"Clips/a.mov": b"aa"})
+        clips = root / "Clips"
+        (clips / "Old").mkdir()
+        (clips / "Locked").mkdir()
+        generate(root)
+        if change == "added file":
+            (clips / "new.mov").write_bytes(b"nn")  # never recorded
+        elif change == "added empty folder":
+            (clips / "Empty").mkdir()
+        elif change == "removed empty folder":
+            (clips / "Old").rmdir()
+        else:
+            (clips / "Locked" / "x.mov").write_bytes(b"xx")
+            (clips / "Locked").chmod(0o000)
 
-        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
-        assert report.code == 0
+        try:
+            renamed = rename(clips, root / "Footage")
+        finally:
+            for locked in (clips / "Locked", root / "Footage" / "Locked"):
+                if locked.exists():
+                    locked.chmod(0o755)
+        manifest = renamed.generation
+        assert renamed.code == 0
         assert manifest is not None
         dirhash = re.search(
             r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", manifest.read_text(), re.DOTALL
@@ -224,7 +277,7 @@ class TestRenameDirectory:
         (root / "Clips" / "b.mov").write_bytes(b"bb")
         generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",), directory_hashes=False))
 
-        manifest, _report = rename_ascmhl(root / "Clips", root / "Footage")
+        manifest = rename(root / "Clips", root / "Footage").generation
         assert manifest is not None
         dirhash = re.search(
             r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", manifest.read_text(), re.DOTALL
@@ -253,8 +306,9 @@ class TestRenameDirectory:
         digest = hashing.get_hashes(str(manifest), [ASC_FORMATS["c4"].factory])[0]
         chain.write_text(re.sub(r"<c4>[^<]+</c4>", f"<c4>{digest}</c4>", chain.read_text()))
 
-        new_manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
-        assert report.code == 0
+        result = rename(root / "Clips", root / "Footage")
+        new_manifest = result.generation
+        assert result.code == 0
         assert new_manifest is not None
         dirhash = re.search(
             r"<directoryhash>.*?<path>Footage</path>.*?</directoryhash>", new_manifest.read_text(), re.DOTALL
@@ -265,24 +319,19 @@ class TestRenameDirectory:
 
     def test_reference_tool_verifies_after_our_directory_rename(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
-        rename_ascmhl(root / "Clips", root / "Footage")
+        rename(root / "Clips", root / "Footage")
         result = CliRunner().invoke(commands.verify, [str(root)])
         assert result.exit_code == 0, result.output
 
 
 class TestRenameValidation:
-    def test_rejects_paths_outside_any_history(self, tmp_path):
-        (tmp_path / "a.txt").write_bytes(b"x")
-        with pytest.raises(ascmhl_history.NoHistoryError):
-            rename_ascmhl(tmp_path / "a.txt", tmp_path / "b.txt")
-
     def test_rejects_crossing_history_boundaries(self, tmp_path):
         base = tmp_path / "day"
         make_tree(base, {"A001/c1.mov": b"c1", "loose.txt": b"l"})
         generate(base / "A001")
         generate(base)
         with pytest.raises(AscmhlGenerateError, match="across ASC MHL history boundaries"):
-            rename_ascmhl(base / "A001" / "c1.mov", base / "c1.mov")
+            rename(base / "A001" / "c1.mov", base / "c1.mov")
 
     def test_a_deleted_recorded_file_aborts_the_rename(self, tmp_path):
         """
@@ -293,25 +342,45 @@ class TestRenameValidation:
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
         (root / "Clips" / "b.mov").unlink()
 
-        manifest, report = rename_ascmhl(root / "Clips", root / "Footage")
+        result = rename(root / "Clips", root / "Footage")
 
-        assert manifest is None
+        (report,) = result.reports
+        assert result.generation is None
         assert report.code == 10  # missing, not 11
         assert statuses(report) == {"Clips/a.mov": Status.OK, "Clips/b.mov": Status.MISSING}
         assert not (root / "Footage").exists(), "nothing may move when the rename aborts"
         assert len(list((root / "ascmhl").glob("[0-9]*.mhl"))) == 1, "no generation may be written on abort"
 
-    def test_rejects_unrecorded_existing_and_ascmhl_targets(self, tmp_path):
-        root = generated_tree(tmp_path, {"a.txt": b"x", "b.txt": b"y"})
+    def test_a_file_with_no_usable_hash_aborts_the_rename(self, tmp_path):
+        """
+        A recorded file whose entries are all `failed` cannot be verified, so it
+        fails like a mismatch. Skipped, it would move without a previousPath
+        record, leaving the history naming its old path.
+        """
+        root = tmp_path / "pkg"
+        make_tree(root, {"Clips/a.mov": b"x", "Clips/b.mov": b"x"})
+        good = asc_hash_record("Clips/a.mov", XXH64_X, "original")
+        unusable = asc_hash_record("Clips/b.mov", XXH64_X, "failed")
+        make_asc_package(root, [[good, unusable]])
+
+        result = rename(root / "Clips", root / "Footage")
+
+        (report,) = result.reports
+        assert (report.code, result.generation) == (11, None)
+        assert {e.path: (e.status, e.error) for e in report.entries} == {
+            "Clips/a.mov": (Status.OK, None),
+            "Clips/b.mov": (Status.ERROR, ErrorKind.UNUSABLE_HASH),
+        }
+        assert not (root / "Footage").exists(), "nothing may move when the rename aborts"
+        assert len(list((root / "ascmhl").glob("[0-9]*.mhl"))) == 1, "no generation may be written on abort"
+
+    def test_rejects_unrecorded_items_and_ascmhl_targets(self, tmp_path):
+        root = generated_tree(tmp_path, {"a.txt": b"x"})
         (root / "unrecorded.txt").write_bytes(b"u")
-        with pytest.raises(AscmhlGenerateError, match="not recorded"):
-            rename_ascmhl(root / "unrecorded.txt", root / "u2.txt")
-        with pytest.raises(AscmhlGenerateError, match="already exists"):
-            rename_ascmhl(root / "a.txt", root / "b.txt")
+        with pytest.raises(MhlError, match="is not recorded in any ASC MHL history or classic MHL above it"):
+            rename(root / "unrecorded.txt", root / "u2.txt")
         with pytest.raises(AscmhlGenerateError, match="ascmhl folder"):
-            rename_ascmhl(root / "a.txt", root / "ascmhl" / "a.txt")
-        with pytest.raises(AscmhlGenerateError, match="not found"):
-            rename_ascmhl(root / "absent.txt", root / "x.txt")
+            rename(root / "a.txt", root / "ascmhl" / "a.txt")
 
 
 class TestFlatten:
@@ -320,7 +389,7 @@ class TestFlatten:
         generate(root)  # a second generation to consolidate
         packinglist, collection = flatten_ascmhl(root, tmp_path / "out")
 
-        assert re.fullmatch(r"packinglist__\d{4}-\d{2}-\d{2}_\d{6}\.mhl", packinglist.name)
+        assert re.fullmatch(r"packinglist__\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", packinglist.name)
         assert collection.name == "ascmhl_collection.xml"
         assert ascmhl_schema_report(str(packinglist))[0] == 0
         assert ascmhl_schema_report(str(collection), directory_file=True)[0] == 0
@@ -418,7 +487,7 @@ class TestFlatten:
         make_tree(base, {"A001/c1.mov": b"c1", "loose.txt": b"l"})
         generate(base / "A001")
         generate(base)
-        rename_ascmhl(base / "A001" / "c1.mov", base / "A001" / "c2.mov")
+        rename(base / "A001" / "c1.mov", base / "A001" / "c2.mov")
         packinglist, _ = flatten_ascmhl(base, tmp_path / "out")
         text = packinglist.read_text()
         assert "<path" in text
@@ -438,3 +507,22 @@ class TestFlatten:
         before = sorted(p.name for p in (root / "ascmhl").iterdir())
         flatten_ascmhl(root, tmp_path / "out")
         assert sorted(p.name for p in (root / "ascmhl").iterdir()) == before
+
+    def test_unwritable_collection_fails_cleanly_and_leaves_no_packinglist(self, tmp_path, monkeypatch):
+        """
+        The collection is replaced atomically, so a failed update keeps the
+        previous one.
+        """
+        root = generated_tree(tmp_path, {"a.txt": b"x"})
+        out = tmp_path / "out"
+        _, collection = flatten_ascmhl(root, out)
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+
+        def no_space(*_args):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "replace", no_space)
+        with pytest.raises(AscmhlGenerateError, match="cannot be written: No space left on device") as exc:
+            flatten_ascmhl(root, out)
+        assert (exc.value.code, exc.value.subject) == (1, str(collection))
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == before

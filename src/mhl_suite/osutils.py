@@ -23,16 +23,24 @@ The concerns that live here:
     record; to_terminal_sep(): the one place those paths are rendered with the
     platform separator; supports_color(): whether ANSI colour should be written
     to a given stream.
+  * Output naming - filename_timestamp(): the UTC YYYY-MM-DD_HHMMSSZ stamp in
+    the name of every file the suite writes (spec 6.3).
+  * Durable writes - sync_to_disk() / replace_file() / stage_replacement():
+    a file the user keeps counts as written only once its bytes are synced to
+    the medium, and a file with previous content is replaced atomically.
 """
 
+import contextlib
 import functools
 import getpass
 import os
 import platform
+import secrets
 import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 from mhl_suite.sorting import sort_key
@@ -294,9 +302,9 @@ def supports_color(stream: TerminalStream) -> bool:
 # -----------------------------------------------------------------------------
 # Host identity
 #
-# Shared by simple_mhl (the <hostname> in a manifest's creatorinfo block) and
-# mhlver (the Host field in a verification report). Kept in one place so the two
-# tools report the same machine name and cannot drift.
+# Shared by seal/generate (the <hostname> in a manifest's creatorinfo block) and
+# verify (the Host field in a verification report). Kept in one place so the
+# verbs report the same machine name and cannot drift.
 # -----------------------------------------------------------------------------
 
 
@@ -653,7 +661,7 @@ def normalization_variant_on_disk(path: str) -> str | None:
 
     Used purely to add a "did you mean" hint to not-found errors for paths a
     user types on the command line (e.g. the .mhl for verify, the root dir for
-    seal, or the target for mhlver). It never changes what a command operates on
+    seal, or the target for verify). It never changes what a command operates on
     - unlike a manifest's internal <file> entries (a portable artifact authored
     elsewhere, which we actively reconcile), the typed path is a local,
     interactive reference, so we leave matching to the OS and only *suggest* the
@@ -667,3 +675,108 @@ def normalization_variant_on_disk(path: str) -> str | None:
         return None
     resolved = resolve_on_disk(drive + os.sep, rel, {})
     return resolved if resolved is not None and resolved != abspath else None
+
+
+# -----------------------------------------------------------------------------
+# Output naming
+# -----------------------------------------------------------------------------
+
+
+def filename_timestamp(moment: datetime) -> str:
+    """<date>_<time> for the files the suite writes: UTC, YYYY-MM-DD_HHMMSSZ (spec 6.3)."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%d_%H%M%SZ")
+
+
+# -----------------------------------------------------------------------------
+# Durable writes
+#
+# close() does not put a file's bytes on the medium: the kernel takes them into
+# its page cache and writes them back later, when no fd is left to hear of a
+# failure. Every file the user keeps is synced before it counts as written, and
+# a failed writeback surfaces while the command can still report it. That is
+# detection, not a guarantee. A file with previous content is replaced
+# atomically so a failure leaves the previous version intact.
+# -----------------------------------------------------------------------------
+
+
+class SyncableFile(Protocol):
+    """
+    The two methods sync_to_disk calls; binary and text file objects alike
+    satisfy it.
+    """
+
+    def flush(self) -> None: ...
+
+    def fileno(self) -> int: ...
+
+
+def sync_to_disk(fh: SyncableFile) -> None:
+    """
+    Push `fh`'s buffered bytes to the OS and the OS's cached pages to the
+    device; an OSError means they may not be on the medium. Plain fsync(2), not
+    macOS F_FULLFSYNC: the aim is to surface a filesystem that loses a
+    writeback, not to survive a power cut in the drive's own cache.
+    """
+    fh.flush()
+    os.fsync(fh.fileno())
+
+
+def discard(path: "str | os.PathLike[str]") -> None:
+    """
+    Remove `path` if it is there - cleanup on a failure path, which must never
+    mask the failure itself.
+    """
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _open_temp_beside(path: str) -> "tuple[str, int]":
+    """
+    Exclusively create a hidden `.<name>.<random>.tmp` beside `path` and return
+    (temp path, fd). Created 0o666 so the umask applies exactly as it would to a
+    plain open of `path` (mkstemp's 0o600 would leave a new file private).
+    """
+    directory, name = os.path.split(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    while True:
+        tmp = os.path.join(directory, f".{name}.{secrets.token_hex(4)}.tmp")
+        try:
+            return tmp, os.open(tmp, flags, 0o666)
+        except FileExistsError:
+            continue
+
+
+def stage_replacement(path: "str | os.PathLike[str]", data: bytes, *, mtime: "float | None" = None) -> str:
+    """
+    Write `data` to a synced hidden temp file beside `path` and return the
+    temp's path, ready to be os.replace()d over `path`. The temp takes `path`'s
+    permission bits when `path` exists, and `mtime` as its modification time
+    when given. A failure removes the temp before the error propagates.
+    """
+    tmp, fd = _open_temp_beside(os.fspath(path))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            sync_to_disk(fh)
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        if mtime is not None:
+            os.utime(tmp, (mtime, mtime))
+    except BaseException:
+        discard(tmp)
+        raise
+    return tmp
+
+
+def replace_file(path: "str | os.PathLike[str]", data: bytes) -> None:
+    """
+    Replace (or create) `path` with `data` atomically: staged and synced beside
+    it, then renamed over it, so a failure at any step leaves the previous
+    content in place and no temp behind.
+    """
+    tmp = stage_replacement(path, data)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        discard(tmp)
+        raise

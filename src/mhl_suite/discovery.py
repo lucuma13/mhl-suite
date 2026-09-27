@@ -1,15 +1,17 @@
 """
 Cross-dialect discovery and verification orchestrator.
 
-The engine behind the `mhlver` CLI, in two halves that feed each other:
+The engine behind `mhl verify`, in two halves that feed each other:
 
-Discovery finds every MHL under a path and classifies it once into typed items -
+Discovery finds the MHLs at a path (a directory's ascmhl/ History and the MHL
+files directly in it; every one below with recursive) and classifies each once
+into typed items -
 ClassicManifest for a classic (v1) file, AscmhlHistory for an ASC MHL History
 (one item per History, however many generation manifests its ascmhl/ folder
 holds; a History nested inside another discovered History's media directory is
 folded into the outer item, spec 5.3.2/5.3.3). A third item, StandaloneManifest,
 is never discovered: a standalone ASC MHL manifest cannot say which media it
-describes, so the caller pairs it with the root (mhlver's --manifest). Each item
+describes, so the caller pairs it with the root (the --root of verify and diff). Each item
 lazily parses/loads its manifest exactly once and caches the result, so the
 dialect sniff happens once per file and the progress weights come from the same
 parse verification consumes. Dialect rule: the manifest header is authoritative
@@ -19,29 +21,34 @@ a pure performance gate.
 
 verify_item() then runs the right dialect verify for each item - classic via
 classic_verify, ASC MHL via ascmhl_history, both in-process through the shared
-engine. It is print-free: it returns structured ManifestResults and emits
-per-manifest StatusLine render data through an injected `emit` callback, so the
-CLI (mhl_suite.cli.mhlver) owns all terminal I/O and this stays a testable
-library. Each item's exit code is translated to a human-readable message via
-dispatch tables keyed by the harmonised _exit_codes.ExitCode values.
+engine, read-only (an ASC MHL History is flattened in memory and manifest
+verified, - recording is `generate`'s job); diff_item() likewise runs each
+item's diff (spec 5.6.3). They are print-free: verify_item returns
+structured ManifestResults, and both emit per-manifest StatusLine render data through
+an injected `emit` callback, so the CLI (mhl_suite.cli.mhl) owns all terminal
+I/O and this stays a testable library. Each item's exit code is translated to a
+human-readable message via dispatch tables keyed by the harmonised
+_exit_codes.ExitCode values.
 """
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from lxml import etree
 
 from mhl_suite import ascmhl_history, classic_verify, xmlutil, xsd_check
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.ascmhl_generate import AscmhlGenerateError, generate_ascmhl
-from mhl_suite.ascmhl_history import HistoryError, verify_ascmhl
-from mhl_suite.classic_verify import verify_classic
+from mhl_suite.ascmhl_history import verify_ascmhl
+from mhl_suite.ascmhl_ops import COLLECTION_FILENAME, diff_ascmhl
+from mhl_suite.classic_verify import diff_classic, verify_classic
+from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.report import ManifestResult
-from mhl_suite.verify import VerifyReport, render_verify_lines
+from mhl_suite.verify import RenderedLine, VerifyReport, render_verify_tagged
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Sequence
 
     from mhl_suite.ascmhl_history import History
     from mhl_suite.classic_verify import ParsedManifest
@@ -68,6 +75,39 @@ def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
         return False
 
 
+def hashlist_dialect(path: "str | Path") -> "Literal['asc', 'classic'] | None":
+    """
+    The MHL dialect `path`'s root element declares: 'asc', 'classic', or None
+    when it is no <hashlist> (or cannot be read as XML).
+    """
+    try:
+        top = xmlutil.root_element(path)
+    except (etree.XMLSyntaxError, OSError):
+        return None
+    if xmlutil.localname(top.tag) != "hashlist":
+        return None
+    return "asc" if xmlutil.is_asc_root(top) else "classic"
+
+
+def classic_mhls_in(directory: "str | Path") -> list[str]:
+    """
+    The names of the classic MHL files directly in `directory` (not in
+    subfolders), sorted.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return sorted(
+        name
+        for name in names
+        if name.lower().endswith(".mhl")
+        and not is_os_junk(name)
+        and os.path.isfile(os.path.join(directory, name))
+        and not is_ascmhl_v2(os.path.join(directory, name))
+    )
+
+
 @dataclass(eq=False)
 class ClassicManifest:
     """A classic (v1) MHL manifest; parses itself once, lazily."""
@@ -83,24 +123,23 @@ class ClassicManifest:
 
     def try_parsed(self) -> "ParsedManifest | None":
         """
-        The parsed manifest, cached; None when it is malformed - the verify
-        pass re-parses then and reports the real error, so nothing is lost by
-        swallowing it here.
+        The parsed manifest, cached; None when it cannot be read or parsed - the
+        verify pass re-parses then and reports the real error, so nothing is
+        lost by swallowing it here.
         """
         if self._parsed is None and not self._load_failed:
             try:
                 self._parsed = classic_verify.parse_classic_manifest(str(self.path))
-            except (classic_verify.MalformedManifestError, classic_verify.NotManifestError):
+            except (
+                classic_verify.UnreadableManifestError,
+                classic_verify.MalformedManifestError,
+                classic_verify.NotManifestError,
+            ):
                 self._load_failed = True
         return self._parsed
 
-    def weight(self, size_only: bool) -> int:
-        """
-        Progress-bar weight: the byte volume verify will hash-read, or 1 under
-        size-only (which reads no media bytes, so manifests count equally).
-        """
-        if size_only:
-            return 1
+    def weight(self) -> int:
+        """Progress-bar weight: the byte volume verify will hash-read."""
         parsed = self.try_parsed()
         return parsed.hash_bytes if parsed is not None else 0
 
@@ -138,10 +177,8 @@ class _HistoryItem:
                 self._load_failed = True
         return self._history
 
-    def weight(self, size_only: bool) -> int:
-        """Progress-bar weight: the recorded bytes of every verifiable file, or 1 under size-only."""
-        if size_only:
-            return 1
+    def weight(self) -> int:
+        """Progress-bar weight: the recorded bytes of every verifiable file."""
         history = self.try_history()
         return ascmhl_history.history_byte_total(history) if history is not None else 0
 
@@ -157,8 +194,11 @@ class AscmhlHistory(_HistoryItem):
 
     @property
     def latest(self) -> Path:
-        """The latest generation manifest (used as the item's representative file)."""
-        return self.manifests[-1]
+        """
+        The latest generation manifest (used as the item's representative file),
+        or the ascmhl/ folder itself when no generation file survives.
+        """
+        return self.manifests[-1] if self.manifests else self.root / ascmhl_history.ASCMHL_FOLDER
 
     @property
     def label(self) -> str:
@@ -190,15 +230,36 @@ class StandaloneManifest(_HistoryItem):
 DiscoveredItem = ClassicManifest | AscmhlHistory | StandaloneManifest
 
 
-def _find_mhl_files(root: Path) -> "Iterator[Path]":
+class _Walk(NamedTuple):
+    """What one pass over a tree finds (see _walk)."""
+
+    mhl_files: list[Path]  # every .mhl, sorted
+    history_folders: list[Path]  # every ascmhl/ folder holding a chain
+    directory_files: list[Path]  # every chain and collection file
+
+
+_DIRECTORY_FILENAMES = frozenset({ascmhl_history.CHAIN_FILENAME, COLLECTION_FILENAME})
+
+
+def _walk(root: Path, recursive: bool) -> _Walk:
     """
-    Yield every .mhl file under `root`, case-insensitively, skipping macOS
-    resource forks (filenames starting with '._'). rglob's character classes
-    are the only portable case-insensitive match pathlib offers.
+    One pass over `root`: every .mhl file, case-insensitively, skipping macOS
+    resource forks (filenames starting with '._'), sorted - plus every ascmhl/
+    folder holding a chain file, a recorded History even when its generation
+    files are gone, and every chain and collection file. Not `recursive`, the
+    pass covers `root` itself and its own ascmhl/ folder only.
     """
-    for p in root.rglob("*.[mM][hH][lL]"):
-        if not p.name.startswith("._"):
-            yield p
+    walk = _Walk(mhl_files=[], history_folders=[], directory_files=[])
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        if not recursive:
+            dirnames[:] = [d for d in dirnames if d == ascmhl_history.ASCMHL_FOLDER] if here == root else []
+        if here.name == ascmhl_history.ASCMHL_FOLDER and ascmhl_history.CHAIN_FILENAME in filenames:
+            walk.history_folders.append(here)
+        walk.mhl_files.extend(here / n for n in filenames if n.lower().endswith(".mhl") and not n.startswith("._"))
+        walk.directory_files.extend(here / n for n in filenames if n in _DIRECTORY_FILENAMES)
+    walk.mhl_files.sort()
+    return walk
 
 
 def _routes_to_ascmhl(mhl_file: Path) -> bool:
@@ -216,41 +277,89 @@ def classify(mhl_file: Path) -> DiscoveredItem:
     the ascmhl/ folder is never mistaken for a generation.
     """
     if _routes_to_ascmhl(mhl_file):
-        media_dir = mhl_file.parent.parent
-        siblings = sorted(
-            p
-            for p in mhl_file.parent.glob("*.mhl")
-            if not p.name.startswith("._") and ascmhl_history.GENERATION_RE.match(p.stem) and is_ascmhl_v2(p)
-        )
-        return AscmhlHistory(root=media_dir, manifests=siblings or [mhl_file])
+        return AscmhlHistory(root=mhl_file.parent.parent, manifests=_generation_files(mhl_file.parent) or [mhl_file])
     return ClassicManifest(path=mhl_file)
 
 
-def discover(src: Path) -> list[DiscoveredItem]:
+def is_chain_file(path: Path) -> bool:
     """
-    Find and classify every manifest under `src` (or `src` itself when it is a
-    file), sorted by path with ASC MHL Histories deduplicated twice over: a
-    History's generations verify as one unit, so its ascmhl/ folder contributes
-    a single item however many .mhl files it holds - and a History nested
-    inside another discovered History's media directory contributes none. Hash
-    records live in the History closest to the file and the whole record set is
-    assembled across nested Histories (spec 5.3.2/5.3.3), so the outer item
-    already covers the nested one; visiting it separately would verify its
-    files twice (and append a second, unreferenced generation when recording).
+    True for an ascmhl/ folder's chain file.
+    """
+    return path.name == ascmhl_history.CHAIN_FILENAME and path.parent.name == ascmhl_history.ASCMHL_FOLDER
+
+
+def _history_folder_of(path: Path) -> "Path | None":
+    """
+    The ascmhl/ folder whose History the named file `path` stands for - its
+    chain, or a generation file by header or by the NNNN_* name (so a
+    generation too broken to sniff still leads to its History) - else None.
+    """
+    if is_chain_file(path):
+        return path.parent
+    if path.parent.name != ascmhl_history.ASCMHL_FOLDER or path.suffix.lower() != ".mhl":
+        return None
+    if ascmhl_history.GENERATION_RE.match(path.stem) or is_ascmhl_v2(path):
+        return path.parent
+    return None
+
+
+def _generation_files(folder: Path) -> list[Path]:
+    """
+    The generation files of the ascmhl/ folder `folder`, sorted (latest last),
+    by the loader's own rule: the NNNN_* naming convention and a v2 header.
+    """
+    return sorted(
+        p
+        for p in folder.glob("*.mhl")
+        if not p.name.startswith("._") and ascmhl_history.GENERATION_RE.match(p.stem) and is_ascmhl_v2(p)
+    )
+
+
+def _history_item(folder: Path) -> AscmhlHistory:
+    """The History whose ascmhl/ folder is `folder`, whatever survives of it."""
+    return AscmhlHistory(root=folder.parent, manifests=_generation_files(folder))
+
+
+def discover(src: Path, *, recursive: bool = False) -> list[DiscoveredItem]:
+    """
+    Find and classify the manifests at `src` (or `src` itself when it is a file;
+    the chain file, like a generation file, stands for its History), sorted by
+    path. A directory stands for the manifests whose scope it is and with
+    `recursive` for every manifest under it.
+
+    ASC MHL Histories are deduplicated twice over: a History's generations
+    verify as one unit, so its ascmhl/ folder contributes a single item however
+    many .mhl files it holds - and a History nested inside another discovered
+    History's media directory contributes none. Hash records live in the History
+    closest to the file and the whole record set is assembled across nested
+    Histories (spec 5.3.2/5.3.3), so the outer item already covers the nested
+    one; visiting it separately would verify its files twice.
+
+    An ascmhl/ folder holding its chain is a History even with no generation
+    file left: the chain lists what should be there, so the loss is verified and
+    reported. Named as `src`, an ascmhl/ folder is its History whatever it
+    holds; otherwise one with neither chain nor generations records nothing and
+    yields no item.
     """
     if src.is_file():
-        return [classify(src)]
+        return [_history_item(src.parent)] if is_chain_file(src) else [classify(src)]
     if not src.is_dir():
         return []
+    if src.name == ascmhl_history.ASCMHL_FOLDER:
+        return [_history_item(src)]
 
+    walk = _walk(src, recursive)
     items: dict[Path, DiscoveredItem] = {}  # key: classic file path / media directory
-    for f in sorted(_find_mhl_files(src)):
+    for f in walk.mhl_files:
         if _routes_to_ascmhl(f):
             media_dir = f.parent.parent
             if media_dir not in items:
                 items[media_dir] = classify(f)
         else:
             items[f] = ClassicManifest(path=f)
+    for folder in walk.history_folders:
+        if folder.parent not in items:
+            items[folder.parent] = _history_item(folder)
 
     scopes = [key for key, item in items.items() if isinstance(item, AscmhlHistory)]
     return [
@@ -260,28 +369,60 @@ def discover(src: Path) -> list[DiscoveredItem]:
     ]
 
 
+def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
+    """
+    The files `mhl xsd` validates, sorted by path: for a History's
+    chain or generation file, every file of that ascmhl/ folder; for any other
+    file, `src` itself; for a directory, the .mhl, chain and collection files
+    directly in it and in its own ascmhl/ folder - with `recursive`, every one
+    under it. Each file is still validated on its own, so nothing folds the way
+    discover() folds for verify: a nested History's files and a packing list
+    outside any ascmhl/ folder are validated like the rest.
+    """
+    if src.is_file():
+        folder = _history_folder_of(src)
+        if folder is None:
+            return [src]
+        src = folder
+    if not src.is_dir():
+        return []
+    walk = _walk(src, recursive)
+    return sorted([*walk.mhl_files, *walk.directory_files])
+
+
 # -----------------------------------------------------------------------------
 # Per-manifest status rendering data
 # -----------------------------------------------------------------------------
 # A verify produces one or more StatusLine values describing what to print:
-# which dispatch table, the exit code, the target label, and the per-file
-# output text. The orchestrator never prints - it hands these to the injected
-# `emit` callback, which the CLI turns into coloured terminal output. Emitting
-# per manifest as the loop yields it preserves live status streaming;
-# `emit=None` discards (a library caller that only wants the ManifestResults).
+# which dispatch table, the exit code, the target label, and the lines under
+# it, each tagged finding or progress. The orchestrator never prints - it hands
+# these to the injected `emit` callback, which the CLI turns into coloured
+# terminal output. Emitting per manifest as the loop yields it preserves live
+# status streaming; `emit=None` discards (a library caller that only wants the
+# ManifestResults).
 
 
 @dataclass
 class StatusLine:
     """
-    One per-manifest status to render: a dispatch-table lookup plus the
-    per-file output text. `table` maps an exit code to (message template,
-    severity)."""
+    One per-manifest status to render: a dispatch-table lookup plus the lines
+    under it, in order, each tagged finding or progress (verify.RenderedLine)
+    so the CLI can route it by kind. `table` maps an exit code to (message
+    template, severity).
+    """
 
     table: "dict[int, tuple[str, str]]"
     code: int
     label: str
-    output: str
+    lines: "list[RenderedLine]"
+
+
+def _findings(texts: "Iterable[str]") -> "list[RenderedLine]":
+    """
+    Plain text lines - a schema report, a hint, a parse error - as
+    findings.
+    """
+    return [RenderedLine(text, finding=True) for text in texts if text]
 
 
 def _emit(
@@ -289,11 +430,11 @@ def _emit(
     table: "dict[int, tuple[str, str]]",
     code: int,
     label: str,
-    output: str,
+    lines: "list[RenderedLine]",
 ) -> None:
     """Hand one per-manifest StatusLine to the sink, if a sink was provided."""
     if emit is not None:
-        emit(StatusLine(table, code, label, output))
+        emit(StatusLine(table, code, label, lines))
 
 
 # -----------------------------------------------------------------------------
@@ -310,36 +451,33 @@ _CLASSICMHL_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 Not an MHL manifest: {target}", "warning"),
     ExitCode.MISSING: ("❌ Verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ Verification failed: {target}", "error"),
-    ExitCode.SIZE_MISMATCH: ("❌ Verification failed: {target}", "error"),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
-    ExitCode.SCHEMA_NONCOMPLIANT: ("⚠️ Schema non-compliant: {target}", "error"),
+}
+_CLASSICMHL_UNREADABLE_RESULTS: dict[int, tuple[str, str]] = {
+    ExitCode.ERROR: ("🚨 MHL verification error: {target}", "warning"),
 }
 
 # A standalone ASC MHL manifest. It does not say which media it describes, so a
-# walk cannot verify it; `--manifest` takes the root from the user, and the hint
+# walk cannot verify it; `--root` takes the root from the user, and the hint
 # says so.
 _STANDALONE_ASC_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 Standalone ASC MHL manifest, not verifiable on its own: {target}", "warning"),
 }
-_STANDALONE_ASC_HINT = "Use: mhlver <root_directory> --manifest <file>"
+_STANDALONE_ASC_HINT = "Use: mhl verify <file> --root <root_directory>"
 
-# Schema-check uses the same codes but with a different success message.
 _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
-    **_CLASSICMHL_RESULTS,
     ExitCode.OK: ("📝 MHL schema valid: {target}", "success"),
+    ExitCode.ERROR: ("🚨 MHL schema check error: {target}", "warning"),
+    ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
+    ExitCode.SCHEMA_NONCOMPLIANT: ("⚠️ Schema non-compliant: {target}", "error"),
 }
 
 _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("✅ ASC MHL verified: {target}", "success"),
-    # The append the spec mandates could not happen (or the engine balked at
-    # the target) - the notice lines above the status carry the specifics.
+    # The engine balked at the target - the notice lines carry the specifics.
     ExitCode.ERROR: ("🚨 ASC MHL verification error: {target}", "warning"),
     ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
-    # SIZE_MISMATCH (13) is a suite extension (the reference tool has no size
-    # check), kept distinct from HASH_MISMATCH so size failures don't look like
-    # hash failures.
-    ExitCode.SIZE_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NEW_FILES: (
         "⚠️ ASC MHL: unknown files found in {target} that are not recorded in history.",
@@ -355,12 +493,37 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
 
 _ASCMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("📝 ASC MHL schema valid: {target}", "success"),
+    ExitCode.ERROR: ("🚨 ASC MHL schema check error: {target}", "warning"),
     ExitCode.SCHEMA_NONCOMPLIANT: (
         "⚠️ ASC MHL schema non-compliant: {target} does not match the ASC MHL schema.",
         "error",
     ),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
 }
+
+# diff (spec 5.6.3 plus the size check), both dialects: the findings under the
+# status line say which files differ and how.
+_DIFF_RESULTS: dict[int, tuple[str, str]] = {
+    ExitCode.OK: ("✅ No differences: {target}", "success"),
+    ExitCode.ERROR: ("🚨 Cannot diff: {target}", "warning"),
+    ExitCode.MISSING: ("❌ Differences found: {target}", "error"),
+    ExitCode.SIZE_MISMATCH: ("❌ Differences found: {target}", "error"),
+    ExitCode.NEW_FILES: ("❌ Differences found: {target}", "error"),
+    ExitCode.NO_HISTORY: ("❌ Diff failed: {target}", "error"),
+    ExitCode.MODIFIED_MANIFEST: ("❌ Diff failed: {target}", "error"),
+    ExitCode.NO_CHAIN: ("❌ Diff failed: {target}", "error"),
+    ExitCode.MISSING_MANIFEST: ("❌ Diff failed: {target}", "error"),
+    ExitCode.UNCHAINED_MANIFEST: ("❌ Diff failed: {target}", "error"),
+    ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
+}
+_CLASSIC_DIFF_RESULTS: dict[int, tuple[str, str]] = {
+    **_DIFF_RESULTS,
+    ExitCode.ERROR: ("🚨 Not an MHL manifest: {target}", "warning"),
+}
+_STANDALONE_ASC_DIFF_RESULTS: dict[int, tuple[str, str]] = {
+    ExitCode.ERROR: ("🚨 Standalone ASC MHL manifest, cannot be diffed on its own: {target}", "warning"),
+}
+_STANDALONE_ASC_DIFF_HINT = "Use: mhl diff <file> --root <root_directory>"
 
 
 # -----------------------------------------------------------------------------
@@ -376,8 +539,7 @@ def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[in
         mstatus = "failed"
     else:
         mstatus = "error"  # manifest-level failure: malformed / integrity gate
-    template, _severity = table.get(report.code, ("Unexpected exit {code}", "warning"))
-    merror = "" if mstatus != "error" else template.format(target=item.label, code=report.code)
+    merror = "" if mstatus != "error" else table[report.code][0].format(target=item.label)
     manifest_path = item.latest if isinstance(item, AscmhlHistory) else item.path
     return ManifestResult(
         manifest_path=manifest_path,
@@ -390,37 +552,34 @@ def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[in
 def verify_item(
     item: DiscoveredItem,
     verbose: bool,
-    schema: bool,
-    size_only: bool = False,
-    read_only: bool = False,
+    selection: "str | list[str] | None" = None,
     emit: "Callable[[StatusLine], None] | None" = None,
     on_bytes: "Callable[[int], None] | None" = None,
-    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
     """
-    Verify one discovered item with the right dialect engine.
+    Verify one discovered item with the right dialect engine. Read-only: nothing
+    is ever written.
 
-    Verifying an ASC MHL History appends a new generation recording the results,
-    as spec 5.6.4 requires; `read_only` keeps the check from writing anything (a
-    flatten → manifest-verify, spec 5.6.7/5.6.4 - for locked or WORM media).
-    `size_only` requests the fast size-only check and `schema` validates against
-    the bundled XSDs instead of verifying; neither computes content hashes, so
-    neither is a spec 5.6.4 verification to record - no generation is appended.
-    `emit`, if given, receives a StatusLine per manifest for the CLI to render;
-    `on_bytes` advances a progress bar as each file is hashed (per chunk,
-    possibly from worker threads). `on_total`, if given, receives the append
-    path's true byte total before hashing, so a caller can correct a bar whose
-    weight excluded new files (ASC MHL append only; never fired for classic,
-    schema, size-only, or read-only checks, which hash nothing new).
+    An ASC MHL History is verified as a flatten → Manifest Verify (spec
+    5.6.7/5.6.4): the consolidated records are checked in memory, and the
+    append duty of a History Verify does not arise. Recording a verification
+    as a new generation is `generate`'s job. `selection` picks the recorded
+    format(s) to check (None: the single fastest; VERIFY_ALL; or a list of
+    names - a file recording none of them fails, never skipped). `emit`, if
+    given, receives a StatusLine per manifest for the CLI to render; `on_bytes`
+    advances a progress bar as each file is hashed (per chunk, possibly from
+    worker threads). Validating against the XSDs is schema_check_file's job,
+    file by file.
 
-    Returns (exit_code, ManifestResult | None). ManifestResult is None in schema
-    mode (no per-file detail exists then).
+    Returns (exit_code, ManifestResult | None). ManifestResult is None when a
+    classic item cannot be verified as a manifest at all (unreadable, not one,
+    malformed XML, a standalone ASC MHL manifest met in a walk).
     """
     if isinstance(item, AscmhlHistory):
-        return _verify_ascmhl_item(item, verbose, schema, size_only, read_only, emit, on_bytes, on_total)
+        return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes)
     if isinstance(item, StandaloneManifest):
-        return _verify_standalone_item(item, verbose, schema, size_only, emit, on_bytes)
-    return _verify_classic_item(item, verbose, schema, size_only, emit, on_bytes)
+        return _verify_standalone_item(item, verbose, selection, emit, on_bytes)
+    return _verify_classic_item(item, verbose, selection, emit, on_bytes)
 
 
 def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -> int:
@@ -438,133 +597,115 @@ def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -
     else:
         code, lines = xsd_check.classic_schema_report(path)
         table = _CLASSICMHL_SCHEMA_RESULTS
-    _emit(emit, table, code, str(path), "\n".join(lines))
+    _emit(emit, table, code, str(path), _findings(lines))
     return code
 
 
 def _verify_classic_item(
     item: ClassicManifest,
     verbose: bool,
-    schema: bool,
-    size_only: bool,
+    selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
 ) -> "tuple[int, ManifestResult | None]":
-    """Classic manifest: schema mode or verify via the shared engine."""
-    if schema:
-        code, lines = xsd_check.classic_schema_report(str(item.path))
-        _emit(emit, _CLASSICMHL_SCHEMA_RESULTS, code, item.label, "\n".join(lines))
-        return code, None
-
+    """Classic manifest: verify via the shared engine."""
     try:
-        report = verify_classic(str(item.path), size_only=size_only, on_progress=on_bytes, parsed=item.try_parsed())
+        report = verify_classic(
+            str(item.path),
+            algorithm=selection,
+            on_progress=on_bytes,
+            parsed=item.try_parsed(),
+        )
     except classic_verify.AscManifestError:
-        _emit(emit, _STANDALONE_ASC_RESULTS, ExitCode.ERROR, item.label, _STANDALONE_ASC_HINT)
+        _emit(emit, _STANDALONE_ASC_RESULTS, ExitCode.ERROR, item.label, _findings([_STANDALONE_ASC_HINT]))
         return ExitCode.ERROR, None
     except classic_verify.NotManifestError:
-        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.ERROR, item.label, "")
+        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.ERROR, item.label, [])
+        return ExitCode.ERROR, None
+    except classic_verify.UnreadableManifestError as exc:
+        _emit(emit, _CLASSICMHL_UNREADABLE_RESULTS, ExitCode.ERROR, item.label, _findings([str(exc)]))
         return ExitCode.ERROR, None
     except classic_verify.MalformedManifestError as exc:
-        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.MALFORMED_XML, item.label, exc.reason)
+        _emit(emit, _CLASSICMHL_RESULTS, ExitCode.MALFORMED_XML, item.label, _findings([exc.reason]))
         return ExitCode.MALFORMED_XML, None
-    output = "\n".join(render_verify_lines(report, verbose))
-    _emit(emit, _CLASSICMHL_RESULTS, report.code, item.label, output)
+    _emit(emit, _CLASSICMHL_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _CLASSICMHL_RESULTS)
 
 
 def _verify_standalone_item(
     item: StandaloneManifest,
     verbose: bool,
-    schema: bool,
-    size_only: bool,
+    selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
 ) -> "tuple[int, ManifestResult | None]":
     """
-    Standalone ASC MHL manifest: schema mode, or a Manifest Verify (spec 5.6.4)
-    of the data set under its root - read-only. A manifest that cannot be loaded
-    (not an ASC MHL manifest, malformed XML, unreadable) is the item's whole
-    result, with the loader's message as the notice.
+    Standalone ASC MHL manifest: a Manifest Verify (spec 5.6.4) of the data
+    set under its root. A manifest that cannot be loaded (not an ASC MHL
+    manifest, malformed XML, unreadable) is the item's whole result, with the
+    loader's message as the notice.
     """
-    if schema:
-        code, lines = xsd_check.ascmhl_schema_report(item.path)
-        _emit(emit, _ASCMHL_SCHEMA_RESULTS, code, item.label, "\n".join(lines))
-        return code, None
-
     report = verify_ascmhl(
-        item.root, size_only=size_only, on_progress=on_bytes, history=item.try_history(), manifest=item.path
+        item.root,
+        selection=selection,
+        on_progress=on_bytes,
+        history=item.try_history(),
+        manifest=item.path,
     )
-    lines = render_verify_lines(report, verbose)
-    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, "\n".join(lines))
+    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
 def _verify_ascmhl_item(
     item: AscmhlHistory,
     verbose: bool,
-    schema: bool,
-    size_only: bool,
-    read_only: bool,
+    selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
-    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
-    """
-    ASC MHL History: schema mode (every generation + chain) or verify via the
-    shared engine.
-    """
-    if schema:
-        # Schema validity is a per-file property, so every generation and the
-        # chain are checked; the first failure's code is the signal returned.
-        code = 0
-        chain_file = item.latest.parent / ascmhl_history.CHAIN_FILENAME
-        for file, directory_file in [*((m, False) for m in item.manifests), (chain_file, True)]:
-            file_code, lines = xsd_check.ascmhl_schema_report(file, directory_file=directory_file)
-            _emit(emit, _ASCMHL_SCHEMA_RESULTS, file_code, str(file), "\n".join(lines))
-            code = code or file_code
-        return code, None
-
-    if size_only or read_only:
-        report = verify_ascmhl(item.root, size_only=size_only, on_progress=on_bytes, history=item.try_history())
-        lines = render_verify_lines(report, verbose)
-    else:
-        report, lines = _verify_and_append(item, verbose, on_bytes, on_total)
-
-    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, "\n".join(lines))
+    """ASC MHL History: a flatten → Manifest Verify via the shared engine."""
+    report = verify_ascmhl(item.root, selection=selection, on_progress=on_bytes, history=item.try_history())
+    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
-def _verify_and_append(
-    item: AscmhlHistory,
+# -----------------------------------------------------------------------------
+# diff_item - per-item dispatch
+# -----------------------------------------------------------------------------
+
+
+def diff_item(
+    item: DiscoveredItem,
     verbose: bool,
-    on_bytes: "Callable[[int], None] | None",
-    on_total: "Callable[[int], None] | None" = None,
-) -> "tuple[VerifyReport, list[str]]":
+    emit: "Callable[[StatusLine], None] | None" = None,
+    exclude_patterns: "Sequence[str]" = (),
+) -> int:
     """
-    The conformant default: verify the managed data set and append a new
-    generation recording the results (spec 5.6.4/5.6.5), via the generation
-    engine - which also propagates generations through nested histories (spec
-    5.3.2). Returns the report and its rendered lines.
-
-    A generation that cannot be written (a locked or read-only volume) must not
-    pass silently as if it were recorded: the engine escalates an otherwise
-    clean code to ERROR, and the notice here points at --read-only, the mode
-    that makes the no-write behaviour explicit.
+    Diff one discovered item (spec 5.6.3 plus the size check) with the right
+    dialect engine and emit its StatusLine; returns its exit code. Each item is
+    diffed alone: a classic manifest against its own folder, a History against
+    its media directory, a standalone ASC MHL manifest against the root it was
+    paired with. `exclude_patterns` apply to classic manifests only: an ASC MHL
+    manifest records its own ignore patterns.
     """
+    if isinstance(item, AscmhlHistory | StandaloneManifest):
+        manifest = item.path if isinstance(item, StandaloneManifest) else None
+        report = diff_ascmhl(item.root, history=item.try_history(), manifest=manifest)
+        _emit(emit, _DIFF_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+        return report.code
     try:
-        result = generate_ascmhl(item.root, on_progress=on_bytes, on_total=on_total)
-    except HistoryError as err:
-        report = VerifyReport(code=err.code, notices=[str(err)])
-        return report, render_verify_lines(report, verbose)
-    except AscmhlGenerateError as err:
-        report = VerifyReport(code=ExitCode.ERROR, notices=[str(err)])
-        return report, render_verify_lines(report, verbose)
-
-    report = result.report
-    report.code = result.generate_code
-    if result.write_failures:
-        report.notices.append(
-            "[ERROR] verification results could not be recorded in a new generation "
-            "(spec 5.6.4); use --read-only to verify without writing"
-        )
-    return report, result.lines(verbose)
+        report = diff_classic(str(item.path), parsed=item.try_parsed(), exclude_patterns=exclude_patterns)
+    except classic_verify.AscManifestError:
+        _emit(emit, _STANDALONE_ASC_DIFF_RESULTS, ExitCode.ERROR, item.label, _findings([_STANDALONE_ASC_DIFF_HINT]))
+        return ExitCode.ERROR
+    except classic_verify.NotManifestError:
+        _emit(emit, _CLASSIC_DIFF_RESULTS, ExitCode.ERROR, item.label, [])
+        return ExitCode.ERROR
+    except classic_verify.UnreadableManifestError as exc:
+        _emit(emit, _DIFF_RESULTS, ExitCode.ERROR, item.label, _findings([str(exc)]))
+        return ExitCode.ERROR
+    except classic_verify.MalformedManifestError as exc:
+        _emit(emit, _CLASSIC_DIFF_RESULTS, ExitCode.MALFORMED_XML, item.label, _findings([exc.reason]))
+        return ExitCode.MALFORMED_XML
+    _emit(emit, _CLASSIC_DIFF_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+    return report.code

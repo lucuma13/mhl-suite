@@ -137,8 +137,10 @@ class TestWriters:
         path = tmp_path / "m.mhl"
         manifest = ManifestOut(creation_date="2026-01-01T00:00:00Z", process="in-place")
         write_manifest(path, manifest)
+        first = path.read_bytes()
         with pytest.raises(FileExistsError):
             write_manifest(path, manifest)
+        assert path.read_bytes() == first
 
     def test_directory_file_validates_and_numbers_from_one(self, tmp_path):
         path = tmp_path / "ascmhl_chain.xml"
@@ -176,7 +178,7 @@ class TestSealInitiate:
         assert "<process>in-place</process>" in text
 
     def test_creatorinfo_is_lean_and_complete(self, tmp_path):
-        # Symmetric with simple-mhl: creationdate/hostname/tool + username
+        # Symmetric with the classic seal: creationdate/hostname/tool + username
         # author; no location/comment.
         root = tmp_path / "card"
         make_tree(root, {"a.txt": b"x"})
@@ -185,7 +187,7 @@ class TestSealInitiate:
         tags = [child.tag.rpartition("}")[2] for child in info]
         assert tags == ["creationdate", "hostname", "tool", "author"]
         tool = find(info, "{*}tool")
-        assert tool.text == "advanced-mhl"
+        assert tool.text == "mhl-suite"
         assert tool.get("version")
 
     def test_zero_byte_files_and_empty_directories_are_recorded(self, tmp_path):
@@ -206,9 +208,7 @@ class TestSealInitiate:
         assert "<hashes>" not in text
         assert "<roothash>" in text  # the (empty) root still has a pair
 
-    def test_rejects_unknown_algorithm_and_missing_directory(self, tmp_path):
-        with pytest.raises(AscmhlGenerateError, match="is not a supported algorithm"):
-            generate_ascmhl(tmp_path, GenerateOptions(algorithms=("xxh32",)))
+    def test_rejects_a_root_that_is_not_a_directory(self, tmp_path):
         with pytest.raises(AscmhlGenerateError, match="not found"):
             generate_ascmhl(tmp_path / "absent", GenerateOptions())
         (tmp_path / "file.bin").write_bytes(b"x")

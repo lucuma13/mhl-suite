@@ -12,25 +12,34 @@ SealResult (the manifest, its records, what the walk passed over) and streams
 its per-entry lines through the caller's `on_line` sink as they happen.
 """
 
+import contextlib
 import os
-from collections.abc import Callable, Iterable, Iterator
+import re
+import shlex
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, BinaryIO
 
+import pathspec
 from lxml import etree
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 from mhl_suite import __version__
+from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import CLASSIC_NAMES, NULL_TAG, classic_seal_algorithm, classic_seal_tag
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
     colliding_identity_groups,
     current_username,
+    discard,
+    filename_timestamp,
     friendly_hostname,
     normalization_hint,
     relative_posix,
     seal_context,
+    sync_to_disk,
     walk_tree,
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
@@ -40,9 +49,15 @@ from mhl_suite.xmlutil import serialize
 if TYPE_CHECKING:
     from mhl_suite.verify import OnLine
 
+# The algorithm a seal records when none is asked for.
+DEFAULT_ALGORITHM = "xxh64"
+
 
 class SealError(MhlError):
-    """A seal cannot proceed (bad arguments, unusable target, empty files); exits 2 like any usage error."""
+    """
+    A seal cannot proceed (bad arguments, unusable target, empty files or its
+    manifest cannot be written.
+    """
 
 
 @dataclass
@@ -67,48 +82,93 @@ class SealResult:
 # -----------------------------------------------------------------------------
 
 
-def _iter_files_for_seal(
+def sealable_files(
     root: str,
     mhl_path: str,
     on_skip: "Callable[[str, str, bool], None] | None" = None,
-) -> Iterator[tuple[str, os.stat_result]]:
+    exclude_patterns: "Sequence[str]" = (),
+) -> Iterator[tuple[str, str, os.stat_result]]:
     """
-    Walk `root` recursively (osutils.walk_tree) and yield (absolute_path,
-    stat_result) for every file that should appear in the manifest. Hidden
-    files and directories (names starting with '.') are included.
+    Walk `root` recursively (osutils.walk_tree) and yield (absolute_path, posix
+    rel, stat_result) for every file a classic seal of `root` records.
 
-    The caller sorts the materialised result (mhl_suite.sorting.sort_key), so
-    this walk is deliberately order-agnostic.
+    Order-agnostic: callers sort (mhl_suite.sorting.sort_key).
 
     Skips:
       * OS-generated metadata (see mhl_suite.ignorelist), which the system
         rewrites on its own and would break re-verification
-      * the manifest file itself (so we don't hash what we're writing)
-      * whatever scan_directory skips: unreadable directories, entries that
-        are not regular files, entries that vanish mid-walk
+      * paths matching `exclude_patterns` (gitignore syntax)
+      * `mhl_path`, the manifest itself (so we don't hash what we're writing)
+      * whatever scan_directory skips: unreadable directories, entries that are
+        not regular files, entries that vanish mid-walk
 
-    `on_skip`, if given, is called as on_skip(path, reason, is_warning) for each
-    skipped entry (except the manifest itself). is_warning is True for an
-    unreadable directory - a silently-dropped directory means media missing from
-    the manifest, so the caller surfaces it regardless of verbosity.
+    `on_skip`, if given, is called as on_skip(rel, reason, is_warning) for each
+    skipped entry (except the manifest itself), with the root-relative posix
+    path. is_warning is True for an unreadable directory, the reason being the
+    OS error.
     """
+    spec = exclude_spec(exclude_patterns)
 
-    def _report(path: str, reason: str, is_warning: bool) -> None:
-        if on_skip is not None:
-            on_skip(path, f"unreadable: {reason}" if is_warning else reason, is_warning)
-
-    def _report_rel(rel: str, reason: str, is_warning: bool) -> None:
-        _report(os.path.normpath(os.path.join(root, rel)), reason, is_warning)
-
-    def _skip(abs_path: str, _rel: str, _is_dir: bool) -> bool:
+    def _skip(abs_path: str, rel: str, is_dir: bool) -> bool:
         if is_os_junk(os.path.basename(abs_path)):
-            _report(abs_path, "OS metadata", False)
+            if on_skip is not None:
+                on_skip(rel, "OS metadata", False)
+            return True
+        if spec is not None and spec.match_file(rel + "/" if is_dir else rel):
+            if on_skip is not None:
+                on_skip(rel, "excluded", False)
             return True
         return abs_path == mhl_path  # never hash the manifest being written
 
-    for node in walk_tree(root, skip=_skip, on_skip=_report_rel).walk():
-        for abs_path, _rel, stat_result in node.files:
-            yield abs_path, stat_result
+    for node in walk_tree(root, skip=_skip, on_skip=on_skip).walk():
+        yield from node.files
+
+
+def exclude_spec(patterns: "Sequence[str]") -> "pathspec.PathSpec | None":
+    """The gitignore-syntax matcher of `patterns`, or None"""
+    return pathspec.PathSpec.from_lines(GitIgnoreSpecPattern, patterns) if patterns else None
+
+
+def is_excluded(spec: "pathspec.PathSpec | None", rel: str, *, is_dir: bool = False) -> bool:
+    """
+    Whether the root-relative posix path `rel` is one a walk under `spec` passes
+    over: it matches, or one of its parent directories does.
+    """
+    if spec is None:
+        return False
+    parts = rel.split("/")
+    parents = ("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+    return any(spec.match_file(p) for p in parents) or spec.match_file(rel + "/" if is_dir else rel)
+
+
+def exclusion_note(patterns: "Sequence[str]") -> str:
+    """The <log> clause disclosing a seal's exclude patterns."""
+    return f"excluded: {', '.join(patterns)}" if patterns else ""
+
+
+def _iter_files_for_seal(
+    root: str,
+    mhl_path: str,
+    on_skip: "Callable[[str, str, bool], None] | None" = None,
+    exclude_patterns: "Sequence[str]" = (),
+) -> Iterator[tuple[str, os.stat_result]]:
+    """
+    (absolute_path, stat_result) for every file sealable_files selects.
+
+    `on_skip`, if given, is called as on_skip(path, reason, is_warning) with the
+    absolute path. is_warning is True for an unreadable directory - a
+    silently-dropped directory means media missing from the manifest, so the
+    caller surfaces it regardless of verbosity.
+    """
+
+    def _report_rel(rel: str, reason: str, is_warning: bool) -> None:
+        if on_skip is not None:
+            on_skip(
+                os.path.normpath(os.path.join(root, rel)), f"unreadable: {reason}" if is_warning else reason, is_warning
+            )
+
+    for abs_path, _rel, stat_result in sealable_files(root, mhl_path, _report_rel, exclude_patterns):
+        yield abs_path, stat_result
 
 
 # -----------------------------------------------------------------------------
@@ -181,13 +241,26 @@ def _resolve_output_dir(root: str, output_dir: "str | None") -> str:
     return output_dir
 
 
-def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str) -> None:
+def _literal_pattern(rel: str) -> str:
+    """
+    A gitignore pattern matching exactly the root-relative path `rel`: anchored
+    with a leading slash and with glob characters and a trailing space escaped.
+    """
+    escaped = re.sub(r"([\\*?\[])", r"\\\1", rel)
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\\ "
+    return "/" + escaped
+
+
+def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str, *, removable: bool = True) -> None:
     """
     Abort the seal (SealError) before any hashing when the walked entries cannot
     be sealed: names that are Unicode- equivalent or byte-identical, then zero-
     byte files. Pure in-memory passes over the stat info the walk already
     collected; on abort the O_EXCL manifest the caller claimed is closed and
-    unlinked.
+    unlinked. `removable` offers removing the empty files as a remedy - not when
+    the entries come from a list the manifest answers to, which would then read
+    them as missing.
     """
     lines: list[str] = []
     hint = ""
@@ -198,7 +271,8 @@ def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str)
         hint = "Rename the files so no two names are equivalent, and retry."
     elif empty := [rel for rel, size in entries if size == 0]:
         lines.extend(f"'{rel}' is empty and cannot be sealed" for rel in empty)
-        hint = "Remove or exclude any empty files and retry."
+        flags = " ".join(f"-e {shlex.quote(_literal_pattern(rel))}" for rel in empty)
+        hint = f"Remove any empty files, or exclude them with: {flags}" if removable else f"Exclude them with: {flags}"
     else:
         return
     os.close(fd)
@@ -243,7 +317,7 @@ def _write_header(fh: BinaryIO, start_date: str, log: str = "") -> int:
     patch it once hashing completes.
     """
     fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="1.1">\n')
-    info_bytes = serialize(_creatorinfo_element(f"simple-mhl {__version__}", start_date, log))
+    info_bytes = serialize(_creatorinfo_element(f"mhl-suite {__version__}", start_date, log))
     placeholder_at = fh.tell() + info_bytes.index(_FINISHDATE_PLACEHOLDER.encode("ascii"))
     fh.write(info_bytes)
     return placeholder_at
@@ -278,14 +352,14 @@ def _shown_digests(record: MediaRecord) -> str:
 
 def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[int, str]:
     """
-    Claim `<base_name>_<UTC-timestamp>.mhl` in `output_dir` atomically and
+    Claim `<base_name>_<date>_<HHMMSS>Z.mhl` in `output_dir` atomically and
     return (fd, path).
 
     O_CREAT | O_EXCL makes the existence check and creation a single syscall,
     eliminating the TOCTOU race of exists()-then-open; the second of two
     concurrent seals gets FileExistsError and moves to the next numeric suffix.
     """
-    timestamp = moment.strftime("%Y-%m-%d_%H%M%S")
+    timestamp = filename_timestamp(moment)
     mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}.mhl")
     suffix = 0
     while True:
@@ -296,27 +370,54 @@ def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[
             mhl_path = os.path.join(output_dir, f"{base_name}_{timestamp}_{suffix}.mhl")
 
 
+@contextlib.contextmanager
+def _writing(mhl_path: str) -> Iterator[None]:
+    """
+    Raise an OSError from writing the manifest as the SealError the CLI renders.
+    """
+    try:
+        yield
+    except OSError as exc:
+        raise SealError(f"cannot be written: {exc.strerror or exc}", subject=mhl_path, code=ExitCode.ERROR) from exc
+
+
 def _write_manifest(
-    fd: int, start_date: str, log: str, records: "Iterable[MediaRecord]", on_line: "OnLine | None"
+    fd: int, mhl_path: str, start_date: str, log: str, records: "Iterable[MediaRecord]", on_line: "OnLine | None"
 ) -> "list[MediaRecord]":
     """
     Stream the manifest through the fd already held from the O_EXCL claim (never
     re-opening by path, which would be another race window): header, one <hash>
-    element per record as it arrives closing tag, then the real completion
-    instant patched over the header's fixed-width finishdate placeholder.
-    Returns the records written, in order.
+    element per record as it arrives, closing tag, then the real completion
+    instant patched over the header's fixed-width finishdate placeholder, and a
+    sync to the medium. Returns the records written, in order.
+
+    A write or sync failure raises SealError naming the manifest; an unreadable
+    media file or an interrupt propagates as it is. Either way the claimed file
+    is removed.
     """
     written: list[MediaRecord] = []
-    with os.fdopen(fd, "r+b") as fh:
-        finishdate_at = _write_header(fh, start_date, log)
+    fh = os.fdopen(fd, "r+b")
+    try:
+        with _writing(mhl_path):
+            finishdate_at = _write_header(fh, start_date, log)
         for record in records:
-            fh.write(serialize(_hash_element(record)))
+            with _writing(mhl_path):
+                fh.write(serialize(_hash_element(record)))
             written.append(record)
             if on_line is not None:
                 on_line(f"[OK] {record.path}  {_shown_digests(record)}")
-        fh.write(b"</hashlist>\n")
-        fh.seek(finishdate_at)
-        fh.write(iso_timestamp(datetime.now(UTC)).encode("ascii"))
+        with _writing(mhl_path):
+            fh.write(b"</hashlist>\n")
+            fh.seek(finishdate_at)
+            fh.write(iso_timestamp(datetime.now(UTC)).encode("ascii"))
+            sync_to_disk(fh)
+            fh.close()
+    except BaseException:
+        # close() re-flushes; suppressed so it cannot replace the error in flight.
+        with contextlib.suppress(OSError):
+            fh.close()
+        discard(mhl_path)
+        raise
     return written
 
 
@@ -326,7 +427,12 @@ def _write_manifest(
 
 
 def seal_classic(
-    root: str, algorithms: "list[str]", output_dir: "str | None" = None, *, on_line: "OnLine | None" = None
+    root: str,
+    algorithms: "list[str]",
+    output_dir: "str | None" = None,
+    *,
+    exclude_patterns: "Sequence[str]" = (),
+    on_line: "OnLine | None" = None,
 ) -> SealResult:
     """
     Walk `root`, hash every non-excluded file, and write an MHL manifest.
@@ -336,40 +442,43 @@ def seal_classic(
 
     `algorithms` is one or more hash-algorithm keys (see mhl_suite.algorithms).
     When more than one is given, every file is read once and all digests are
-    computed from that single stream, and the manifest records one hash
-    element per format per file.
+    computed from that single stream, and the manifest records one hash element
+    per format per file.
 
     `output_dir` chooses where the manifest is written. It defaults to the
-    sealed directory root. When given, it must be `root` itself or an ancestor
-    - verify resolves each <file> entry relative to the manifest's own
-    directory and rejects any entry that escapes it via '..', so only an
-    ancestor keeps every recorded path traversal-free. The <file> paths are
-    therefore written relative to `output_dir`.
+    sealed directory root. When given, it must be `root` itself or an ancestor -
+    verify resolves each <file> entry relative to the manifest's own directory
+    and rejects any entry that escapes it via '..', so only an ancestor keeps
+    every recorded path traversal-free. The <file> paths are therefore written
+    relative to `output_dir`.
 
     Behaviour:
-      * Manifest filename: <basename>_<UTC-timestamp>.mhl (named after `root`),
+      * Manifest filename: <basename>_<date>_<HHMMSS>Z.mhl (UTC; named after `root`),
         claimed atomically with O_CREAT|O_EXCL (numeric suffix on collision) so
         two parallel seal invocations always land on distinct paths.
       * Hidden files and directories are included; only OS-generated metadata
-        (see mhl_suite.ignorelist) is skipped. Files that vanish during the
-        walk are skipped without aborting.
-      * The manifest is streamed: each <hash> element is written as its
-        file's digests arrive, and the header's finishdate placeholder is
-        patched in place at the end - peak memory holds one element, not the
-        tree.
+        (see mhl_suite.ignorelist) and paths matching `exclude_patterns`
+        (gitignore syntax) are skipped. Files that vanish during the walk are
+        skipped without aborting.
+      * The manifest is streamed: each <hash> element is written as its file's
+        digests arrive, and the header's finishdate placeholder is patched in
+        place at the end - peak memory holds one element, not the tree.
+      * The finished manifest is synced to the medium before the seal returns. A
+        write or sync failure raises SealError; that, or any other abort once
+        writing has begun, removes the unfinished manifest.
       * Concurrency is fully automatic (mhl_suite.hashing measures the storage
         and parallelises only when that's faster).
     """
     algorithms = _resolve_seal_algorithms(algorithms)
+    patterns = list(dict.fromkeys(exclude_patterns))
 
     root = _sealable_root(root)
     output_dir = _resolve_output_dir(root, output_dir)
 
     base_name = os.path.basename(root)
 
-    # op_start stamps <startdate> - the same instant advanced-mhl records as
-    # <creationdate>.
-    # Each file's <hashdate> is captured separately as that file is hashed.
+    # op_start stamps <startdate>. Each file's <hashdate> is captured separately
+    # as that file is hashed.
     op_start = datetime.now(UTC)
     start_date = iso_timestamp(op_start)
 
@@ -386,7 +495,7 @@ def seal_classic(
 
     # Walk the tree first, then hash. Materialising the entry list lets files
     # hash concurrently while the manifest is still emitted in sorted order.
-    entries = list(_iter_files_for_seal(root, mhl_path, on_skip=_on_skip))
+    entries = list(_iter_files_for_seal(root, mhl_path, on_skip=_on_skip, exclude_patterns=patterns))
     skipped.sort(key=lambda s: sort_key(s[0]))
     unreadable.sort(key=lambda s: sort_key(s[0]))
     if on_line is not None:
@@ -426,7 +535,7 @@ def seal_classic(
         )
         for (filepath, stat_result), file_entries in zip(entries, hashed, strict=True)
     )
-    written = _write_manifest(fd, start_date, _context_log(root), records, on_line)
+    written = _write_manifest(fd, mhl_path, start_date, _context_log(root, exclusion_note(patterns)), records, on_line)
     if on_line is not None:
         on_line(f"Created MHL: {mhl_path}")
     return SealResult(manifest_path=mhl_path, records=written, skipped=skipped, unreadable=unreadable)
@@ -438,8 +547,10 @@ def _context_log(root: str, extra: str = "") -> str:
     recorded byte form of a name is only as meaningful as the filesystem that
     reported it - followed by any caller provenance.
     """
-    context = "; ".join(f"{key}={value}" for key, value in seal_context(root).items())
-    return f"{context}; {extra}" if extra else context
+    parts = [f"{key}={value}" for key, value in seal_context(root).items()]
+    if extra:
+        parts.append(extra)
+    return "; ".join(parts)
 
 
 # -----------------------------------------------------------------------------
@@ -462,20 +573,18 @@ def seal_classic_records(
     SealError when the seal cannot proceed. `on_line` as for seal_classic.
     """
     root = _sealable_root(root)
-    if not records:
-        raise SealError("nothing to record")
     output_dir = _resolve_output_dir(root, output_dir)
 
     op_start = datetime.now(UTC)
     fd, mhl_path = _claim_manifest(output_dir, os.path.basename(root), op_start)
 
     records = sorted(records, key=lambda r: sort_key(r.path))
-    _reject_unsealable([(r.path, r.size or 0) for r in records], fd, mhl_path)
+    _reject_unsealable([(r.path, r.size or 0) for r in records], fd, mhl_path, removable=False)
 
     # The manifest's paths are relative to its own directory, which may be an
     # ancestor of `root`.
     placed = (replace(r, path=relative_posix(os.path.join(root, r.path), output_dir)) for r in records)
-    written = _write_manifest(fd, iso_timestamp(op_start), _context_log(root, log), placed, on_line)
+    written = _write_manifest(fd, mhl_path, iso_timestamp(op_start), _context_log(root, log), placed, on_line)
     if on_line is not None:
         on_line(f"Created MHL: {mhl_path}")
     return SealResult(manifest_path=mhl_path, records=written)

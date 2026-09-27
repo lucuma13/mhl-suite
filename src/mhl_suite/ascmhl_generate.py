@@ -44,7 +44,7 @@ from lxml import etree
 from mhl_suite import __version__, hashing
 from mhl_suite import ascmhl_dirhash as dirhash
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import ASC_FORMATS, ASC_NAMES, asc_check
+from mhl_suite.algorithms import ASC_FORMATS, asc_check
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
     CHAIN_FILENAME,
@@ -67,9 +67,13 @@ from mhl_suite.osutils import (
     DirNode,
     colliding_identity_groups,
     current_username,
+    discard,
+    filename_timestamp,
     friendly_hostname,
     normalization_hint,
+    replace_file,
     seal_context,
+    sync_to_disk,
     walk_tree,
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
@@ -137,7 +141,7 @@ class ManifestOut:
 
 def manifest_filename(number: int, folder_name: str, op_start: datetime) -> str:
     """The generation manifest name of spec 6.3: NNNN_<folder>_<date>_<time>Z.mhl."""
-    return f"{number:04d}_{folder_name}_{op_start.strftime('%Y-%m-%d_%H%M%S')}Z.mhl"
+    return f"{number:04d}_{folder_name}_{filename_timestamp(op_start)}.mhl"
 
 
 def _format_sorted(entries: "Iterable[HashEntry]") -> "list[HashEntry]":
@@ -168,7 +172,7 @@ def _path_element(parent: "etree._Element", record: MediaRecord) -> None:
 
 def _creatorinfo_element(creation_date: str, comment: "str | None" = None) -> "etree._Element":
     """
-    The <creatorinfo> block. Kept symmetric with simple-mhl's: creation date,
+    The <creatorinfo> block. Kept symmetric with the classic seal's: creation date,
     hostname and tool (XSD-required) plus one plain author element carrying
     the username, and the optional <comment> last (XSD sequence order).
     """
@@ -176,7 +180,7 @@ def _creatorinfo_element(creation_date: str, comment: "str | None" = None) -> "e
     etree.SubElement(info, "creationdate").text = creation_date
     etree.SubElement(info, "hostname").text = friendly_hostname()
     tool = etree.SubElement(info, "tool")
-    tool.text = "advanced-mhl"
+    tool.text = "mhl-suite"
     tool.set("version", __version__)
     etree.SubElement(info, "author").text = current_username()
     if comment is not None:
@@ -245,25 +249,33 @@ def write_manifest(file_path: "str | Path", manifest: ManifestOut) -> None:
     """
     Stream one generation manifest to `file_path` (opened exclusively - a
     pre-existing file raises FileExistsError rather than being clobbered).
-    Records are interleaved in path order inside <hashes>; hash-format
-    children follow the XSD sequence order.
+    Records are interleaved in path order inside <hashes>; hash-format children
+    follow the XSD sequence order.
     """
-    with open(file_path, "xb") as fh:
-        fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">\n')
-        fh.write(serialize(_creatorinfo_element(manifest.creation_date, manifest.comment)))
-        fh.write(serialize(_processinfo_element(manifest)))
-        _write_hashes(fh, manifest)
-        if manifest.seal_context:
-            fh.write(serialize(_metadata_element(manifest.seal_context)))
-        if manifest.references:
-            fh.write(b"  <references>\n")
-            for rel_path, c4_digest in manifest.references:
-                ref = etree.Element("hashlistreference")
-                etree.SubElement(ref, "path").text = rel_path
-                etree.SubElement(ref, "c4").text = c4_digest
-                fh.write(serialize(ref, "    "))
-            fh.write(b"  </references>\n")
-        fh.write(b"</hashlist>\n")
+    created = False
+    try:
+        with open(file_path, "xb") as fh:
+            created = True
+            fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">\n')
+            fh.write(serialize(_creatorinfo_element(manifest.creation_date, manifest.comment)))
+            fh.write(serialize(_processinfo_element(manifest)))
+            _write_hashes(fh, manifest)
+            if manifest.seal_context:
+                fh.write(serialize(_metadata_element(manifest.seal_context)))
+            if manifest.references:
+                fh.write(b"  <references>\n")
+                for rel_path, c4_digest in manifest.references:
+                    ref = etree.Element("hashlistreference")
+                    etree.SubElement(ref, "path").text = rel_path
+                    etree.SubElement(ref, "c4").text = c4_digest
+                    fh.write(serialize(ref, "    "))
+                fh.write(b"  </references>\n")
+            fh.write(b"</hashlist>\n")
+            sync_to_disk(fh)
+    except BaseException:
+        if created:  # never remove a file this call did not create
+            discard(file_path)
+        raise
 
 
 def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
@@ -285,19 +297,20 @@ def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
 def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str, str]]") -> None:
     """
     Write an ASC MHL directory document - the chain file (spec 7) and the
-    collection file (spec 8) share this schema. `entries` are
-    (manifest path, hash format, digest) triples in order; sequencenr runs
-    from 1 (spec 7.4.1).
+    collection file (spec 8) share this schema. `entries` are (manifest path,
+    hash format, digest) triples in order; sequencenr runs from 1 (spec 7.4.1).
+    The document indexes a whole history or collection, so it is replaced
+    atomically.
     """
-    with open(file_path, "wb") as fh:
-        fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<ascmhldirectory xmlns="urn:ASC:MHL:DIRECTORY:v2.0">\n')
-        for number, (rel_path, fmt, digest) in enumerate(entries, start=1):
-            element = etree.Element("hashlist")
-            element.set("sequencenr", str(number))
-            etree.SubElement(element, "path").text = rel_path
-            etree.SubElement(element, fmt).text = digest
-            fh.write(serialize(element))
-        fh.write(b"</ascmhldirectory>\n")
+    parts = [b'<?xml version="1.0" encoding="UTF-8"?>\n<ascmhldirectory xmlns="urn:ASC:MHL:DIRECTORY:v2.0">\n']
+    for number, (rel_path, fmt, digest) in enumerate(entries, start=1):
+        element = etree.Element("hashlist")
+        element.set("sequencenr", str(number))
+        etree.SubElement(element, "path").text = rel_path
+        etree.SubElement(element, fmt).text = digest
+        parts.append(serialize(element))
+    parts.append(b"</ascmhldirectory>\n")
+    replace_file(file_path, b"".join(parts))
 
 
 def append_directory_entry(file_path: Path, rel_path: str, fmt: str, digest: str) -> None:
@@ -452,16 +465,6 @@ def _not_a_directory(root: Path) -> AscmhlGenerateError:
     if not root.exists():
         return AscmhlGenerateError("not found", subject=root, hint=normalization_hint(root))
     return AscmhlGenerateError("is not a directory", subject=root)
-
-
-def _resolve_algorithms(algorithms: "Sequence[str]") -> "tuple[str, ...]":
-    """Validate and de-duplicate the requested ASC hash formats (order kept)."""
-    for name in algorithms:
-        if name not in ASC_FORMATS:
-            raise AscmhlGenerateError(
-                f"is not a supported algorithm (choose from {', '.join(ASC_NAMES)})", subject=name
-            )
-    return tuple(dict.fromkeys(algorithms))
 
 
 def _recorded_algorithms(history: History) -> "tuple[str, ...]":
@@ -626,13 +629,6 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
     )
 
 
-def _stat_or_none(path: Path) -> "os.stat_result | None":
-    try:
-        return path.stat()
-    except OSError:
-        return None
-
-
 def _flatten_levels(level: _Level) -> "list[_Level]":
     out = [level]
     for child in level.children:
@@ -725,8 +721,7 @@ def _label_file(prefix: str, item: _FileItem) -> "tuple[VerifyEntry, MediaRecord
             expected = expected_by_format.get(fmt)
             if expected is None:
                 continue
-            check = asc_check(fmt, expected)
-            ok = check is not None and check.matches(computed)
+            ok = asc_check(fmt, expected).matches(computed)
             comparisons.append(HashComparison(tag=fmt, expected=expected, computed=computed, ok=ok))
             actions[fmt] = "verified" if ok else "failed"
         matched = all(c.ok for c in comparisons)
@@ -834,12 +829,12 @@ def _directory_hashes(
             for fmt in options.algorithms:
                 content = dirhash.content_hash(
                     fmt,
-                    [item.digests[fmt] for item in node.files] + [h[fmt][0] for _sub, h in sub_hashes if fmt in h],
+                    [item.digests[fmt] for item in node.files] + [h[fmt][0] for _sub, h in sub_hashes],
                 )
                 structure = dirhash.structure_hash(
                     fmt,
                     [(os.path.basename(item.rel), item.digests[fmt]) for item in node.files]
-                    + [(os.path.basename(sub.rel), h[fmt][1]) for sub, h in sub_hashes if fmt in h],
+                    + [(os.path.basename(sub.rel), h[fmt][1]) for sub, h in sub_hashes],
                 )
                 pair[fmt] = (content, structure)
         if node.rel:  # the scope root is recorded as <roothash>, not a record
@@ -936,7 +931,7 @@ def generate_ascmhl(
     missing files, failures) are then rendered from the result.
     """
     options = options or GenerateOptions()
-    algorithms = _resolve_algorithms(options.algorithms)
+    algorithms = tuple(dict.fromkeys(options.algorithms))
 
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
@@ -995,12 +990,10 @@ def initiate_from_records(
 
     Raises AscmhlGenerateError for an unusable root, an existing history (a
     refactored generation must not masquerade as a verification - `generate` is
-    the verify-and-append operation), a record lacking one of `algorithms`, or a
-    write failure. `on_line` receives each record's line as generate's would.
+    the verify-and-append operation), or a write failure. `on_line` receives
+    each record's line as generate's would.
     """
-    algorithms = _resolve_algorithms(algorithms)
-    if not algorithms:
-        raise AscmhlGenerateError("no algorithm given")
+    algorithms = tuple(dict.fromkeys(algorithms))
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
         raise _not_a_directory(root)
@@ -1017,13 +1010,13 @@ def initiate_from_records(
 
     # The directory tree the collision guard folds over, built from the
     # recorded paths.
-    tree = _DirItem(rel="", stat=_stat_or_none(root))
+    tree = _DirItem(rel="", stat=None)
     nodes: dict[str, _DirItem] = {"": tree}
 
     def node_for(rel: str) -> _DirItem:
         node = nodes.get(rel)
         if node is None:
-            node = _DirItem(rel=rel, stat=_stat_or_none(root / rel))
+            node = _DirItem(rel=rel, stat=None)
             nodes[rel] = node
             node_for(os.path.dirname(rel)).subdirs.append(node)
         return node
@@ -1033,16 +1026,13 @@ def initiate_from_records(
         if matcher.match_file(record.path):
             continue
         by_format = {e.fmt: e for e in record.entries}
-        absent = [fmt for fmt in algorithms if fmt not in by_format]
-        if absent:
-            raise AscmhlGenerateError(f"has no {', '.join(absent)} digest recorded", subject=record.path)
         item = _FileItem(
             abs_path=os.fspath(root / record.path),
             record=replace(record, entries=[]),
             formats=list(algorithms),
             hashed=[by_format[fmt] for fmt in algorithms],
         )
-        node_for(os.path.dirname(record.path)).files.append(item)
+        node_for(os.path.dirname(record.path))
         files.append(item)
     if not files:
         raise AscmhlGenerateError("nothing to record")

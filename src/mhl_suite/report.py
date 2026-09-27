@@ -1,6 +1,6 @@
 """
 The per-manifest aggregation model (ManifestResult) and the writer for
-mhlver's `--report` log.
+`mhl verify --report`'s log.
 
 Kept separate from the terminal-output path so the streaming log behaviour isn't
 affected. Per-file outcomes are the engines' own semantic VerifyEntries -
@@ -12,12 +12,12 @@ terminal cannot drift.
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 from mhl_suite import __version__
-from mhl_suite.osutils import current_username, friendly_hostname
+from mhl_suite.osutils import current_username, filename_timestamp, friendly_hostname, sync_to_disk
 from mhl_suite.verify import ErrorKind, Status, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
@@ -88,10 +88,11 @@ def open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
     the verification run. Nothing is written here at open time.
     """
     report_dir = src if src.is_dir() else src.parent
-    timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    report_path = report_dir / f"mhlver_report_{src.name}_{timestamp}.log"
+    timestamp = filename_timestamp(datetime.now(UTC))
+    report_path = report_dir / f"mhl_report_{src.name}_{timestamp}.log"
     with open(report_path, "w", encoding="utf-8") as fh:
         yield fh, report_path
+        sync_to_disk(fh)
 
 
 _W = 119  # total report width (matches the === / --- separator length)
@@ -168,7 +169,7 @@ def render_report(
 
     fmt = "%Y-%m-%d %H:%M:%S %Z"
     line(f"Source:     {src}")
-    line(f"Tool:       mhlver {__version__}")
+    line(f"Tool:       mhl-suite {__version__}")
     line(f"User:       {operator}")
     line(f"Host:       {host}")
     line(f"Started:    {started_at.astimezone().strftime(fmt)}")

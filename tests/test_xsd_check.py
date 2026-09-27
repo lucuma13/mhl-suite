@@ -1,85 +1,164 @@
 """
-XSD schema validation (mhl_suite.xsd_check): the xsd-schema-check outcomes and
-the bundled-XSD path resolution both dialects rely on.
-
-The schema-check CLI outcomes are driven through simple_mhl's xsd-schema-check
-command; bundled_xsd_path is tested directly, including its installed-package →
-checkout-sibling fallback.
+The `mhl xsd` command: schema validation for both
+dialects, file by file.
 """
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 from mhl_suite import xsd_check
+from mhl_suite.ascmhl_ops import flatten_ascmhl
 
-from .helpers import make_tree, seal_helper
+from .helpers import make_package, make_tree, seal_helper
 
 
 class TestSchemaCheck:
-    """Tests for xsd-schema-check."""
+    """`mhl xsd <file>`: a standalone file alone, a History's member file its History."""
 
-    def test_schema_check_no_xsd(self, mhl_cli, tmp_path):
-        """Malformed XML is rejected before schema validation (exit 40)."""
+    def test_standalone_file_is_validated_alone_by_its_kind(self, mhl, tmp_path):
+        make_tree(tmp_path / "classic", {"a.bin": b"hello"})
+        classic = seal_helper(mhl, tmp_path / "classic")
+        rc, out, _ = mhl(["xsd", classic])
+        assert (rc, out.count("schema valid: "), classic.name in out) == (0, 1, True)
+
+    def test_history_member_file_validates_its_history(self, mhl, tmp_path):
+        """
+        A chain or generation file stands for its History: every file of the
+        ascmhl/ folder is validated, each on its own.
+        """
+        pkg = make_package(tmp_path / "pkg", {"a.mov": b"x" * 100})
+        generation = next((pkg / "ascmhl").glob("*.mhl"))
+        chain = pkg / "ascmhl" / "ascmhl_chain.xml"
+        for target in (generation, chain):
+            rc, out, _ = mhl(["xsd", target])
+            assert (rc, out.count("schema valid: "), generation.name in out, chain.name in out) == (0, 2, True, True)
+        broken = pkg / "ascmhl" / "0002_pkg_2026-01-01_000000Z.mhl"
+        broken.write_text("<not valid xml")
+        for target in (generation, chain, broken):
+            rc, _, err = mhl(["xsd", target])
+            assert (rc, broken.name in err) == (40, True), target
+
+    def test_verbose_flag_is_accepted_on_either_side(self, mhl, tmp_path):
+        make_tree(tmp_path, {"a.bin": b"hello"})
+        manifest = seal_helper(mhl, tmp_path)
+        assert mhl(["-v", "xsd", manifest])[0] == 0
+        assert mhl(["xsd", manifest, "-v"])[0] == 0
+
+    def test_malformed_xml_is_40(self, mhl, tmp_path):
+        """Malformed XML is rejected before schema validation."""
         bad = tmp_path / "bad.mhl"
         bad.write_text("<not valid xml")
-        rc, _, _ = mhl_cli(["xsd-schema-check", str(bad)])
+        rc, _, _ = mhl(["xsd", bad])
         assert rc == 40
 
-    def test_schema_check_valid_manifest(self, mhl_cli, tmp_path):
-        """A properly sealed manifest should pass schema validation (exit 0)."""
-        make_tree(tmp_path, {"a.bin": b"hello"})
-        mhl = seal_helper(mhl_cli, tmp_path)
-        rc, _, _ = mhl_cli(["xsd-schema-check", str(mhl)])
-        assert rc == 0
-
-    def test_schema_check_invalid_structure(self, mhl_cli, tmp_path):
-        """A manifest with unrecognised tags should fail schema validation (exit 41)."""
-        bad_mhl = tmp_path / "invalid.mhl"
-        bad_mhl.write_text(
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<hashlist version="1.1">\n'
-            "  <fake_tag>This breaks the schema</fake_tag>\n"
-            "</hashlist>\n"
-        )
-        rc, _, err = mhl_cli(["xsd-schema-check", str(bad_mhl)])
+    @pytest.mark.parametrize(
+        ("content", "message"),
+        [
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<hashlist version="1.1">\n  <fake_tag>This breaks the schema</fake_tag>\n</hashlist>\n',
+                "does not match the XSD",
+            ),
+            ('<?xml version="1.0"?><hashlist version="2.0"/>', "does not match the ASC MHL schema"),
+        ],
+        ids=["classic", "asc"],
+    )
+    def test_schema_violation_is_41(self, mhl, tmp_path, content, message):
+        bad = tmp_path / "invalid.mhl"
+        bad.write_text(content)
+        rc, _, err = mhl(["xsd", bad])
         assert rc == 41
-        assert "does not match the XSD" in err
+        assert "schema non-compliant" in err.lower()
+        assert message in err
+
+    def test_a_stray_xml_is_reported_non_compliant(self, mhl, tmp_path):
+        stray = tmp_path / "foo.xml"
+        stray.write_text("<x/>")
+        rc, _, err = mhl(["xsd", stray])
+        assert rc == 41
+        assert "non-compliant" in err
 
 
-class TestValidateSchemaXsdNotFound:
-    """validate_schema() must exit 1 (broken install) when the bundled XSD is missing."""
-
-    def test_xsd_not_found_exits_1_with_stderr(self, mhl_cli, tmp_path, monkeypatch):
-        """When bundled_xsd_path raises FileNotFoundError, xsd-schema-check must
-        exit 1 and write an error message to stderr."""
-
-        mhl_file = tmp_path / "dummy.mhl"
-        mhl_file.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="1.1"/>\n')
-
-        def _raise(schema_name):
-            raise FileNotFoundError("Could not locate MediaHashList_v1_1.xsd (tried /fake/path)")
-
-        monkeypatch.setattr(xsd_check, "bundled_xsd_path", _raise)
-
-        rc, _, err = mhl_cli(["xsd-schema-check", str(mhl_file)])
-        assert rc == 1
-        assert "could not locate" in err.lower() or "mediahashlist" in err.lower()
-
-    def test_directory_argument_is_a_usage_error(self, mhl_cli, tmp_path):
-        """A directory is the wrong kind of argument: exit 2 before any parsing."""
-        mhl_path = tmp_path / "broken.mhl"
-        mhl_path.mkdir()
-        rc, _, err = mhl_cli(["xsd-schema-check", str(mhl_path)])
+class TestSchemaCheckArguments:
+    def test_path_is_required(self, mhl):
+        rc, _, err = mhl(["xsd"])
         assert rc == 2
-        assert "is a directory" in err
+        assert "path" in err
 
-    def test_missing_argument_is_a_usage_error(self, mhl_cli, tmp_path):
-        rc, _, err = mhl_cli(["xsd-schema-check", str(tmp_path / "ghost.mhl")])
+    def test_missing_argument_is_a_usage_error(self, mhl, tmp_path):
+        rc, _, err = mhl(["xsd", tmp_path / "ghost.mhl"])
         assert rc == 2
         assert "not found" in err
 
+    def test_a_file_that_is_no_manifest_is_a_usage_error(self, mhl, tmp_path):
+        notes = tmp_path / "notes.txt"
+        notes.write_text("<x/>")
+        rc, _, err = mhl(["xsd", notes])
+        assert rc == 2
+        assert "is not a .mhl or .xml file" in err
+
+
+class TestSchemaCheckDirectory:
+    """`mhl xsd <dir>`: every MHL file under it, each validated on its own."""
+
+    def test_a_directory_validates_every_mhl_file_by_its_kind(self, mhl, tmp_path):
+        """
+        Every .mhl and every chain and collection file gets one line, in path
+        order. Nothing folds the way verify folds a History: a nested History's
+        files and a packing list outside any ascmhl/ folder are validated like
+        the rest. Other XML (a camera sidecar) is no MHL file, and no media is
+        read.
+        """
+        make_tree(tmp_path / "a001", {"a.mov": b"a"})
+        classic = seal_helper(mhl, tmp_path / "a001")
+        (tmp_path / "a001/a.mov").unlink()
+        (tmp_path / "a001/a.xml").write_text("<x/>")
+        make_package(tmp_path / "b001/sub", {"b.mov": b"b"})
+        make_package(tmp_path / "b001", {"c.mov": b"c"})
+        flatten_ascmhl(tmp_path / "b001", tmp_path / "flat")
+        expected = [
+            classic,
+            *(tmp_path / "b001/ascmhl").iterdir(),
+            *(tmp_path / "b001/sub/ascmhl").iterdir(),
+            *(tmp_path / "flat").iterdir(),
+        ]
+        rc, out, err = mhl(["xsd", "-r", tmp_path])
+        assert (rc, err) == (0, "")
+        checked = [Path(line.split(": ", 1)[1]) for line in out.splitlines() if "schema valid: " in line]
+        assert checked == sorted(expected)
+        assert out.splitlines()[-1] == "✨️ All MHL files are schema valid."
+
+    def test_every_file_is_checked_and_the_first_failure_is_the_exit_code(self, mhl, tmp_path):
+        """
+        A failing file does not stop the walk: the files after it are still
+        validated, and the exit code is the first failure's, in path order.
+        """
+        make_tree(tmp_path / "a001", {"a.mov": b"a"})
+        seal_helper(mhl, tmp_path / "a001").write_text("<hashlist")
+        make_package(tmp_path / "b001", {"b.mov": b"b"})
+        (tmp_path / "b001/ascmhl/ascmhl_chain.xml").write_text("<ascmhlchain><bogus/></ascmhlchain>")
+        rc, out, err = mhl(["xsd", "-r", tmp_path])
+        assert rc == 40
+        assert "Malformed XML" in err
+        assert out.count("ASC MHL schema valid: ") == 1  # the generation between the two failures
+        assert "ascmhl_chain.xml does not match the ASC MHL schema" in err
+        assert err.splitlines()[-1] == "❌ Schema check failed for some of the MHL files. See details above."
+
+    def test_a_directory_without_manifests_warns(self, mhl, tmp_path):
+        """
+        A directory - even one named like a manifest - is searched, not
+        parsed; finding nothing is a warning, not a failure or a summary.
+        """
+        empty = tmp_path / "broken.mhl"
+        empty.mkdir()
+        rc, out, err = mhl(["xsd", empty])
+        assert rc == 0
+        assert f"No MHL files found under '{empty}'" in err
+        assert out == ""
+
+
+class TestSchemaCheckUnreadable:
     def test_oserror_inside_validation_is_exit_1(self, tmp_path):
         """
         A read failure the argparse gate could not foresee is an error (1), not
@@ -87,53 +166,7 @@ class TestValidateSchemaXsdNotFound:
         """
         d = tmp_path / "dir.mhl"
         d.mkdir()
-        code, lines = xsd_check.classic_schema_report(d)
+        code, (line,) = xsd_check.classic_schema_report(d)
         assert code == 1
-        assert lines
-
-
-class TestBundledXsdPathFallbackPaths:
-    """bundled_xsd_path fallback: importlib.resources raises → local xsd/ sibling."""
-
-    def test_fallback_resolves_against_real_module_layout(self):
-        """The checkout fallback must find the bundled XSD at the module's *real*
-        location, not a patched one. The other tests fake __file__ to exercise the path arithmetic, which means they
-        pass regardless of how deep the module actually sits - so they can't catch a restructure that moves the module
-        between directory depths (e.g. the parent.parent → parent flatten). This one forces the importlib path to fail
-        and asserts the fallback lands on a file that exists, with no __file__ patching, so it breaks if the relative
-        offset stops matching the real tree.
-        """
-        with patch.object(xsd_check.importlib.resources, "files", side_effect=ImportError("no package")):
-            result = xsd_check.bundled_xsd_path("MediaHashList_v1_1.xsd")
-        assert Path(result).is_file()
-        assert Path(result).name == "MediaHashList_v1_1.xsd"
-
-    def test_resource_present_but_not_a_file_falls_through(self):
-        """When files() succeeds but is_file() returns False (e.g. a namespace
-        package without the XSD installed), bundled_xsd_path falls through to the checkout fallback rather than
-        returning the non-file resource. Resolved against the real layout (no __file__ patch) so it also stays correct
-        across restructures."""
-        fake_resource = MagicMock()
-        fake_resource.is_file.return_value = False
-        fake_pkg = MagicMock()
-        fake_pkg.joinpath.return_value = fake_resource
-
-        with patch.object(xsd_check.importlib.resources, "files", return_value=fake_pkg):
-            result = xsd_check.bundled_xsd_path("MediaHashList_v1_1.xsd")
-        assert Path(result).is_file()
-        assert Path(result).name == "MediaHashList_v1_1.xsd"
-
-    def test_raises_file_not_found_when_both_paths_absent(self, tmp_path):
-        """FileNotFoundError is raised when neither the package resource nor the
-        local xsd/ folder exists (tmp_path has no xsd/ subdirectory)."""
-
-        with (
-            patch.object(
-                xsd_check.importlib.resources,
-                "files",
-                side_effect=ImportError("no package"),
-            ),
-            patch.object(xsd_check, "__file__", str(tmp_path / "xsd_check.py")),
-            pytest.raises(FileNotFoundError, match=r"MediaHashList_v1_1\.xsd"),
-        ):
-            xsd_check.bundled_xsd_path("MediaHashList_v1_1.xsd")
+        assert line.startswith(f"Error: '{d}' cannot be read: ")
+        assert line.count(str(d)) == 1

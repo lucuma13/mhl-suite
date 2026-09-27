@@ -12,11 +12,11 @@ import pytest
 from lxml import etree
 
 from mhl_suite import __version__, classic_rename, hashing
-from mhl_suite.classic_rename import rename_classic
 from mhl_suite.classic_seal import seal_classic
 from mhl_suite.classic_verify import verify_classic
 from mhl_suite.errors import MhlError
 from mhl_suite.record import iso_timestamp
+from mhl_suite.rename import rename
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import classic_schema_report
 
@@ -50,9 +50,9 @@ class TestRename:
         manifest = sealed(card, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
         before = manifest.read_bytes()
 
-        result = rename_classic(card / "Clips" / "a.mov", card / "Clips" / "c.mov")
+        result = rename(card / "Clips" / "a.mov", card / "Clips" / "c.mov")
 
-        assert result.report.code == 0
+        assert result.code == 0
         assert [(Path(e.path), e.renamed) for e in result.edits] == [(manifest, 1)]
         assert not (card / "Clips" / "a.mov").exists()
         assert (card / "Clips" / "c.mov").read_bytes() == b"aa"
@@ -65,7 +65,7 @@ class TestRename:
         card = tmp_path / "A001"
         manifest = sealed(card, {"Clips/a.mov": b"aa", "Clips/Sub/b.mov": b"bb", "Clipsy/c.mov": b"cc"})
 
-        result = rename_classic(card / "Clips", card / "Footage")
+        result = rename(card / "Clips", card / "Footage")
 
         assert result.edits[0].renamed == 2
         assert file_paths(manifest) == ["Footage/Sub/b.mov", "Footage/a.mov", "Clipsy/c.mov"]
@@ -85,11 +85,11 @@ class TestRename:
             media = tmp_path / h.findtext("file")
             media.parent.mkdir(parents=True, exist_ok=True)
             with open(media, "wb") as fh:
-                fh.truncate(int(h.findtext("size")))
+                fh.truncate(int(h.findtext("size") or 0))
 
-        result = rename_classic(tmp_path / "Card" / "Clip" / "A001", tmp_path / "Card" / "Clip" / "A001_reshoot")
+        result = rename(tmp_path / "Card" / "Clip" / "A001", tmp_path / "Card" / "Clip" / "A001_reshoot")
 
-        assert result.report.code == 0
+        assert result.code == 0
         expected = before.replace(b"<file>Card/Clip/A001/", b"<file>Card/Clip/A001_reshoot/").replace(
             b"</finishdate>\r\n", f"</finishdate>\r\n    <log>{NOTE}</log>\r\n".encode(), 1
         )
@@ -99,13 +99,13 @@ class TestRename:
     def test_log_note_is_one_line_that_gains_each_new_version(self, tmp_path, monkeypatch):
         card = tmp_path / "A001"
         manifest = sealed(card, {"a.mov": b"aa"})
-        rename_classic(card / "a.mov", card / "b.mov")
-        rename_classic(card / "b.mov", card / "c.mov")  # same version: nothing added
+        rename(card / "a.mov", card / "b.mov")
+        rename(card / "b.mov", card / "c.mov")  # same version: nothing added
         monkeypatch.setattr(classic_rename, "__version__", "11.4.0")  # contains the first as a substring
-        rename_classic(card / "c.mov", card / "d.mov")
-        rename_classic(card / "d.mov", card / "e.mov")
+        rename(card / "c.mov", card / "d.mov")
+        rename(card / "d.mov", card / "e.mov")
 
-        log = etree.parse(str(manifest)).findtext("creatorinfo/log")
+        log = etree.parse(str(manifest)).findtext("creatorinfo/log") or ""
         assert log.splitlines()[1:] == [f"{NOTE}, 11.4.0"]
         assert classic_schema_report(str(manifest))[0] == 0
 
@@ -114,7 +114,7 @@ class TestRename:
         manifest = sealed(card, {"a.mov": b"aa"})
         text = manifest.read_bytes()
         manifest.write_bytes(text[: text.index(b"<log>")] + b"<log/>" + text[text.index(b"</log>") + 6 :])
-        rename_classic(card / "a.mov", card / "b.mov")
+        rename(card / "a.mov", card / "b.mov")
         assert etree.parse(str(manifest)).findtext("creatorinfo/log") == NOTE
 
     def test_every_manifest_above_is_updated_and_inner_ones_left_alone(self, tmp_path):
@@ -124,7 +124,7 @@ class TestRename:
         card = Path(seal_classic(str(day / "A001"), ["xxh64"]).manifest_path)
         inner_before = inner.read_bytes()
 
-        result = rename_classic(day / "A001" / "Clips", day / "A001" / "Footage")
+        result = rename(day / "A001" / "Clips", day / "A001" / "Footage")
 
         assert sorted(Path(e.path) for e in result.edits) == sorted([card, top])
         moved_inner = day / "A001" / "Footage" / inner.name
@@ -146,7 +146,7 @@ class TestRename:
 
         monkeypatch.setattr(hashing, "run_hash_jobs", no_hashing)
         monkeypatch.setattr(hashing, "get_hashes", no_hashing)
-        assert rename_classic(card / "a.mov", card / "b.mov").report.code == 0
+        assert rename(card / "a.mov", card / "b.mov").code == 0
         monkeypatch.undo()
 
         report = verify_classic(str(manifest))
@@ -164,11 +164,12 @@ class TestRename:
         before = manifest.read_bytes()
         damage(card / "Clips" / "b.mov")
 
-        result = rename_classic(card / "Clips", card / "Footage")
+        result = rename(card / "Clips", card / "Footage")
 
-        assert (result.report.code, result.edits) == (code, [])
-        assert statuses(result.report) == {"Clips/a.mov": Status.OK, "Clips/b.mov": status}
-        assert result.report.notices == ["[ERROR] rename aborted: size check failed, nothing was renamed"]
+        (report,) = result.reports
+        assert (report.code, result.edits) == (code, [])
+        assert statuses(report) == {"Clips/a.mov": Status.OK, "Clips/b.mov": status}
+        assert report.notices == ["[ERROR] rename aborted: size check failed, nothing was renamed"]
         assert (card / "Clips").is_dir()
         assert not (card / "Footage").exists()
         assert manifest.read_bytes() == before
@@ -180,7 +181,7 @@ class TestRename:
         if not (card / nfc).exists():
             pytest.skip("volume is not normalization-insensitive")
 
-        rename_classic(card / nfc, card / "Footage")
+        rename(card / nfc, card / "Footage")
 
         assert file_paths(manifest) == ["Footage/a.mov"]
         assert verify_classic(str(manifest)).code == 0
@@ -191,7 +192,7 @@ class TestRename:
         if not case_insensitive(card):
             pytest.skip("volume is case-sensitive")
 
-        assert rename_classic(card / "clip.mov", card / "CLIP.mov").report.code == 0
+        assert rename(card / "clip.mov", card / "CLIP.mov").code == 0
 
         assert os.listdir(card).count("CLIP.mov") == 1
         assert file_paths(manifest) == ["CLIP.mov"]
@@ -209,16 +210,17 @@ class TestNestedManifests:
         card = Path(seal_classic(str(day / "A001"), ["xxh64", "md5"]).manifest_path)
         top = Path(seal_classic(str(day), ["xxh64", "md5"]).manifest_path)
 
-        result = rename_classic(day / "A001" / "a.mov", day / "A001" / "b.mov")
+        result = rename(day / "A001" / "a.mov", day / "A001" / "b.mov")
 
-        assert result.report.code == 0
+        (report,) = result.reports
+        assert report.code == 0
         assert {Path(e.path): (e.renamed, e.rehashed) for e in result.edits} == {card: (1, 0), top: (1, 1)}
-        assert statuses(result.report)[f"A001/{card.name}"] == Status.OK
+        assert statuses(report)[f"A001/{card.name}"] == Status.OK
         record = next(h for h in etree.parse(str(top)).iter("hash") if h.findtext("file") == f"A001/{card.name}")
         mtime = iso_timestamp(datetime.fromtimestamp(card.stat().st_mtime, UTC))
         assert record.findtext("hashdate") == record.findtext("lastmodificationdate") == mtime
         assert record.findtext("size") == str(card.stat().st_size)
-        assert NOTE in etree.parse(str(top)).findtext("creatorinfo/log")
+        assert NOTE in (etree.parse(str(top)).findtext("creatorinfo/log") or "")
         for manifest in (card, top):
             assert verify_classic(str(manifest), algorithm="all").code == 0, manifest
 
@@ -228,7 +230,7 @@ class TestNestedManifests:
         day = Path(seal_classic(str(week / "day"), ["xxh64"]).manifest_path)
         top = Path(seal_classic(str(week), ["xxh64"]).manifest_path)
 
-        rename_classic(week / "day" / "A001" / "a.mov", week / "day" / "A001" / "b.mov")
+        rename(week / "day" / "A001" / "a.mov", week / "day" / "A001" / "b.mov")
 
         for manifest in (card, day, top):
             assert verify_classic(str(manifest)).code == 0, manifest
@@ -238,7 +240,7 @@ class TestNestedManifests:
         first = sealed(card_dir, {"a.mov": b"aa"})
         second = Path(seal_classic(str(card_dir), ["xxh64"]).manifest_path)  # records `first`
 
-        result = rename_classic(card_dir / "a.mov", card_dir / "b.mov")
+        result = rename(card_dir / "a.mov", card_dir / "b.mov")
 
         assert {Path(e.path): (e.renamed, e.rehashed) for e in result.edits} == {first: (1, 0), second: (1, 1)}
         for manifest in (first, second):
@@ -252,11 +254,12 @@ class TestNestedManifests:
         card.write_bytes(card.read_bytes().replace(b"<hashlist", b"<!-- edited -->\n<hashlist", 1))
         before = {m: m.read_bytes() for m in (card, top)}
 
-        result = rename_classic(day / "A001" / "a.mov", day / "A001" / "b.mov")
+        result = rename(day / "A001" / "a.mov", day / "A001" / "b.mov")
 
-        assert (result.report.code, result.edits) == (11, [])
-        assert statuses(result.report)[f"A001/{card.name}"] == Status.MISMATCH
-        assert result.report.notices == ["[ERROR] rename aborted: MHL record check failed, nothing was renamed"]
+        (report,) = result.reports
+        assert (report.code, result.edits) == (11, [])
+        assert statuses(report)[f"A001/{card.name}"] == Status.MISMATCH
+        assert report.notices == ["[ERROR] rename aborted: MHL record check failed, nothing was renamed"]
         assert (day / "A001" / "a.mov").exists()
         assert {m: m.read_bytes() for m in (card, top)} == before
 
@@ -267,7 +270,7 @@ class TestRenameValidation:
         manifest = sealed(card, {"a.mov": b"aa", "b.mov": b"bb", "Clips/c.mov": b"cc"})
         (card / "loose.mov").write_bytes(b"l")
         cases = [
-            ((card / "loose.mov", card / "l2.mov"), "is not recorded in any classic MHL above it"),
+            ((card / "loose.mov", card / "l2.mov"), "is not recorded in any ASC MHL history or classic MHL above it"),
             ((card / "a.mov", card / "b.mov"), "already exists"),
             ((card / "absent.mov", card / "x.mov"), "not found"),
             ((manifest, card / "x.mhl"), "rename moves media, not MHL manifests"),
@@ -277,34 +280,39 @@ class TestRenameValidation:
         ]
         for (old, new), message in cases:
             with pytest.raises(MhlError, match=message):
-                rename_classic(old, new)
+                rename(old, new)
         assert (card / "a.mov").exists()
 
     def test_rejects_leaving_the_folder_of_a_recording_manifest(self, tmp_path):
         card = tmp_path / "A001"
         sealed(card, {"a.mov": b"aa"})
         with pytest.raises(MhlError, match="is outside the folder of"):
-            rename_classic(card / "a.mov", tmp_path / "a.mov")
+            rename(card / "a.mov", tmp_path / "a.mov")
         assert (card / "a.mov").exists()
 
-    def test_an_asc_history_above_points_at_advanced_mhl(self, tmp_path):
-        card = tmp_path / "A001"
-        sealed(card, {"a.mov": b"aa"})
-        (card / "ascmhl").mkdir()
-        with pytest.raises(MhlError, match="holds an ASC MHL history") as exc:
-            rename_classic(card / "a.mov", card / "b.mov")
-        assert exc.value.hint == "advanced-mhl rename records the rename in the history"
+    @pytest.mark.parametrize("odd", ["recording", "holding"])
+    def test_manifest_it_cannot_edit_safely_blocks_the_rename(self, tmp_path, odd):
+        """
+        A comment holding <file> markup makes the regex and the parser disagree,
+        so the manifest is refused with nothing renamed - whether it records the
+        item, or only holds a record of an MHL the rename rewrites.
+        """
+        day = tmp_path / "day"
+        card = sealed(day / "A001", {"a.mov": b"aa"})
+        (day / "A001" / "a.mov").rename(tmp_path / "a.mov")
+        top = Path(seal_classic(str(day), ["xxh64"]).manifest_path)  # records the card's MHL, not a.mov
+        (tmp_path / "a.mov").rename(day / "A001" / "a.mov")
+        if odd == "recording":
+            card.write_bytes(card.read_bytes().replace(b"</hashlist>", b"<!-- <file>a.mov</file> -->\n</hashlist>"))
+        else:
+            top.write_bytes(top.read_bytes().replace(b"<file>A001/", b"<!-- <file>a<b</file> --><file>A001/", 1))
+        before = {m: m.read_bytes() for m in (card, top)}
 
-    def test_manifest_it_cannot_edit_safely_blocks_the_rename(self, tmp_path):
-        card = tmp_path / "A001"
-        manifest = sealed(card, {"a.mov": b"aa"})
-        text = manifest.read_bytes().replace(b"</hashlist>", b"<!-- <file>a.mov</file> -->\n</hashlist>")
-        manifest.write_bytes(text)
         with pytest.raises(MhlError, match="cannot be edited safely") as exc:
-            rename_classic(card / "a.mov", card / "b.mov")
+            rename(day / "A001" / "a.mov", day / "A001" / "b.mov")
         assert exc.value.code == 1
-        assert (card / "a.mov").exists()
-        assert manifest.read_bytes() == text
+        assert (day / "A001" / "a.mov").exists()
+        assert {m: m.read_bytes() for m in (card, top)} == before
 
     def test_failed_manifest_swap_rolls_everything_back(self, tmp_path, monkeypatch):
         day = tmp_path / "day"
@@ -324,7 +332,7 @@ class TestRenameValidation:
 
         monkeypatch.setattr(classic_rename.os, "replace", second_fails)
         with pytest.raises(MhlError, match="the rename was undone"):
-            rename_classic(day / "A001" / "a.mov", day / "A001" / "b.mov")
+            rename(day / "A001" / "a.mov", day / "A001" / "b.mov")
         monkeypatch.undo()
 
         assert (day / "A001" / "a.mov").exists()

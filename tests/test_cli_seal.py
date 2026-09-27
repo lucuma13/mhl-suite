@@ -1,0 +1,130 @@
+"""`mhl seal`: write a classic MHL of a directory."""
+
+import argparse
+import os
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+from mhl_suite import classic_seal
+from mhl_suite.algorithms import classic_seal_tag
+from mhl_suite.cli import mhl as mhl_tool
+
+from .helpers import _sensitive_fs, make_tree
+
+
+class TestSealMixedDialects:
+    def test_a_directory_with_an_asc_history_is_flagged_and_sealed(self, mhl, tmp_path):
+        root = tmp_path / "roll"
+        make_tree(root, {"a.mov": b"a"})
+        assert mhl(["generate", root])[0] == 0
+        rc, _, err = mhl(["seal", root])
+        assert rc == 0
+        assert f"[NOTICE] '{root}' also holds an ASC MHL history" in err
+        assert len(list(root.glob("*.mhl"))) == 1
+
+
+class TestSealAlgorithmHelpHint:
+    """
+    The seal edges of the `-h <algo>` slip hint (the hint itself:
+    test_cli_invocation).
+    """
+
+    def test_seal_does_not_treat_all_as_an_algorithm(self, mhl):
+        # 'all' is verify-only; for seal, '-h all' is argparse's plain usage error.
+        rc, _, err = mhl(["seal", "-h", "all"])
+        assert rc == 2
+        assert "did you mean" not in err
+
+
+class TestSealUnicodeForms:
+    """
+    seal records the walk's bytes verbatim in <file>. Byte-exact verifiers match
+    manifest paths against readdir output literally, so any rewriting at seal
+    time breaks them; normalizing verifiers accept either form. The walk is
+    patched to yield one explicit form, so the contract is exercised whatever
+    the host filesystem normalizes at write time.
+    """
+
+    _NFC_NAME = "R\u00e9.txt"  # R + precomposed é
+    _NFD_NAME = "Re\u0301.txt"  # R + e + combining acute
+
+    def _seal_walking(self, mhl, tmp_path, monkeypatch, on_disk, form):
+        (tmp_path / on_disk).write_bytes(b"data")
+        real_iter = classic_seal._iter_files_for_seal
+
+        def forced_iter(root, mhl_path, **kwargs):
+            for p, stat_result in real_iter(root, mhl_path, **kwargs):
+                yield Path(unicodedata.normalize(form, str(p))), stat_result
+
+        monkeypatch.setattr(classic_seal, "_iter_files_for_seal", forced_iter)
+        assert mhl(["seal", tmp_path, "-a", "md5"])[0] == 0
+        return next(tmp_path.glob("*.mhl")).read_bytes()
+
+    def test_seal_writes_walked_nfd_path_verbatim(self, mhl, tmp_path, monkeypatch):
+        manifest = self._seal_walking(mhl, tmp_path, monkeypatch, self._NFD_NAME, "NFD")
+        assert self._NFD_NAME.encode("utf-8") in manifest
+        assert self._NFC_NAME.encode("utf-8") not in manifest, "seal rewrote the walked form"
+
+    def test_seal_writes_walked_nfc_path_verbatim(self, mhl, tmp_path, monkeypatch):
+        manifest = self._seal_walking(mhl, tmp_path, monkeypatch, self._NFC_NAME, "NFC")
+        assert self._NFC_NAME.encode("utf-8") in manifest
+        assert self._NFD_NAME.encode("utf-8") not in manifest
+
+
+class TestSealNotFoundVariantHint:
+    """
+    seal's root is left to the OS, but a not-found error suggests a real on-disk
+    path that differs only in Unicode normalization. Simulated on a
+    normalization-sensitive filesystem, the only place the mismatch is
+    observable.
+    """
+
+    _VOL = os.path.join(os.sep, "vol")
+    _NFC = "ros\u00e9"  # rosé: precomposed é (U+00E9)
+    _NFD = "rose\u0301"  # rosé: e + combining acute (U+0301); same NFC key
+
+    def test_seal_not_a_directory_suggests_variant(self, mhl, monkeypatch):
+        nfd_dir = os.path.join(self._VOL, self._NFD)
+        dirs = {os.sep, self._VOL, nfd_dir}
+        lexists, scandir = _sensitive_fs(dirs)
+        monkeypatch.setattr(os.path, "lexists", lexists)
+        monkeypatch.setattr(os, "scandir", scandir)
+        monkeypatch.setattr(os.path, "exists", lambda p: p in dirs)
+        monkeypatch.setattr(os.path, "isdir", lambda p: p in dirs)
+        # The fabricated paths are absolute and drive-less; keep abspath an identity so Windows doesn't prepend a drive.
+        monkeypatch.setattr(os.path, "abspath", lambda p: p)
+        rc, _, err = mhl(["seal", os.path.join(self._VOL, self._NFC)])  # NFC dir, not on disk
+        assert rc == 2
+        assert "did you mean" in err
+        assert nfd_dir in err
+
+
+class TestSealAlgorithms:
+    """seal -a: comma lists, repeats, and the default."""
+
+    def test_legacy_spelling_resolves_to_the_canonical_name(self):
+        assert mhl_tool.parse_seal_algorithms("xxhash") == ["xxh64"]
+
+    def test_order_preserved(self):
+        assert mhl_tool.parse_seal_algorithms("md5,sha1,xxhash") == ["md5", "sha1", "xxh64"]
+
+    def test_aliases_of_one_tag_collapse(self):
+        # xxhash and xxh64 both map to xxhash64be; one name survives.
+        assert mhl_tool.parse_seal_algorithms("xxhash,xxh64") == ["xxh64"]
+
+    def test_whitespace_and_case_tolerated(self):
+        assert mhl_tool.parse_seal_algorithms(" MD5 , XXHash ") == ["md5", "xxh64"]
+
+    @pytest.mark.parametrize("value", ["md5,blake2", " , "])
+    def test_unknown_or_empty_list_is_refused(self, value):
+        with pytest.raises(argparse.ArgumentTypeError):
+            mhl_tool.parse_seal_algorithms(value)
+
+    def test_no_flag_defaults_to_xxh64(self):
+        assert mhl_tool.combine_seal_algorithms(None) == ["xxh64"]
+        assert classic_seal_tag("xxh64") == "xxhash64be"
+
+    def test_repeated_flags_flatten_and_dedup(self):
+        assert mhl_tool.combine_seal_algorithms([["md5"], ["sha1"], ["md5"]]) == ["md5", "sha1"]

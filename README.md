@@ -7,13 +7,13 @@
 [![CI](https://github.com/lucuma13/mhl-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/lucuma13/mhl-suite/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/github/lucuma13/mhl-suite/graph/badge.svg?token=X6Z7IRDZ6U)](https://codecov.io/github/lucuma13/mhl-suite)
 
-`mhl-suite` is a toolkit for sealing and verifying MHL files. It consists of three primary executables:
+`mhl-suite` is the ultimate toolkit for operating with MHL files: sealing, verifying and much more, for both *classic flat MHL* and *modern ASC MHL*. It improves the reference implementations [mhl-tool](https://github.com/pomfort/mhl-tool) and [ASC MHL Specification](https://theasc.com/society/ancillary-committees/asc-mhl) in several ways:
+* Fast: size pre-checks before hashing, smart parallel hashing
+* Modern: progress bar, clean output
+* Authoritative: XSD schema validation
+* Extra features: verification reports, refactor transfer reports from ShotPut Pro or OffShoot into MHL, rename files/folders while keeping every MHL up to date
+* Actively maintained
 
-* `mhlver`: one tool to verify them all. Recursively verifies every MHL file under a path (both classic flat MHL and ASC MHL), with a per-file progress bar, reports and optional XSD schema validation. Verifying an ASC MHL history appends a new generation recording the results by default, `-R/--read-only` verifies without writing anything – useful for locked, WORM or archived media (it flattens the history and verifies the in-memory manifest).
-* `simple-mhl`: a modern sealing and verification tool, for classic flat MHL files. A successor of the discontinued [mhl-tool](https://github.com/pomfort/mhl-tool) and backwards compatible with legacy manifests - twice as fast (smart parallel hashing), real support for `xxh64`, NFC/NFD handling, XSD schema validation features, cleaner output and structured exit codes.
-* `advanced-mhl`: a chain-of-custody tool, for ASC MHL histories. An actively maintained implementation of the [ASC MHL Specification](https://theasc.com/society/ancillary-committees/asc-mhl), fast by design: size pre-checks before hashing, smart parallel hashing, NFC/NFD handling, interoperable with the [reference implementation](https://github.com/ascmitc/mhl) – tested against it, and with several of its known verification issues fixed.
-
-Additionally, both `simple-mhl` and `advanced-mhl` can refactor a transfer report (from ShotPut Pro or Hedge Offshoot) into a compliant mhl without re-hashing.
 
 ### 🚀 Installation
 
@@ -36,7 +36,7 @@ uv tool install mhl-suite
 3. Test the installation (if the command is not recognised try `uv tool update-shell` and restart your terminal):
 
 ```
-mhlver --version; simple-mhl --version; advanced-mhl --version
+mhl --version
 ```
 
 #### Alternative (macOS only)
@@ -46,59 +46,59 @@ Install with [Homebrew](https://brew.sh/): `brew install lucuma13/dit/mhl-suite`
 
 ### 📖 Usage examples
 
-Verify MHL files (both classic and ASC MHL):
+Verify MHL files:
 
 ```bash
-mhlver path/to/file.mhl
-mhlver path/to/directory/                  # every manifest found
-mhlver                                     # current directory
+mhl verify path/to/file.mhl
+mhl verify path/to/ascmhl/
+mhl verify -r path/to/directory/               # every manifest in the tree
 ```
 
 Create a report after verification:
 ```bash
-mhlver --report path/to/directory/
+mhl verify -r --report path/to/directory/
 ```
 
-Quick size-only check:
+List unknown, missing and resized files, recursively:
 ```bash
-mhlver --size-only path/to/directory/
+mhl diff -r path/to/directory/
 ```
 
-Seal a directory:
-
-```bash
-simple-mhl seal path/to/directory/
-simple-mhl seal -a md5 -a xxh64 path/to/directory/         # use both MD5 and xxh64 algorithms
-simple-mhl seal -o path/to/output/mhl path/to/directory/   # write the MHL into a parent directory
-```
-
-Create a new verification generation on the ASC MHL history:
+Seal a directory into a classic MHL:
 
 ```bash
-advanced-mhl generate path/to/directory/
+mhl seal path/to/directory/
+mhl seal -a md5 -a xxh64 path/to/directory/         # use both MD5 and xxh64 algorithms
+mhl seal -o path/to/output/mhl path/to/directory/   # write the MHL into a parent directory
 ```
 
-Build an MHL from a ShotPutPro or OffShoot transfer report(s):
+Create or extend an ASC MHL history:
 
 ```bash
-simple-mhl refactor path/to/report.txt path/to/report.csv   # two complementary reports
-advanced-mhl refactor path/to/report.txt
+mhl generate path/to/directory/
 ```
 
-Rename a file or folder and update the MHL(s) that record it:
+Build an MHL from a ShotPut Pro or OffShoot transfer report(s):
 
 ```bash
-simple-mhl rename Card/Clip/A001 Card/Clip/A001_reshoot
-advanced-mhl rename Card/Clip/A001 Card/Clip/A001_reshoot
+mhl refactor asc path/to/report.txt
+mhl refactor asc path/to/job.txt path/to/job.csv        # one job's two complementary reports
+mhl refactor classic path/to/*_Reports/*.csv            # one classic MHL per job
 ```
 
-Validate XML Schema Definition of a file:
+Rename a file or folder and update the manifests that record it:
 
 ```bash
-mhlver xsd-schema-check path/to/file
+mhl rename Card/Clip/A001 Card/Clip/A001_reshoot
 ```
 
-Run any tool with `--help` to see the full list of options.
+Validate the XML Schema Definition of a MHL files recursively:
+
+```bash
+mhl xsd -r path/to/directory
+```
+
+Run `mhl --help` (or `mhl <verb> --help`) to see the full list of options.
 
 ### 🔤 Unicode filenames
 
@@ -119,11 +119,11 @@ Verification tools split into two camps over this: some compare manifest paths t
 * Verifying matches bytes first, equivalence second. A name whose normalisation form drifted still verifies via Unicode equivalence – but only when the match cannot guess wrong. If equivalent forms coexist on disk or in the manifest, no fallback is attempted and the discrepancy is reported as plain missing/unknown findings.
 #### 🔄 Update check
 
-The tools check PyPI once a day for a newer release and print an upgrade hint. The check runs in the background and cannot slow down or break a run, but if you prefer to disable it set `MHL_SUITE_NO_UPDATE_CHECK=1` (or the generic `NO_UPDATE_CHECK=1`) in your environment.
+`mhl` checks PyPI once a day for a newer release and print an upgrade hint. The check runs in the background and cannot slow down or break a run, but if you prefer to disable it set `MHL_SUITE_NO_UPDATE_CHECK=1` (or the generic `NO_UPDATE_CHECK=1`) in your environment.
 
 ### 📊 Performance
 
-All tools use smart parallel hashing. They measure real sequential hashing throughput, the aggregate read speed (across several concurrent streams), and the in-memory speed of the selected hash algorithm to always achieve the highest performance in any volume. They parallelise only when it pays off, which is when a hash can't keep the storage busy on its own.
+`mhl` uses smart parallel hashing. It measures real sequential hashing throughput, the aggregate read speed (across several concurrent streams), and the in-memory speed of the selected hash algorithm to always achieve the highest performance in any volume. It parallelises only when it pays off (when a hash can't keep the storage busy on its own).
 
 <table>
   <thead>

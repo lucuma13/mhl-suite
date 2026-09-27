@@ -1,13 +1,13 @@
 """
-The refactor engine's input side: reading an offload tool's transfer report and
-resolving it against disk.
+The refactor engine: reading an offload tool's transfer report, resolving it
+against disk and writing a manifest from it.
 
 Offload tools may produce human-readable job reports: ShotPut Pro as a `.txt`
 and/or a `.csv` replication report, Hedge OffShoot as a `.txt` transfer log.
 Each lists the files copied with the digest(s) the tool computed, per source and
-destination. This module turns any of them into one TransferReport, and resolves
-a report against a directory on disk for the `refactor` commands, which write a
-manifest from the report's digests.
+destination. This module turns any of them into one TransferReport, resolves
+a report against a directory on disk, and writes a manifest from the report's
+digests.
 
 What is taken from a report: paths and digests only. Report sizes are rounded,
 its dates sometimes locale-formatted, and it can list directories with a digest
@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ALGORITHMS, ASC_FORMATS, asc_canonical_name
+from mhl_suite.ascmhl_generate import initiate_from_records
+from mhl_suite.classic_seal import SealResult, exclude_spec, exclusion_note, is_excluded, seal_classic_records
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import normalization_variant_on_disk, relative_posix
@@ -35,7 +37,10 @@ from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
+    from pathlib import Path
+
+    from mhl_suite.verify import OnLine
 
 
 class ReportError(MhlError):
@@ -181,7 +186,7 @@ SHOTPUT, OFFSHOOT = "ShotPutPro", "OffShoot"
 # Windows drive path (accepted so a Windows report fails loudly rather than
 # parsing to nothing - resolving its paths is not supported).
 _TXT_ENTRY = re.compile(r"^(/|[A-Za-z]:[\\/])")
-_TXT_DESTINATION = re.compile(r"^Destination \d+: (.+)$")
+_TXT_DESTINATION = re.compile(r"^Destination (\d+): (.+)$")
 _TXT_METADATA_KEYS = frozenset({"Size", "Created", "Modified", "Status"})
 _TXT_DATE_KEYS = ("Modified", "Created")
 _TXT_DATE_HINT_KEYS = frozenset({"Replication Finish Date", "Replication Start Date"})
@@ -239,6 +244,24 @@ def parse_report(path: str) -> TransferReport:
         date_source=parsed.date_source,
         explicit_destinations=parsed.explicit_destinations,
     )
+
+
+def group_jobs(paths: "Iterable[str]") -> "list[list[str]]":
+    """
+    The reports split into jobs, in the order given: reports in one folder with
+    one name are one job's (ShotPut's `<job>.txt` and `<job>.csv`), every other
+    report a job of its own.
+    """
+    jobs: dict[tuple[str, str], list[str]] = {}
+    seen: set[str] = set()
+    for path in paths:
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        stem = os.path.splitext(real)[0]
+        jobs.setdefault((os.path.dirname(stem), os.path.basename(stem)), []).append(path)
+    return list(jobs.values())
 
 
 def load_job(paths: "list[str]") -> TransferReport:
@@ -306,7 +329,9 @@ def locate_root(report: TransferReport) -> TransferReport:
     The report read against the directory it describes, found beside it: the
     report's folder has a sibling named as one of the report's destinations
     (ShotPut's `<job>_Reports`, OffShoot's `Transfer_Logs`, both written beside
-    the destination).
+    the destination) - or, when a multi-root-source job copied several folders
+    into one destination alongside `<job>_Reports`, its parent holds those
+    folders.
     """
     folders = list(dict.fromkeys(os.path.dirname(os.path.abspath(p)) for p in (report.path, report.companion) if p))
     names: list[str] = []
@@ -316,9 +341,21 @@ def locate_root(report: TransferReport) -> TransferReport:
         name = os.path.basename(base)
         if name not in names:
             names.append(name)
+        children = {
+            os.path.relpath(os.path.normpath(item.destinations[index].path), base).split(os.sep, 1)[0]
+            for item in report.items
+            if len(item.destinations) > index
+            and _is_within(os.path.normpath(item.destinations[index].path), base)
+            and os.path.normpath(item.destinations[index].path) != base
+        }
         for folder in folders:
-            candidate = os.path.join(os.path.dirname(folder), name)
-            if os.path.isdir(candidate):
+            parent = os.path.dirname(folder)
+            sibling = os.path.join(parent, name)
+            is_parent = os.path.basename(parent) == name or any(
+                os.path.isdir(os.path.join(parent, c)) for c in children if c != os.path.basename(folder)
+            )
+            candidate = sibling if os.path.isdir(sibling) else parent if is_parent else None
+            if candidate is not None:
                 if candidate == base:
                     return retarget(report, candidate, index)
                 found.append((index, candidate))
@@ -380,7 +417,7 @@ def _destination_base(report: TransferReport, index: int) -> str:
 
 
 def _is_within(path: str, root: str) -> bool:
-    return path == root or path.startswith(root + os.sep)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def _shotput_csv_destinations(items: "list[ReportItem]") -> "list[str]":
@@ -451,7 +488,7 @@ def _parse_shotput_txt(text: str, report_date: "date") -> _Parsed:
     """
     version: str | None = None
     unsupported: list[str] = []
-    destinations: list[str] = []
+    root_destinations: dict[int, list[str]] = {}
     date_hints: list[str] = []
     entries: list[_TxtEntry] = []
     current: _TxtEntry | None = None
@@ -477,12 +514,13 @@ def _parse_shotput_txt(text: str, report_date: "date") -> _Parsed:
             elif key in _TXT_DATE_HINT_KEYS:
                 date_hints.append(value)
             elif destination:  # the root-source summary's destination roots
-                root = os.path.normpath(destination.group(1).strip())
-                if root not in destinations:
-                    destinations.append(root)
+                root_destinations.setdefault(int(destination.group(1)), []).append(
+                    os.path.normpath(destination.group(2).strip())
+                )
             continue
-        current.add(depth, key, value, destination.group(1).strip() if destination else None)
+        current.add(depth, key, value, destination.group(2).strip() if destination else None)
 
+    destinations = list(dict.fromkeys(os.path.commonpath(roots) for roots in root_destinations.values()))
     printed = [v for e in entries for side in e.sides for v in side.dates.values()]
     day_first = _date_order(date_hints, printed, report_date)
     items = [e.item(unsupported, day_first) for e in entries]
@@ -631,29 +669,49 @@ class ResolvedRoot:
     root: str
     files: "list[MediaRecord]"
     directories: "list[str]"  # rel paths of the report's directory rows (optional in ShotPutPro)
-    skipped: "list[tuple[str, str]]"  # (rel path, reason) - OS metadata the suite never records
+    # (rel path, reason) - OS metadata the suite never records, and rows the
+    # exclude patterns match
+    skipped: "list[tuple[str, str]]"
     missing: "list[str]"  # rel paths of files the report lists that are not on disk
     # rel paths of directories the report lists that are not on disk
     missing_directories: "list[str]"
     absent_empty_directories: "list[str]"
     formats: "list[str]"  # the canonical digest formats every file carries, report order
     date_source: str  # the report's (see TransferReport.date_source)
+    # the gitignore-syntax patterns whose rows were left out, disclosed in the manifest
+    exclude_patterns: "list[str]" = field(default_factory=list)
+
+    @property
+    def absent(self) -> "list[tuple[str, str]]":
+        """
+        Every listed path absent from disk that makes the root unusable, as (rel
+        path, 'file' | 'directory'). Absent empty directories are not among
+        them.
+        """
+        absent = [(rel, "directory") for rel in self.missing_directories] + [(rel, "file") for rel in self.missing]
+        return sorted(absent, key=lambda a: sort_key(a[0], is_dir=a[1] == "directory"))
 
 
-def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
+def resolve_root(report: TransferReport, root: str, exclude_patterns: "Sequence[str]" = ()) -> ResolvedRoot:
     """
-    Collect every destination entry located under `root` (a root is always one
-    of the report's destinations) and check it against disk: regular files are
+    Collect every destination entry and check it against disk: regular files are
     kept with their stat (exact size and mtime), OS metadata is skipped, absent
     paths are reported as missing. A path whose Unicode normalization form
     differs on disk is adopted in the on-disk spelling. Raises ReportError when
     the files do not all carry the same digest formats.
+
+    A row `exclude_patterns` (gitignore syntax, root-relative) matches - or
+    whose parent directory it matches, as for a seal's walk - is skipped as
+    excluded, present or not: it is left out of the manifest, not missing from
+    disk. An absent row is a directory when the report lists rows beneath it.
 
     Nothing beyond the report's own rows is looked for: the manifest attests to
     what the report lists, and a walk of the destination could pick up content
     added since. That is why `directories` is only the report's directory rows.
     """
     root = os.path.normpath(os.path.abspath(root))
+    patterns = list(dict.fromkeys(exclude_patterns))
+    spec = exclude_spec(patterns)
     files: list[MediaRecord] = []
     directories: list[str] = []
     skipped: list[tuple[str, str]] = []
@@ -667,25 +725,28 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
     for item in report.items:
         for entry in item.destinations:
             abs_path = os.path.normpath(entry.path)
-            if not _is_within(abs_path, root) or abs_path in seen:
+            if abs_path in seen:
                 continue
             seen.add(abs_path)
             if abs_path == root:
                 continue
-            if not os.path.lexists(abs_path):
-                variant = normalization_variant_on_disk(abs_path)
-                if variant is None:
-                    rel = relative_posix(abs_path, root)
-                    if _holds_no_file(abs_path, listed, by_path):
-                        absent_empty_directories.append(rel)
-                    elif _rows_beneath(abs_path, listed):
-                        missing_directories.append(rel)
-                    else:
-                        missing.append(rel)
-                    continue
-                abs_path = variant
+            exists = os.path.lexists(abs_path)
+            if not exists and (variant := normalization_variant_on_disk(abs_path)) is not None:
+                abs_path, exists = variant, True
             rel = relative_posix(abs_path, root)
-            if os.path.isdir(abs_path):
+            is_dir = os.path.isdir(abs_path) if exists else bool(_rows_beneath(abs_path, listed))
+            if is_excluded(spec, rel, is_dir=is_dir):
+                skipped.append((rel, "excluded"))
+                continue
+            if not exists:
+                if _holds_no_file(abs_path, listed, by_path):
+                    absent_empty_directories.append(rel)
+                elif is_dir:
+                    missing_directories.append(rel)
+                else:
+                    missing.append(rel)
+                continue
+            if is_dir:
                 directories.append(rel)
             elif is_os_junk(os.path.basename(abs_path)):
                 skipped.append((rel, "OS metadata"))
@@ -724,6 +785,7 @@ def resolve_root(report: TransferReport, root: str) -> ResolvedRoot:
         absent_empty_directories,
         formats,
         report.date_source,
+        patterns,
     )
 
 
@@ -762,6 +824,80 @@ def _is_empty_digest(fmt: str, digest: str) -> bool:
     algo = ALGORITHMS[fmt]
     empty = algo.factory().hexdigest()
     return digest.lower() == empty if algo.hex_encoded else digest == empty
+
+
+# -----------------------------------------------------------------------------
+# Writing a manifest from a resolved report
+# -----------------------------------------------------------------------------
+# The records come from the report (digests, dates) and disk (exact size, dates
+# the report lacks); every field the report did not supply verbatim is disclosed
+# in the manifest's free text.
+
+
+def manifest_provenance(report: TransferReport, resolved: ResolvedRoot, *, creation_date: bool = False) -> str:
+    """
+    The manifest's account of where its facts came from: every field the report
+    did not supply verbatim, then the patterns of any rows left out (seal's
+    own `excluded:` clause).
+    """
+    disclosures = {"lastmodificationdate": resolved.date_source}
+    if creation_date:
+        disclosures["creationdate"] = resolved.date_source
+    disclosures["size"] = "from disk at refactor time"
+    return "; ".join(filter(None, [report.provenance(disclosures), exclusion_note(resolved.exclude_patterns)]))
+
+
+def _require_files(resolved: ResolvedRoot) -> None:
+    """Refuse a root under which the report lists no file."""
+    if not resolved.files:
+        raise ReportError(f"the report lists no files under '{resolved.root}'", code=ExitCode.ERROR)
+
+
+def write_ascmhl_history(report: TransferReport, resolved: ResolvedRoot, *, on_line: "OnLine | None" = None) -> "Path":
+    """
+    Write an ASC MHL history from the report in the resolved root. The
+    provenance is disclosed in creatorinfo's <comment>.
+    """
+    _require_files(resolved)
+    if not resolved.formats:
+        raise ReportError(f"the report carries no checksum an ASC MHL can record ({', '.join(sorted(ASC_FORMATS))})")
+    return initiate_from_records(
+        resolved.root,
+        resolved.files,
+        algorithms=resolved.formats,
+        comment=manifest_provenance(report, resolved, creation_date=True),
+        on_line=on_line,
+    )
+
+
+def write_classic_mhl(
+    report: TransferReport,
+    resolved: ResolvedRoot,
+    *,
+    output_dir: "str | None" = None,
+    on_line: "OnLine | None" = None,
+    on_warning: "OnLine | None" = None,
+) -> SealResult:
+    """
+    Write a classic MHL of the resolved root from the report, its provenance in
+    <log>. Digests a classic MHL cannot record are dropped, one `on_warning`
+    line each.
+    """
+    _require_files(resolved)
+    representable = [fmt for fmt in resolved.formats if ALGORITHMS[fmt].classic_representable]
+    if on_warning is not None:
+        for fmt in resolved.formats:
+            if fmt not in representable:
+                on_warning(f"[WARNING] {fmt} digests cannot be recorded in a classic MHL; ignored")
+    if not representable:
+        raise ReportError(
+            "the report carries no checksum a classic MHL can record (md5, sha1, xxh64)",
+            hint="mhl refactor asc records xxh3, xxh128 and c4 in an ASC MHL.",
+        )
+    records = [replace(f, entries=[e for e in f.entries if e.fmt in representable]) for f in resolved.files]
+    return seal_classic_records(
+        resolved.root, records, log=manifest_provenance(report, resolved), output_dir=output_dir, on_line=on_line
+    )
 
 
 # -----------------------------------------------------------------------------

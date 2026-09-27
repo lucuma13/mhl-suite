@@ -38,6 +38,17 @@ class TestRendering:
         error = MhlError("already has an ASC MHL history", subject="/data/card", hint="Use `generate` instead.")
         assert str(error) == "'/data/card' already has an ASC MHL history\n  Use `generate` instead."
 
+    def test_multiline_message_indents_continuation_lines_under_error_prefix(self):
+        error = MhlError(
+            "'a.bin' is empty and cannot be sealed\n'b.bin' is empty and cannot be sealed",
+            hint="Remove any empty files.",
+        )
+        assert str(error) == (
+            "'a.bin' is empty and cannot be sealed\n"
+            "       'b.bin' is empty and cannot be sealed\n"
+            "  Remove any empty files."
+        )
+
     def test_a_path_like_subject_is_rendered_not_repr_d(self):
         assert str(MhlError("not found", subject=Path("/data/card"))) == "'/data/card' not found"
 
@@ -59,7 +70,7 @@ class TestExitCodes:
             (MalformedManifestError("/c", "boom"), ExitCode.MALFORMED_XML),
             (NotManifestError("/c"), ExitCode.ERROR),
             (AscManifestError("/c"), ExitCode.ERROR),
-            (SealError("nothing to record"), ExitCode.USAGE),
+            (SealError("is not a directory", subject="/c"), ExitCode.USAGE),
             (AscmhlGenerateError("nothing to record"), ExitCode.USAGE),
             (ReportError("lists no files", subject="/r.txt"), ExitCode.USAGE),
         ],
@@ -88,6 +99,6 @@ class TestMessages:
         assert str(error) == expected
 
     def test_a_parse_reason_stays_available_apart_from_the_line(self):
-        """mhlver shows the parser's own text under its own headline, not the whole line."""
+        """`mhl verify` shows the parser's own text under its own headline, not the whole line."""
         assert MalformedManifestError("/m", "Start tag expected").reason == "Start tag expected"
         assert MalformedHistoryError("/m", "Start tag expected").reason == "Start tag expected"

@@ -13,7 +13,6 @@ import pytest
 from lxml import etree
 
 from mhl_suite import hashing as core_hashing
-from mhl_suite.cli import simple_mhl
 
 from .helpers import (
     make_mhl,
@@ -25,52 +24,52 @@ from .helpers import (
 class TestRoundTrip:
     """End-to-end seal+verify with various tree shapes and sizes."""
 
-    def _round_trip(self, mhl_cli, tmp_path, spec, algo="md5"):
+    def _round_trip(self, mhl, tmp_path, spec, algo="md5"):
         make_tree(tmp_path, spec)
-        rc1, _, _ = mhl_cli(["seal", str(tmp_path), "-a", algo])
+        rc1, _, _ = mhl(["seal", str(tmp_path), "-a", algo])
         assert rc1 == 0
-        mhl = next(tmp_path.glob("*.mhl"))
-        rc2, _, _ = mhl_cli(["verify", str(mhl)])
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        rc2, _, _ = mhl(["verify", str(mhl_file)])
         assert rc2 == 0
 
-    def test_deeply_nested(self, mhl_cli, tmp_path):
+    def test_deeply_nested(self, mhl, tmp_path):
         """7-level nested directory still round-trips."""
         nested = "a/b/c/d/e/f/g/file.bin"
-        self._round_trip(mhl_cli, tmp_path, {nested: b"deep"})
+        self._round_trip(mhl, tmp_path, {nested: b"deep"})
 
-    def test_many_small_files(self, mhl_cli, tmp_path):
+    def test_many_small_files(self, mhl, tmp_path):
         """500 tiny files round-trip correctly."""
         spec = {f"f{i:04d}.bin": f"file-{i}".encode() for i in range(500)}
-        self._round_trip(mhl_cli, tmp_path, spec)
+        self._round_trip(mhl, tmp_path, spec)
 
-    def test_large_file(self, mhl_cli, tmp_path):
+    def test_large_file(self, mhl, tmp_path):
         """A 10 MB file (multi-chunk read) round-trips correctly."""
         data = os.urandom(10 * 1024 * 1024)
-        self._round_trip(mhl_cli, tmp_path, {"big.bin": data})
+        self._round_trip(mhl, tmp_path, {"big.bin": data})
 
 
 class TestStressAndEdgeCases:
     """Stress tests - adversarial and edge-case scenarios."""
 
-    def test_thousand_files(self, mhl_cli, tmp_path):
+    def test_thousand_files(self, mhl, tmp_path):
         """Seal and verify 1000 small files in under a few seconds."""
         for i in range(1000):
             (tmp_path / f"f{i:05d}.bin").write_bytes(f"data-{i}".encode())
 
         t0 = time.perf_counter()
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         seal_time = time.perf_counter() - t0
         assert rc == 0
         print(f"\n  seal 1000 files: {seal_time * 1000:.0f}ms")
 
-        mhl = next(tmp_path.glob("*.mhl"))
+        mhl_file = next(tmp_path.glob("*.mhl"))
         t0 = time.perf_counter()
-        rc, _, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, _ = mhl(["verify", str(mhl_file)])
         verify_time = time.perf_counter() - t0
         assert rc == 0
         print(f"  verify 1000 files: {verify_time * 1000:.0f}ms")
 
-    def test_pathological_filenames(self, mhl_cli, tmp_path):
+    def test_pathological_filenames(self, mhl, tmp_path):
         """Files with spaces, brackets, accented chars, etc."""
         weird = [
             "file with spaces.bin",
@@ -89,14 +88,14 @@ class TestStressAndEdgeCases:
             except OSError:
                 continue
 
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
-        mhl = next(tmp_path.glob("*.mhl"))
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        rc, out, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0, f"verify failed: {out}"
 
-    def test_long_filename(self, mhl_cli, tmp_path):
+    def test_long_filename(self, mhl, tmp_path):
         """A 200-char filename (close to but not over the typical 255 limit)."""
         long_name = "a" * 200 + ".bin"
         try:
@@ -104,40 +103,40 @@ class TestStressAndEdgeCases:
         except OSError:
             pytest.skip("FS doesn't allow 200-char names")
 
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
-        mhl = next(tmp_path.glob("*.mhl"))
-        rc, _, _ = mhl_cli(["verify", str(mhl)])
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        rc, _, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0
 
-    def test_empty_directory(self, mhl_cli, tmp_path):
+    def test_empty_directory(self, mhl, tmp_path):
         """Sealing an empty directory should produce a manifest with no <hash>."""
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
-        mhl = next(tmp_path.glob("*.mhl"))
-        text = mhl.read_text()
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        text = mhl_file.read_text()
         assert "<hash>" not in text
 
-    def test_single_huge_file(self, mhl_cli, tmp_path):
+    def test_single_huge_file(self, mhl, tmp_path):
         """A 50 MB file - exercises the chunked-read path."""
         path = tmp_path / "huge.bin"
         with open(path, "wb") as f:
             chunk = os.urandom(1024 * 1024)
             f.writelines(chunk for _ in range(50))
 
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
-        mhl = next(tmp_path.glob("*.mhl"))
-        rc, _, _ = mhl_cli(["verify", str(mhl)])
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        rc, _, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0
 
-    def test_subtle_corruption(self, mhl_cli, tmp_path):
+    def test_subtle_corruption(self, mhl, tmp_path):
         """Flipping one byte in a 10MB file should be caught."""
         (tmp_path / "data.bin").write_bytes(b"X" * (10 * 1024 * 1024))
-        rc, _, _ = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         with open(tmp_path / "data.bin", "r+b") as f:
@@ -146,12 +145,12 @@ class TestStressAndEdgeCases:
             f.seek(-1, 1)
             f.write(bytes([b[0] ^ 1]))
 
-        mhl = next(tmp_path.glob("*.mhl"))
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        mhl_file = next(tmp_path.glob("*.mhl"))
+        rc, _, err = mhl(["verify", str(mhl_file)])
         assert rc == 11
-        assert "data.bin" in out
+        assert "[ERROR] hash mismatch: data.bin" in err
 
-    def test_namespace_in_manifest(self, mhl_cli, tmp_path):
+    def test_namespace_in_manifest(self, mhl, tmp_path):
         """A manifest that uses an XML namespace should still verify cleanly."""
         (tmp_path / "x.bin").write_bytes(b"hi")
         ns = "urn:foo:mhl"
@@ -167,13 +166,13 @@ class TestStressAndEdgeCases:
         etree.SubElement(h, f"{{{ns}}}md5").text = "49f68a5c8493ec2c0bf489821c21fc3b"
         etree.SubElement(h, f"{{{ns}}}hashdate").text = "2025-01-01T00:00:00Z"
 
-        mhl = tmp_path / "ns.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "ns.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        rc, out, err = mhl_cli(["verify", str(mhl)])
+        rc, out, err = mhl(["verify", str(mhl_file)])
         assert rc == 0, f"out={out}\nerr={err}"
 
-    def test_uppercase_hex_digest(self, mhl_cli, tmp_path):
+    def test_uppercase_hex_digest(self, mhl, tmp_path):
         """A manifest with uppercase hex should still match (we lowercase both)."""
         (tmp_path / "x.bin").write_bytes(b"hi")
         root = etree.Element("hashlist", version="1.1")
@@ -183,10 +182,10 @@ class TestStressAndEdgeCases:
         etree.SubElement(h, "lastmodificationdate").text = "2025-01-01T00:00:00Z"
         etree.SubElement(h, "md5").text = "49F68A5C8493EC2C0BF489821C21FC3B"
         etree.SubElement(h, "hashdate").text = "2025-01-01T00:00:00Z"
-        mhl = tmp_path / "upper.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "upper.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        rc, _, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0
 
 
@@ -201,7 +200,7 @@ class TestWalkEdgeCases:
         getattr(os, "getuid", lambda: 1)() == 0,
         reason="root bypasses permission checks",
     )
-    def test_unreadable_subdir_is_skipped_with_warning(self, mhl_cli, tmp_path):
+    def test_unreadable_subdir_is_skipped_with_warning(self, mhl, tmp_path):
         """
         A subdirectory that cannot be scanned (mode 000) is skipped, but the
         seal must surface a WARNING (always, not just under -v) - a dropped
@@ -218,10 +217,10 @@ class TestWalkEdgeCases:
         locked = tmp_path / "locked"
         locked.chmod(0o000)
         try:
-            rc, _, err = mhl_cli(["seal", str(tmp_path), "-a", "md5"])
+            rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
             assert rc == 0
-            mhl = next(tmp_path.glob("*.mhl"))
-            text = mhl.read_text()
+            mhl_file = next(tmp_path.glob("*.mhl"))
+            text = mhl_file.read_text()
             assert "accessible.bin" in text
             assert "secret.bin" not in text
             # Surfaced even without -v.
@@ -248,7 +247,7 @@ class TestSymlinks:
     the follow_symlinks=False calls without a test failure.
     """
 
-    def test_symlink_to_parent_is_excluded_from_seal(self, mhl_cli, tmp_path):
+    def test_symlink_to_parent_is_excluded_from_seal(self, mhl, tmp_path):
         """
         A symlink pointing back to its own parent directory must be silently
         excluded from the manifest - not descended into, not hashed.
@@ -262,7 +261,7 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        rc, _, _ = mhl_cli(["seal", str(pkg), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(pkg), "-a", "md5"])
         assert rc == 0
         text = next(pkg.glob("*.mhl")).read_text()
         # Only the real file is sealed; the symlink is excluded entirely.
@@ -270,7 +269,7 @@ class TestSymlinks:
         assert "loop" not in text
         assert text.count("<hash>") == 1
 
-    def test_mutual_symlinks_are_excluded_from_seal(self, mhl_cli, tmp_path):
+    def test_mutual_symlinks_are_excluded_from_seal(self, mhl, tmp_path):
         """
         Two symlinks pointing at each other must both be silently excluded -
         neither causes infinite descent, neither appears in the manifest.
@@ -286,7 +285,7 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        rc, _, _ = mhl_cli(["seal", str(pkg), "-a", "md5"])
+        rc, _, _ = mhl(["seal", str(pkg), "-a", "md5"])
         assert rc == 0
         text = next(pkg.glob("*.mhl")).read_text()
         # Only the real file is sealed; both symlinks are excluded entirely.
@@ -295,7 +294,7 @@ class TestSymlinks:
         assert "b.bin" not in text
         assert text.count("<hash>") == 1
 
-    def test_symlink_to_file_inside_tree_verifies_correctly(self, mhl_cli, tmp_path):
+    def test_symlink_to_file_inside_tree_verifies_correctly(self, mhl, tmp_path):
         """
         verify follows a symlink that resolves inside the tree and hashes its
         target.
@@ -312,17 +311,17 @@ class TestSymlinks:
             pytest.skip("symlinks not supported on this filesystem")
 
         correct_md5 = hashlib.md5(b"payload").hexdigest()
-        mhl = make_mhl(
+        mhl_file = make_mhl(
             pkg,
             [
                 {"file": "link.bin", "size": "7", "md5": correct_md5},
             ],
         )
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, out, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0, f"unexpected output: {out}"
 
-    def test_symlink_to_file_inside_tree_detects_mismatch(self, mhl_cli, tmp_path):
+    def test_symlink_to_file_inside_tree_detects_mismatch(self, mhl, tmp_path):
         """
         A wrong digest for a symlink target is detected and reported as a hash
         mismatch → exit 40.
@@ -337,18 +336,18 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        mhl = make_mhl(
+        mhl_file = make_mhl(
             pkg,
             [
                 {"file": "link.bin", "size": "7", "md5": "0" * 32},
             ],
         )
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, err = mhl(["verify", str(mhl_file)])
         assert rc == 11
-        assert "hash mismatch" in out
+        assert "hash mismatch: link.bin" in err
 
-    def test_mutual_symlinks_in_manifest_report_missing(self, mhl_cli, tmp_path):
+    def test_mutual_symlinks_in_manifest_report_missing(self, mhl, tmp_path):
         """
         A manifest naming mutually-pointing symlinks (a → b, b → a) must not
         loop. os.path.exists() follows the chain and returns False when it
@@ -365,7 +364,7 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        mhl = make_mhl(
+        mhl_file = make_mhl(
             pkg,
             [
                 {"file": "a.bin", "size": "0", "md5": "0" * 32},
@@ -373,12 +372,12 @@ class TestSymlinks:
             ],
         )
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, err = mhl(["verify", str(mhl_file)])
         # os.path.exists() returns False for unresolvable symlink chains; both
         # entries hit the missing-file branch before get_hash is called.
         assert rc == 10
-        assert "missing file: a.bin" in out
-        assert "missing file: b.bin" in out
+        assert "missing file: a.bin" in err
+        assert "missing file: b.bin" in err
 
 
 class TestAdversarialXML:
@@ -390,15 +389,14 @@ class TestAdversarialXML:
     attributes that would break naive tag-name lookups).
     """
 
-    def test_xxe_entity_payload_exits_40(self, mhl_cli, tmp_path):
+    def test_xxe_entity_payload_exits_40(self, mhl, tmp_path):
         """
         A manifest containing an XXE <!ENTITY> payload must exit 40 (malformed
         XML) and must never exfiltrate file content via entity expansion.
 
         lxml's default parser does not resolve external entities; it raises
-        XMLSyntaxError instead. simple_mhl.verify() already maps that to exit
-        40. This test pins that behaviour as a regression guard - if the parser
-        is ever reconfigured to resolve entities, this test will fail loudly.
+        XMLSyntaxError instead, which verify already maps to exit 40. This
+        test pins that behaviour as a regression guard.
         """
         xxe_payload = (
             '<?xml version="1.0"?>\n'
@@ -409,20 +407,20 @@ class TestAdversarialXML:
             "<hash><file>&xxe;</file><md5>" + "0" * 32 + "</md5></hash>"
             "</hashlist>"
         )
-        mhl = tmp_path / "xxe.mhl"
-        mhl.write_text(xxe_payload, encoding="utf-8")
+        mhl_file = tmp_path / "xxe.mhl"
+        mhl_file.write_text(xxe_payload, encoding="utf-8")
 
-        rc, out, err = mhl_cli(["verify", str(mhl)])
+        rc, out, err = mhl(["verify", str(mhl_file)])
         assert rc == 40, f"Expected exit 40 for XXE payload, got {rc}"
         # No file content must leak into stdout or stderr.
         for stream in (out, err):
             assert "root:" not in stream, "Potential XXE exfiltration detected in output"
             assert "/bin/" not in stream, "Potential XXE exfiltration detected in output"
 
-    def test_comment_and_pi_nodes_inside_hash_do_not_crash(self, mhl_cli, tmp_path):
+    def test_comment_and_pi_nodes_inside_hash_do_not_crash(self, mhl, tmp_path):
         """
         lxml Comment and ProcessingInstruction nodes carry a callable (not a
-        string) as their .tag attribute. simple_mhl._localname() used to call
+        string) as their .tag attribute. The classic reader's _localname() used to call
         .rpartition() on it, triggering an AttributeError crash.
 
         The fix: _localname() returns '' for non-string tags, making them
@@ -441,14 +439,14 @@ class TestAdversarialXML:
         digest = hashlib.md5(b"data").hexdigest()
         etree.SubElement(h, "md5").text = digest
 
-        mhl = tmp_path / "anomaly.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "anomaly.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        rc, _, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, _ = mhl(["verify", str(mhl_file)])
         # The real md5 tag follows the Comment/PI; the tool must find it and verify.
         assert rc == 0, f"Expected exit 0 after skipping Comment/PI nodes, got {rc}"
 
-    def test_comment_only_hash_reports_no_supported_hash(self, mhl_cli, tmp_path):
+    def test_comment_only_hash_reports_no_supported_hash(self, mhl, tmp_path):
         """
         A <hash> containing only Comment/PI nodes (no algorithm tag) must be
         reported as 'no supported hash found' (exit 40), not crash.
@@ -460,12 +458,12 @@ class TestAdversarialXML:
         etree.SubElement(h, "file").text = "x.bin"
         h.append(etree.Comment("no real hash here"))
 
-        mhl = tmp_path / "comment_only.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "comment_only.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, err = mhl(["verify", str(mhl_file)])
         assert rc == 11
-        assert "no supported hash found" in out
+        assert "no supported hash found" in err
 
 
 class TestTOCTOURaceCondition:
@@ -489,11 +487,11 @@ class TestTOCTOURaceCondition:
     exception.
     """
 
-    def test_file_vanishes_between_exists_and_getsize(self, mhl_cli, tmp_path, monkeypatch):
+    def test_file_vanishes_between_exists_and_getsize(self, mhl, tmp_path, monkeypatch):
         """
         Race window 1: file disappears after exists() but before getsize().
 
-        The size pre-check's OSError handler (lines 549-555 of simple_mhl.py)
+        The size pre-check's OSError handler in classic_verify
         must catch this and report 'missing file' (exit 10), not propagate the
         exception.
 
@@ -501,7 +499,7 @@ class TestTOCTOURaceCondition:
         entered. os.path.getsize is patched to raise OSError for the target file
         only.
         """
-        mhl = make_mhl_with_size(tmp_path, "vanishing.bin", b"data")
+        mhl_file = make_mhl_with_size(tmp_path, "vanishing.bin", b"data")
 
         real_getsize = os.path.getsize
 
@@ -510,14 +508,14 @@ class TestTOCTOURaceCondition:
                 raise OSError("simulated vanish during getsize")
             return real_getsize(path)
 
-        monkeypatch.setattr(simple_mhl.os.path, "getsize", _getsize_raises)
+        monkeypatch.setattr(os.path, "getsize", _getsize_raises)
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, err = mhl(["verify", str(mhl_file)])
 
         assert rc == 10, f"Expected exit 10 (missing file), got {rc}"
-        assert "[ERROR] missing file: vanishing.bin" in out
+        assert "[ERROR] missing file: vanishing.bin" in err
 
-    def test_file_deleted_before_hash_read(self, mhl_cli, tmp_path, monkeypatch):
+    def test_file_deleted_before_hash_read(self, mhl, tmp_path, monkeypatch):
         """
         Race window 2: file disappears after getsize() but before the hash read
         opens it.
@@ -546,13 +544,13 @@ class TestTOCTOURaceCondition:
         h = etree.SubElement(root, "hash")
         etree.SubElement(h, "file").text = "vanishing.bin"
         etree.SubElement(h, "md5").text = "0" * 32
-        mhl = tmp_path / "race.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "race.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        rc, out, _ = mhl_cli(["verify", str(mhl)])
+        rc, _, err = mhl(["verify", str(mhl_file)])
 
         assert rc == 11, f"Expected exit 11 (cannot verify), got {rc}"
-        assert "[ERROR] cannot verify vanishing.bin" in out
+        assert "[ERROR] cannot verify vanishing.bin" in err
 
 
 class TestRobustness:
@@ -565,7 +563,7 @@ class TestRobustness:
     large manifests tracking hundreds of thousands of frames).
     """
 
-    def test_verify_pure_garbage_bytes_exits_cleanly(self, mhl_cli, tmp_path):
+    def test_verify_pure_garbage_bytes_exits_cleanly(self, mhl, tmp_path):
         """
         A file filled with random bytes must produce a defined exit code, never
         a traceback.
@@ -574,10 +572,10 @@ class TestRobustness:
         fuzzed = tmp_path / "garbage.mhl"
         fuzzed.write_bytes(os.urandom(4096))
 
-        rc, _, _ = mhl_cli(["verify", str(fuzzed)])
+        rc, _, _ = mhl(["verify", str(fuzzed)])
         assert rc in (0, 1, 10, 11, 13, 40, 41), f"Unexpected exit code {rc} on pure garbage input"
 
-    def test_verify_mutation_fuzz_loop(self, mhl_cli, tmp_path):
+    def test_verify_mutation_fuzz_loop(self, mhl, tmp_path):
         """
         Apply sequential random byte-level mutations to a valid manifest and
         assert the tool always exits with a defined code - never crashes.
@@ -615,10 +613,10 @@ class TestRobustness:
             mutated = mutate(baseline)
             manifest = tmp_path / f"mutated_{i}.mhl"
             manifest.write_bytes(mutated)
-            rc, _, _ = mhl_cli(["verify", str(manifest)])
+            rc, _, _ = mhl(["verify", str(manifest)])
             assert rc in (0, 1, 10, 11, 13, 40, 41), f"Unexpected exit code {rc} on mutation iteration {i}"
 
-    def test_large_manifest_uses_iterparse_not_parse(self, mhl_cli, tmp_path, monkeypatch):
+    def test_large_manifest_uses_iterparse_not_parse(self, mhl, tmp_path, monkeypatch):
         """
         Confirm verify() calls etree.iterparse() rather than etree.parse().
 
@@ -658,10 +656,10 @@ class TestRobustness:
         h = etree.SubElement(root, "hash")
         etree.SubElement(h, "file").text = "frame.dpx"
         etree.SubElement(h, "md5").text = "d41d8cd98f00b204e9800998ecf8427e"
-        mhl = tmp_path / "test.mhl"
-        etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
+        mhl_file = tmp_path / "test.mhl"
+        etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
 
-        mhl_cli(["verify", str(mhl)])
+        mhl(["verify", str(mhl_file)])
 
         assert not parse_calls, "etree.parse() was called - DOM loading detected"
         assert iterparse_calls, "etree.iterparse() was never called"
@@ -760,7 +758,7 @@ class TestSchemaShapedClassicMhlFuzz:
     failures reproducible. Complements TestRobustness's byte-mutation fuzz.
     """
 
-    def test_verify_on_schema_shaped_values(self, mhl_cli, tmp_path):
+    def test_verify_on_schema_shaped_values(self, mhl, tmp_path):
         """
         verify must return one of its documented codes for any schema-shaped
         manifest, whatever junk lives in the typed value fields. The referenced
@@ -771,12 +769,12 @@ class TestSchemaShapedClassicMhlFuzz:
         """
         rng = random.Random(1234)
         for i in range(80):
-            mhl = tmp_path / f"fuzz_{i}.mhl"
-            mhl.write_bytes(_build_classic_fuzz_manifest(rng))
-            rc, _, _ = mhl_cli(["verify", str(mhl)])
+            mhl_file = tmp_path / f"fuzz_{i}.mhl"
+            mhl_file.write_bytes(_build_classic_fuzz_manifest(rng))
+            rc, _, _ = mhl(["verify", str(mhl_file)])
             assert rc in {0, 1, 2, 10, 11, 13, 40, 41}, f"verify exit {rc} on fuzz iteration {i}"
 
-    def test_verify_tampered_size_on_existing_files(self, mhl_cli, tmp_path):
+    def test_verify_tampered_size_on_existing_files(self, mhl, tmp_path):
         """
         Model a user editing the <size> of an entry whose file exists and whose
         digest is correct: verify gets *past* the missing-file check and
@@ -800,12 +798,12 @@ class TestSchemaShapedClassicMhlFuzz:
             etree.SubElement(h, "md5").text = hashlib.md5(content).hexdigest()  # correct digest
             etree.SubElement(h, "hashdate").text = "2026-01-01T00:00:00Z"
 
-            mhl = tmp_path / f"sizefuzz_{i}.mhl"
-            etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
-            rc, _, _ = mhl_cli(["verify", str(mhl)])
+            mhl_file = tmp_path / f"sizefuzz_{i}.mhl"
+            etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
+            rc, _, _ = mhl(["verify", str(mhl_file)])
             assert rc in {0, 11}, f"verify exit {rc} on tampered-size iteration {i}"
 
-    def test_verify_tampered_digest_on_existing_files(self, mhl_cli, tmp_path):
+    def test_verify_tampered_digest_on_existing_files(self, mhl, tmp_path):
         """
         Model a user editing the digest of an entry whose file exists with the
         recorded size: verify gets *past* the existence and size pre-checks and
@@ -828,20 +826,18 @@ class TestSchemaShapedClassicMhlFuzz:
             etree.SubElement(h, tag).text = rng.choice(_FUZZ_DIGESTS)
             etree.SubElement(h, "hashdate").text = "2026-01-01T00:00:00Z"
 
-            mhl = tmp_path / f"tampered_{i}.mhl"
-            etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
-            rc, _, _ = mhl_cli(["verify", str(mhl)])
+            mhl_file = tmp_path / f"tampered_{i}.mhl"
+            etree.ElementTree(root).write(str(mhl_file), xml_declaration=True, encoding="UTF-8")
+            rc, _, _ = mhl(["verify", str(mhl_file)])
             assert rc in {0, 11}, f"verify exit {rc} on tampered-digest iteration {i}"
 
-    def test_xsd_schema_check_on_schema_shaped_values(self, mhl_cli, tmp_path):
+    def test_xsd_schema_check_on_schema_shaped_values(self, mhl, tmp_path):
         """
-        xsd-schema-check must return one of its documented codes (0 valid, 41
-        schema-invalid, 40 parse/file error, 1 error (xsd missing)) - never
-        crash.
+        xsd must return one of its documented codes - never crash.
         """
         rng = random.Random(5678)
         for i in range(80):
-            mhl = tmp_path / f"fuzz_{i}.mhl"
-            mhl.write_bytes(_build_classic_fuzz_manifest(rng))
-            rc, _, _ = mhl_cli(["xsd-schema-check", str(mhl)])
-            assert rc in {0, 1, 40, 41}, f"xsd-schema-check exit {rc} on fuzz iteration {i}"
+            mhl_file = tmp_path / f"fuzz_{i}.mhl"
+            mhl_file.write_bytes(_build_classic_fuzz_manifest(rng))
+            rc, _, _ = mhl(["xsd", str(mhl_file)])
+            assert rc in {0, 40, 41}, f"xsd exit {rc} on fuzz iteration {i}"
