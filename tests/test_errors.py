@@ -24,7 +24,7 @@ from mhl_suite.ascmhl_history import (
 from mhl_suite.classic_seal import SealError
 from mhl_suite.classic_verify import AscManifestError, MalformedManifestError, NotManifestError
 from mhl_suite.errors import MhlError
-from mhl_suite.refactor import ReportError
+from mhl_suite.refactor_report import ReportError
 
 
 class TestRendering:

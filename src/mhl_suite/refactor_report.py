@@ -1,6 +1,6 @@
 """
-The refactor engine: reading an offload tool's transfer report, resolving it
-against disk and writing a manifest from it.
+The refactor engine for transfer reports: reading an offload tool's report,
+resolving it against disk and writing a manifest from it.
 
 Offload tools may produce human-readable job reports: ShotPut Pro as a `.txt`
 and/or a `.csv` replication report, Hedge OffShoot as a `.txt` transfer log.
@@ -47,10 +47,11 @@ class ReportError(MhlError):
     """The report cannot be used (not a transfer report, malformed row, inconsistent digests)."""
 
 
-# The provenance wording for where a manifest's file dates came from.
+# The provenance wording for where a manifest's fields came from.
+FROM_DISK = "from disk at refactor time"
 DATES_FROM_REPORT = "from the report"
-DATES_FROM_DISK_NONE = "from disk at refactor time (the report has no per-file dates)"
-DATES_FROM_DISK_AMBIGUOUS = "from disk at refactor time (the report's dates could not be read unambiguously)"
+DATES_FROM_DISK_NONE = f"{FROM_DISK} (the report has no per-file dates)"
+DATES_FROM_DISK_AMBIGUOUS = f"{FROM_DISK} (the report's dates could not be read unambiguously)"
 
 
 # -----------------------------------------------------------------------------
@@ -102,7 +103,7 @@ class TransferReport:
     # for when the tool finished hashing.
     modified: datetime = field(default_factory=lambda: datetime.now(UTC))
     # Where the entries' dates come from, worded for the manifest's provenance.
-    date_source: str = "from disk at refactor time"
+    date_source: str = FROM_DISK
     # Whether `destinations` are the roots the tool named as such rather than
     # inferred from the entries' paths.
     explicit_destinations: bool = True
@@ -843,7 +844,7 @@ def manifest_provenance(report: TransferReport, resolved: ResolvedRoot, *, creat
     disclosures = {"lastmodificationdate": resolved.date_source}
     if creation_date:
         disclosures["creationdate"] = resolved.date_source
-    disclosures["size"] = "from disk at refactor time"
+    disclosures["size"] = FROM_DISK
     return "; ".join(filter(None, [report.provenance(disclosures), exclusion_note(resolved.exclude_patterns)]))
 
 

@@ -31,6 +31,7 @@ of the report - notices, missing files, failures - is rendered once the run ends
 (GenerateResult.lines).
 """
 
+import contextlib
 import os
 import unicodedata
 from collections import Counter
@@ -983,15 +984,38 @@ def initiate_from_records(
     on_line: "OnLine | None" = None,
 ) -> Path:
     """
-    Initiate an ASC MHL history for `root` from pre-computed records, reading no
-    media. Returns the manifest path. Never prints, never exits.
-
-    Raises AscmhlGenerateError for an unusable root, an existing history (a
-    refactored generation must not masquerade as a verification - `generate` is
-    the verify-and-append operation), or a write failure. `on_line` receives
-    each record's line as generate's would.
+    Initiate an ASC MHL history for `root` from pre-computed records.
     """
     algorithms = tuple(dict.fromkeys(algorithms))
+    picked = [
+        replace(record, entries=[{e.fmt: e for e in record.entries}[fmt] for fmt in algorithms]) for record in records
+    ]
+    (manifest,), _entries = initiate_from_generations(
+        root, [RefactoredGeneration(picked, comment=comment, process=process)], on_line=on_line
+    )
+    return manifest
+
+
+@dataclass
+class RefactoredGeneration:
+    """One generation to initiate from digests obtained elsewhere."""
+
+    records: "list[MediaRecord]"
+    comment: "str | None" = None
+    process: str = "in-place"
+
+
+def initiate_from_generations(
+    root: "str | Path",
+    generations: "Sequence[RefactoredGeneration]",
+    *,
+    on_line: "OnLine | None" = None,
+) -> "tuple[list[Path], list[VerifyEntry]]":
+    """
+    Initiate an ASC MHL history for `root` from pre-computed records, reading no
+    media: one generation per entry of `generations`, in order. Returns the
+    manifest paths and every record's report entry. Never prints, never exits.
+    """
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
         raise _not_a_directory(root)
@@ -1004,10 +1028,53 @@ def initiate_from_records(
 
     history = History(root=root, generations=[])
     merged_ignores = _inherited_ignores(history)
-    matcher = IgnoreMatcher(_level_view(history, merged_ignores))
+    op_start = datetime.now(UTC)
+    written: list[Path] = []
+    entries: list[VerifyEntry] = []
+    try:
+        for generation in generations:
+            level = _refactored_level(history, merged_ignores, generation.records)
+            for item in level.files:
+                entry, record = _label_refactored(item)
+                entries.append(entry)
+                level.records.append(record)
+                if on_line is not None and (line := progress_line(entry)) is not None:
+                    on_line(line)
+            manifest = ManifestOut(
+                creation_date=iso_timestamp(op_start),
+                process=generation.process,
+                ignore_patterns=merged_ignores,
+                records=level.records,
+                seal_context=seal_context(os.fspath(root)),
+                comment=generation.comment,
+            )
+            result = GenerateResult(report=VerifyReport(), generate_code=ExitCode.OK)
+            _write_generation(level, manifest, op_start, result)
+            if result.write_failures:
+                raise AscmhlGenerateError(str(result.write_failures[0]))
+            written.append(result.manifests_written[0])
+            recorded = Generation(
+                number=len(history.generations) + 1,
+                file_path=written[-1],
+                records=level.records,
+                ignore_patterns=merged_ignores,
+            )
+            history = History(root=root, generations=[*history.generations, recorded])
+    except BaseException:
+        _remove_initiated(root, written)
+        raise
+    return written, entries
 
-    # The directory tree the collision guard folds over, built from the
-    # recorded paths.
+
+def _refactored_level(history: History, merged_ignores: "list[str]", records: "list[MediaRecord]") -> _Level:
+    """
+    The level one refactored generation assembles: its records as file items,
+    each with what the history so far records of it, over the directory tree the
+    collision guard folds over.
+    """
+    view = _level_view(history, merged_ignores)
+    matcher = IgnoreMatcher(view)
+    recorded = {r.path: r for r in collect_recorded(view, matcher)}
     tree = _DirItem(rel="", stat=None)
     nodes: dict[str, _DirItem] = {"": tree}
 
@@ -1023,37 +1090,56 @@ def initiate_from_records(
     for record in sorted(records, key=lambda r: sort_key(r.path)):
         if matcher.match_file(record.path):
             continue
-        by_format = {e.fmt: e for e in record.entries}
         item = _FileItem(
-            abs_path=os.fspath(root / record.path),
+            abs_path=os.fspath(history.root / record.path),
             record=replace(record, entries=[]),
-            formats=list(algorithms),
-            hashed=[by_format[fmt] for fmt in algorithms],
+            recorded=recorded.get(record.path),
+            formats=[e.fmt for e in record.entries],
+            hashed=[replace(e, action=None) for e in record.entries],
         )
         node_for(os.path.dirname(record.path))
         files.append(item)
     if not files:
         raise AscmhlGenerateError("nothing to record")
-
-    level = _Level(
+    _reject_walked_collisions("", tree, files)
+    return _Level(
         prefix="", history=history, merged_ignores=merged_ignores, tree=tree, files=files, recorded=[], children=[]
     )
-    _reject_walked_collisions("", tree, files)
 
-    op_start = datetime.now(UTC)
-    entries: list[VerifyEntry] = []
-    for item in level.files:
-        _label(level, item, entries, on_line)
-    manifest = ManifestOut(
-        creation_date=iso_timestamp(op_start),
-        process=process,
-        ignore_patterns=merged_ignores,
-        records=level.records,
-        seal_context=seal_context(os.fspath(root)),
-        comment=comment,
-    )
-    result = GenerateResult(report=VerifyReport(), generate_code=ExitCode.OK)
-    _write_generation(level, manifest, op_start, result)
-    if result.write_failures:
-        raise AscmhlGenerateError(str(result.write_failures[0]))
-    return result.manifests_written[0]
+
+def _label_refactored(item: _FileItem) -> "tuple[VerifyEntry, MediaRecord]":
+    """
+    Label one refactored file against what the history so far records of it: its
+    report entry and the record to write.
+    """
+    expected_by_format = dict(item.recorded.usable) if item.recorded is not None else {}
+    comparisons = [
+        HashComparison(tag=fmt, expected=expected, computed=digest, ok=asc_check(fmt, expected).matches(digest))
+        for fmt, digest in item.digests.items()
+        if (expected := expected_by_format.get(fmt)) is not None
+    ]
+    if not comparisons:
+        verdict, actions = "original", {}
+        entry = VerifyEntry(path=item.rel, status=Status.NEW, actual_size=item.record.size)
+    else:
+        matched = all(c.ok for c in comparisons)
+        verdict = "verified" if matched else "failed"
+        actions = {c.tag: "verified" if c.ok else "failed" for c in comparisons}
+        entry = VerifyEntry(
+            path=item.rel,
+            status=Status.OK if matched else Status.MISMATCH,
+            hashes=comparisons,
+            recorded_size=item.recorded.size if item.recorded is not None else None,
+            actual_size=item.record.size,
+        )
+    item.record.entries = [replace(e, action=actions.get(e.fmt, verdict)) for e in item.hashed]
+    return entry, item.record
+
+
+def _remove_initiated(root: Path, written: "list[Path]") -> None:
+    """Undo a failed initiate."""
+    folder = root / ASCMHL_FOLDER
+    for path in [*written, folder / CHAIN_FILENAME]:
+        discard(path)
+    with contextlib.suppress(OSError):
+        folder.rmdir()

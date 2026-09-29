@@ -1,8 +1,8 @@
 """
-The refactor engine's input side (mhl_suite.refactor): ShotPut Pro's two
-formats and OffShoot's log parse to the same model, checksum labels map to the suite's algorithm names, and
-resolution against disk keeps files, sets directories apart and reports what
-is missing.
+The refactor engine's input side: ShotPut Pro's two formats and OffShoot's log
+parse to the same model, checksum labels map to the suite's algorithm names, and
+resolution against disk keeps files, sets directories apart and reports what is
+missing.
 """
 
 import hashlib
@@ -16,7 +16,7 @@ import xxhash
 
 from mhl_suite.algorithms import asc_canonical_name
 from mhl_suite.record import file_dates
-from mhl_suite.refactor import (
+from mhl_suite.refactor_report import (
     DATES_FROM_DISK_AMBIGUOUS,
     DATES_FROM_DISK_NONE,
     DATES_FROM_REPORT,

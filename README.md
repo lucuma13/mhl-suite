@@ -11,7 +11,7 @@
 * Fast: size pre-checks before hashing, smart parallel hashing
 * Modern: progress bar, clean output
 * Authoritative: XSD schema validation
-* Extra features: verification reports, refactor transfer reports from ShotPut Pro or OffShoot into MHL, rename files/folders while keeping every MHL up to date
+* Extra features: verification reports, refactor transfer reports from ShotPut Pro or OffShoot into MHL, cross-convert between classic MHL and ASC MHL, rename files/folders while keeping every MHL up to date
 * Actively maintained
 
 
@@ -84,6 +84,13 @@ Build an MHL from a ShotPut Pro or OffShoot transfer report(s):
 mhl refactor asc path/to/report.txt
 mhl refactor asc path/to/job.txt path/to/job.csv        # one job's two complementary reports
 mhl refactor classic path/to/*_Reports/*.csv            # one classic MHL per job
+```
+
+Convert manifests between classic MHL and ASC MHL:
+
+```bash
+mhl refactor asc path/to/classic.mhl
+mhl refactor classic path/to/ascmhl/
 ```
 
 Rename a file or folder and update the manifests that record it:

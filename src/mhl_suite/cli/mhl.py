@@ -6,12 +6,12 @@ The engines never print or exit: they return results or raise MhlError, and
 this module renders them and maps them to exit codes.
 
     mhl seal <directory>                  - write a classic MHL of a directory
-    mhl generate <directory>              - create or extend an ASC MHL history (spec 5.6.2/5.6.4/5.6.5)
+    mhl generate <directory>              - create or extend an ASC MHL history
     mhl verify [path] [-r]                - verify MHLs, both dialects, read-only
-    mhl diff [path] [-r]                  - unknown/missing files and size differences, no hashing (5.6.3)
-    mhl flatten <directory> <dest>        - consolidate an ASC MHL history into a packing list (5.6.7)
-    mhl refactor asc|classic <report...>  - write an MHL per job from offload tools' transfer reports
-    mhl rename <old> <new>                - rename and update every MHL recording it (5.6.6)
+    mhl diff [path] [-r]                  - unknown/missing files and size differences, no hashing
+    mhl flatten <directory> <dest>        - consolidate an ASC MHL history into a packing list
+    mhl refactor asc|classic <source...>  - write an MHL from transfer reports or from a different version MHL
+    mhl rename <old> <new>                - rename and update every MHL recording it
     mhl xsd <path> [-r]                   - validate against the XML Schema Definitions
 
 A named file is that file (a generation stands for its History), a directory the
@@ -72,7 +72,17 @@ from mhl_suite.discovery import (
 )
 from mhl_suite.errors import MhlError
 from mhl_suite.osutils import not_found_message, supports_color, to_terminal_sep, unreadable_message
-from mhl_suite.refactor import (
+from mhl_suite.refactor_mhl import (
+    REPORT,
+    ResolvedSources,
+    load_asc_sources,
+    load_classic_source,
+    resolve_sources,
+    source_kind,
+    write_ascmhl_from_sources,
+    write_classic_from_source,
+)
+from mhl_suite.refactor_report import (
     ResolvedRoot,
     TransferReport,
     group_jobs,
@@ -86,7 +96,16 @@ from mhl_suite.refactor import (
 from mhl_suite.rename import rename as rename_item
 from mhl_suite.report import ManifestResult, open_report, render_report
 from mhl_suite.update_checker import run_with_update_check
-from mhl_suite.verify import VERIFY_ALL, OnLine, render_verify_lines
+from mhl_suite.verify import (
+    VERIFY_ALL,
+    OnLine,
+    VerifyReport,
+    failure_paren,
+    render_generate_lines,
+    render_verify_lines,
+    status_line,
+    verify_exit_code,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -990,6 +1009,89 @@ def refactor_classic(
     run_refactor(report_paths, verbose, write, root=root, records_directories=False, patterns=patterns)
 
 
+def report_resolved_sources(resolved: ResolvedSources, verbose: bool) -> int:
+    """
+    Show the disk check of an MHL refactor: skipped paths as verbose [SKIP]
+    lines (stdout), absent files and size differences as [ERROR] lines (stderr).
+    Returns the exit code that stops the refactor, or 0.
+    """
+    if verbose:
+        for rel, reason in resolved.skipped:
+            print(to_terminal_sep(f"[SKIP] {rel} ({reason})"))
+        sys.stdout.flush()  # the findings below go to stderr: keep them after these in a merged log
+    for rel in resolved.missing:
+        _stderr_line(f"[ERROR] missing file: {rel}")
+    for entry in resolved.size_mismatches:
+        _stderr_line(f"{status_line(entry)}  ({failure_paren(entry)})")
+    return int(resolved.code)
+
+
+def refactor_ascmhl_from_mhls(paths: "list[str]", verbose: bool, root: "str | None") -> None:
+    """
+    Initiate an ASC MHL history from classic MHLs and standalone ASC MHL
+    manifests of one directory, one generation each, oldest first. A later
+    generation's digest that differs from an earlier one's is recorded `failed`
+    and reported as a hash mismatch.
+    """
+    try:
+        root, sources = load_asc_sources(paths, root)
+    except MhlError as e:
+        sys.exit(fail(e))
+    warned: set[str] = set()
+    for source in sources:
+        for tag, why in source.unsupported:
+            if tag not in warned:
+                warned.add(tag)
+                _stderr_line(f"[WARNING] {tag} digests cannot be recorded in an ASC MHL ({why}); ignored")
+    resolved = resolve_sources(sources, root)
+    if code := report_resolved_sources(resolved, verbose):
+        sys.exit(code)
+    try:
+        manifests, entries = write_ascmhl_from_sources(sources, resolved, on_line=line_sink(verbose))
+    except MhlError as e:
+        sys.exit(fail(e))
+    report = VerifyReport(entries=entries)
+    for line in render_generate_lines(report, verbose, streamed=verbose):
+        _stderr_line(line)
+    if verbose:
+        for manifest in manifests:
+            print(f"Created new generation: {manifest}")
+    sys.exit(int(verify_exit_code(entries)))
+
+
+def refactor_classic_from_mhls(
+    paths: "list[str]", verbose: bool, output_dir: "str | None", root: "str | None", patterns: tuple[str, ...] = ()
+) -> None:
+    """
+    Write a classic MHL from each ASC MHL history or standalone ASC MHL
+    manifest. A failed source does not stop the others; the exit code is the
+    first non-zero one.
+    """
+    codes = [_refactor_classic_source(path, verbose, output_dir, root, patterns) for path in dict.fromkeys(paths)]
+    sys.exit(next((code for code in codes if code), 0))
+
+
+def _refactor_classic_source(
+    path: str, verbose: bool, output_dir: "str | None", root: "str | None", patterns: tuple[str, ...]
+) -> int:
+    try:
+        root, source = load_classic_source(path, root)
+    except MhlError as e:
+        return fail(e)
+    for rel in source.unusable:
+        _stderr_line(f"[WARNING] no usable hash entry: {rel} (not recorded)")
+    resolved = resolve_sources([source], root, exclude_patterns=patterns, fill_from_disk=True)
+    if code := report_resolved_sources(resolved, verbose):
+        return code
+    try:
+        write_classic_from_source(
+            source, resolved, output_dir=output_dir, on_line=line_sink(verbose), on_warning=_stderr_line
+        )
+    except MhlError as e:
+        return fail(e)
+    return 0
+
+
 # -----------------------------------------------------------------------------
 # rename
 # -----------------------------------------------------------------------------
@@ -1208,24 +1310,37 @@ def _add_parsers(
     flatten_p.set_defaults(func=lambda a: flatten(a.path, a.destination, a.verbose))
 
     refactor_p = subparsers.add_parser(
-        "refactor", help="refactor transfer reports into ASC MHL histories or classic MHLs", parents=[global_opts]
+        "refactor",
+        help="refactor transfer reports or MHLs into ASC MHL histories or classic MHLs",
+        parents=[global_opts],
     )
     dialects = refactor_p.add_subparsers(dest="dialect", required=True, parser_class=_parser)
-    for dialect, help_text in (
-        ("asc", "initiate an ASC MHL history from each job's report"),
-        ("classic", "write a classic MHL from each job's report"),
+    for dialect, help_text, source_help in (
+        (
+            "asc",
+            "initiate an ASC MHL history from each job's report, or from classic MHLs and standalone manifests",
+            "transfer reports, or classic MHLs and standalone ASC MHL manifests of one directory "
+            "(one generation each, oldest first)",
+        ),
+        (
+            "classic",
+            "write a classic MHL from each job's report, or from each ASC MHL history or standalone manifest",
+            "transfer reports, or ASC MHL histories (directory, ascmhl folder or generation file) "
+            "and standalone ASC MHL manifests",
+        ),
     ):
         dialect_p = dialects.add_parser(dialect, help=help_text, parents=[global_opts])
         dialect_p.add_argument(
-            "report",
+            "source",
             nargs="+",
-            help="transfer reports; a ShotPut Pro job's .txt and .csv (same folder, same name) are read together",
+            help=f"{source_help}; a ShotPut Pro job's .txt and .csv (same folder, same name) are read together",
         )
         dialect_p.add_argument(
             "--root",
             default=None,
             metavar="DIR",
-            help="the directory the report describes (default: the folder beside the report named as its destination)",
+            help="the directory the source describes (default: for a report, the folder beside it named as its "
+            "destination; for a classic MHL, its folder)",
         )
         if dialect == "classic":
             dialect_p.add_argument(
@@ -1325,13 +1440,29 @@ def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
 
 
 def _refactor_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
-    if a.root is not None and len(group_jobs(a.report)) > 1:
+    patterns = gather_exclude_patterns(a.exclude, a.exclude_from) if a.dialect == "classic" else ()
+    try:
+        kinds = [source_kind(source).kind for source in a.source]
+    except MhlError as e:
+        sys.exit(fail(e))
+    if any(kind != REPORT for kind in kinds):
+        if REPORT in kinds:
+            parser.error("pass transfer reports or MHLs, not both")
+        if a.root is not None and not os.path.isdir(a.root):
+            sys.exit(fail(f"--root '{a.root}' is not a directory"))
+        if a.dialect == "asc":
+            refactor_ascmhl_from_mhls(a.source, a.verbose, a.root)
+        else:
+            if a.root is not None and len(dict.fromkeys(a.source)) > 1:
+                parser.error("--root names the directory of one standalone ASC MHL manifest; pass that one only")
+            refactor_classic_from_mhls(a.source, a.verbose, a.output_dir, a.root, patterns)
+        return
+    if a.root is not None and len(group_jobs(a.source)) > 1:
         parser.error("--root names the directory of one job; pass that job's report(s) only")
     if a.dialect == "asc":
-        refactor_ascmhl(a.report, a.verbose, a.root)
+        refactor_ascmhl(a.source, a.verbose, a.root)
     else:
-        patterns = gather_exclude_patterns(a.exclude, a.exclude_from)
-        refactor_classic(a.report, a.verbose, a.output_dir, a.root, patterns)
+        refactor_classic(a.source, a.verbose, a.output_dir, a.root, patterns)
 
 
 def _main() -> None:
