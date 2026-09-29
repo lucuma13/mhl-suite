@@ -65,7 +65,7 @@ class TestDiff:
 
         monkeypatch.setattr(hashing, "get_hashes", _manifests_only)
         report = diff_ascmhl(root)
-        assert report.code == 21  # unknown files win over missing
+        assert report.code == 10
         assert statuses(report) == {"new.txt": Status.NEW, "Clips/b.mov": Status.MISSING}
 
     def test_missing_only_is_exit_10(self, tmp_path):
@@ -89,7 +89,7 @@ class TestDiff:
         (root / "Clips" / "b.mov").unlink()
         (root / "extra.txt").write_bytes(b"e")
         report = diff_ascmhl(root, manifest=packinglist)
-        assert report.code == 21
+        assert report.code == 10
         assert statuses(report) == {"extra.txt": Status.NEW, "Clips/b.mov": Status.MISSING}
 
     @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")

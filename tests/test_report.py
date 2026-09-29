@@ -261,8 +261,9 @@ class TestRenderReportDetails:
 
     def test_per_manifest_sub_summary_line(self):
         """
-        Each manifest header is followed by its own verdict line; unknown files
-        is a warning and does not flip the manifest to FAILED.
+        Each manifest header is followed by its own verdict line; an unknown
+        file is a warning: it downgrades the verdict but flips neither the
+        manifest nor the run (exit 21) to FAILED.
         """
         mr = report.ManifestResult(
             manifest_path=Path("m.mhl"),
@@ -272,9 +273,10 @@ class TestRenderReportDetails:
                 VerifyEntry(path="extra.mxf", status=Status.NEW),
             ],
         )
-        details = self._render([mr], exit_status=0).split("Manifest\n", 1)[1]
+        summary, details = self._render([mr], exit_status=21).split("Manifest\n", 1)
+        assert "⚠️ VERIFIED WITH WARNINGS | 1 manifest | 2 files | 1 verified | 1 new or unknown" in summary
         assert "📄 m.mhl" in details
-        assert "✅ VERIFIED | 2 files | 1 verified | 1 new or unknown" in details
+        assert "⚠️ VERIFIED WITH WARNINGS | 2 files | 1 verified | 1 new or unknown" in details
 
 
 class TestFormatFileResult:

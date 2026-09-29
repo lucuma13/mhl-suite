@@ -248,16 +248,17 @@ _LOGGERS = {"success": log_success, "warning": log_warning}  # anything else is 
 def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> None:
     """
     Render one orchestrator StatusLine to the terminal. The lines under it go by
-    their own kind, not by the manifest's outcome: findings to stderr - red when
-    the manifest failed, plain for a passing one's notice - and progress
-    ([SKIP], [OK]) to stdout, plain.
+    their own kind, not by the manifest's outcome: findings to stderr - in the
+    status line's colour when the manifest did not pass, plain for a passing
+    one's notice - and progress ([SKIP], [OK]) to stdout, plain.
     """
     template, severity = sl.table[sl.code]
     _LOGGERS.get(severity, log_error)(template.format(target=sl.label), console=console)
+    colour = "" if not sl.code else ORANGE if severity == "warning" else RED
     for finding, run in groupby(sl.lines, key=attrgetter("finding")):
         text = to_terminal_sep("\n".join(line.text for line in run))
         if finding:
-            _log(text, colour=RED if sl.code else "", stream=sys.stderr, console=console)
+            _log(text, colour=colour, stream=sys.stderr, console=console)
         else:
             _log(text, colour="", stream=sys.stdout, console=console)
 
@@ -423,8 +424,8 @@ def history_path(verb: str) -> "Callable[[str], str]":
     carrying an ASC MHL history - given directly, or by any of its generation
     files. A directory is left to the engine, except that flatten refuses one
     holding classic MHLs and no history; a classic manifest is refused by name.
-    generate takes a directory, so a file that is no manifest is reported as
-    not one.
+    generate takes a directory, so a file that is no manifest is reported as not
+    one.
     """
     only_asc = f"{verb} works on ASC MHL histories only"
 
@@ -676,7 +677,8 @@ def _run(
     exit_status: 0 if every MHL verified, otherwise the first non-zero code
     encountered in walk order. The first-non-zero rule gives automation a
     stable, non-zero signal on any failure without attempting to rank severity
-    across independent manifests.
+    across independent manifests. The one exception is unknown files (21), a
+    warning rather than a failure.
 
     manifest_results: collected per-manifest outcomes used to render the
     structured report when --report is active. Always populated regardless of
@@ -732,11 +734,20 @@ def _run(
             bar.reach(done)
             if mr is not None:
                 manifest_results.append(mr)
-            if exit_status == 0:
-                exit_status = code
+            exit_status = _pass_code(exit_status, code)
 
     _log_summary(exit_status, manifest_results)
     return exit_status, manifest_results, True
+
+
+def _pass_code(exit_status: int, code: int) -> int:
+    """
+    A pass's exit code after one more item: the first non-zero code, except
+    that unknown files (21) are a warning and a later failure replaces them.
+    """
+    if exit_status == 0 or (exit_status == ExitCode.NEW_FILES and code not in (0, ExitCode.NEW_FILES)):
+        return code
+    return exit_status
 
 
 def _log_summary(exit_status: int, manifest_results: "list[ManifestResult]") -> None:
@@ -752,6 +763,8 @@ def _log_summary(exit_status: int, manifest_results: "list[ManifestResult]") -> 
         log_success(
             f"{emoji} All MHL manifests have been successfully verified{suffix}",
         )
+    elif exit_status == ExitCode.NEW_FILES:
+        log_warning("⚠️ All MHL manifests have been verified, but unknown files were found. See details above.")
     else:
         log_error(
             "❌ Verification failed for some of the MHL files. See details above.",
@@ -811,9 +824,9 @@ def verify(
 # -----------------------------------------------------------------------------
 
 
-# The codes of a diff that ran and found something; any other non-zero code
-# means the item could not be diffed.
-_DIFF_FINDING_CODES = (ExitCode.MISSING, ExitCode.SIZE_MISMATCH, ExitCode.NEW_FILES)
+# The codes of a diff that ran and found a difference; unknown files (21) only
+# warn, and any other non-zero code means the item could not be diffed.
+_DIFF_FINDING_CODES = (ExitCode.MISSING, ExitCode.SIZE_MISMATCH)
 
 
 def diff(
@@ -823,8 +836,9 @@ def diff(
     Diff the MHLs at `src` - verify's discovery rule, or `src` against a
     standalone `manifest` - each alone: unknown, missing and size-differing
     files. `patterns` exclude paths from a classic manifest's unknown files, as
-    a `seal -e` left them out. Exits with the first non-zero code; the closing
-    line tells found differences from items that could not be diffed at all.
+    a `seal -e` left them out. Exits with the first non-zero code (unknown
+    files, a warning, yield to a later failure); the closing line tells found
+    differences from items that could not be diffed at all.
     """
     items = _pass_items(src, recursive, manifest)
     if not items:
@@ -835,11 +849,13 @@ def diff(
     differences = undiffable = False
     for item in items:
         code = diff_item(item, verbose, emit=_render_status, exclude_patterns=patterns)
-        exit_status = exit_status or code
+        exit_status = _pass_code(exit_status, code)
         differences = differences or code in _DIFF_FINDING_CODES
-        undiffable = undiffable or code not in (ExitCode.OK, *_DIFF_FINDING_CODES)
+        undiffable = undiffable or code not in (ExitCode.OK, ExitCode.NEW_FILES, *_DIFF_FINDING_CODES)
     if exit_status == 0:
         log_success("✨️ No differences found.")
+    elif exit_status == ExitCode.NEW_FILES:
+        log_warning("⚠️ No differences found, but unknown files were found. See details above.")
     elif undiffable and differences:
         log_error("❌ Differences found, and some MHL files could not be diffed. See details above.")
     elif undiffable:

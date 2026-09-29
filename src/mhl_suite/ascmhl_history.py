@@ -60,7 +60,6 @@ from mhl_suite.verify import (
     VerifyReport,
     unscannable_directory_entry,
     unusable_hash_entry,
-    verify_exit_code,
 )
 from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
@@ -728,18 +727,19 @@ def _completeness_entries(
 
 def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
-    The ASC MHL verification exit code for a set of per-file entries - a fixed
-    precedence, pinned for tool interop: hash mismatch / per-file failure 11
-    beats unknown-files 21, which beats nothing-verifiable-found 20 (no record
-    reached the hash comparison), which beats missing-files 10.
+    The ASC MHL verification exit code for a set of per-file entries:
+    nothing-verifiable 20 beats missing files 10, which beats a hash mismatch
+    11, which beats unknown files 21 (a warning).
     """
+    if all(e.status == Status.MISSING for e in entries if e.status != Status.NEW):
+        return ExitCode.SINGLE_FILE_NOT_FOUND
+    if any(e.status == Status.MISSING for e in entries):
+        return ExitCode.MISSING
     if any(e.failed for e in entries):
         return ExitCode.HASH_MISMATCH
     if any(e.status == Status.NEW for e in entries):
         return ExitCode.NEW_FILES
-    if not any(e.hashes for e in entries):
-        return ExitCode.SINGLE_FILE_NOT_FOUND
-    return verify_exit_code(entries)
+    return ExitCode.OK
 
 
 def verify_ascmhl(

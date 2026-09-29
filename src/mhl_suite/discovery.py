@@ -479,10 +479,7 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC MHL verification failed: {target}", "error"),
-    ExitCode.NEW_FILES: (
-        "⚠️ ASC MHL: unknown files found in {target} that are not recorded in history.",
-        "error",
-    ),
+    ExitCode.NEW_FILES: ("⚠️ ASC MHL verified, with unknown files: {target}", "warning"),
     ExitCode.NO_HISTORY: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.MODIFIED_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NO_CHAIN: ("❌ ASC MHL verification failed: {target}", "error"),
@@ -508,7 +505,7 @@ _DIFF_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 Cannot diff: {target}", "warning"),
     ExitCode.MISSING: ("❌ Differences found: {target}", "error"),
     ExitCode.SIZE_MISMATCH: ("❌ Differences found: {target}", "error"),
-    ExitCode.NEW_FILES: ("❌ Differences found: {target}", "error"),
+    ExitCode.NEW_FILES: ("⚠️ No differences, with unknown files: {target}", "warning"),
     ExitCode.NO_HISTORY: ("❌ Diff failed: {target}", "error"),
     ExitCode.MODIFIED_MANIFEST: ("❌ Diff failed: {target}", "error"),
     ExitCode.NO_CHAIN: ("❌ Diff failed: {target}", "error"),
@@ -533,7 +530,7 @@ _STANDALONE_ASC_DIFF_HINT = "Use: mhl diff <file> --root <root_directory>"
 
 def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[int, tuple[str, str]]") -> ManifestResult:
     """Fold one item's VerifyReport into the report model (entries carried as-is - same type)."""
-    if report.code == 0:
+    if report.code in (ExitCode.OK, ExitCode.NEW_FILES):  # unknown files only warn
         mstatus = "ok"
     elif report.entries:
         mstatus = "failed"

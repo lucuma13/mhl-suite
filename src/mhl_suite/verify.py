@@ -23,13 +23,13 @@ verify-specific):
     the terminal cannot drift. Line order (render_verify_lines): manifest- level
     notices first, then [SKIP] and [OK] lines (verbose only, entry order), then
     all missing files, then every other failure; verbose adds each failure's
-    indented detail continuation. A requested format that no file of the
-    manifest stores gets one line for all of them rather than one per file. An
-    engine that streams (seal, generate) sends each file's progress_line to an
-    OnLine sink as it happens and renders the rest - notices, missing files,
-    failures - at the end. render_verify_tagged gives the same lines tagged
-    finding or progress (RenderedLine), for the CLI to route to stderr and
-    stdout.
+    indented detail continuation. Unknown files come last, as a warning. A
+    requested format that no file of the manifest stores gets one line for all
+    of them rather than one per file. An engine that streams (seal, generate)
+    sends each file's progress_line to an OnLine sink as it happens and renders
+    the rest - notices, missing files, failures - at the end.
+    render_verify_tagged gives the same lines tagged finding or progress
+    (RenderedLine), for the CLI to route to stderr and stdout.
 
 Never prints, never exits; per-file read failures become ERROR entries rather
 than tearing down the run, and nothing here maps to "malformed XML" - parse
@@ -191,15 +191,17 @@ def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -
 
 def diff_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
-    The diff exit code, both dialects: a size mismatch or per-file failure (13)
-    beats unknown files (21), which beat missing files (10), else 0 - the same
-    order ASC MHL verify gives hash failures, unknown and missing files.
+    The diff exit code, both dialects: missing files (10) beat a size mismatch
+    or per-file failure (13), which beats unknown files (21), else 0 - verify's
+    order, where unknown files rank last as a warning.
     """
+    if any(e.status == Status.MISSING for e in entries):
+        return ExitCode.MISSING
     if any(e.failed for e in entries):
         return ExitCode.SIZE_MISMATCH
     if any(e.status == Status.NEW for e in entries):
         return ExitCode.NEW_FILES
-    return verify_exit_code(entries)
+    return ExitCode.OK
 
 
 # -----------------------------------------------------------------------------
@@ -687,7 +689,7 @@ def render_verify_lines(report: VerifyReport, verbose: bool) -> list[str]:
 
 def render_verify_tagged(report: VerifyReport, verbose: bool) -> list[RenderedLine]:
     """The lines of render_verify_lines, in the same order, each tagged finding or progress."""
-    return _render_lines(report, verbose, new_files_recorded=False)
+    return _render_lines(report, verbose, new_files_recorded=False, unknown_warns=True)
 
 
 def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool = False) -> list[str]:
@@ -700,8 +702,27 @@ def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool
     return [line.text for line in _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)]
 
 
+def _unknown_file_lines(report: VerifyReport, verbose: bool) -> list[str]:
+    """
+    Verify's warning for unknown files: under verbose one line per file,
+    otherwise one count line pointing at -v.
+    """
+    unknown = [e for e in report.entries if e.status == Status.NEW]
+    if verbose:
+        return [f"[WARNING] {failure_label(e)}: {e.path}" for e in unknown]
+    if not unknown:
+        return []
+    noun = "file" if len(unknown) == 1 else "files"
+    return [f"[WARNING] {len(unknown)} unknown {noun} (list with -v)"]
+
+
 def _render_lines(
-    report: VerifyReport, verbose: bool, *, new_files_recorded: bool, streamed: bool = False
+    report: VerifyReport,
+    verbose: bool,
+    *,
+    new_files_recorded: bool,
+    streamed: bool = False,
+    unknown_warns: bool = False,
 ) -> list[RenderedLine]:
     out = [RenderedLine(notice, finding=True) for notice in report.notices]
     if verbose and not streamed:
@@ -711,7 +732,9 @@ def _render_lines(
             progress.extend(_new_file_line(e) for e in report.entries if e.status == Status.NEW)
         out.extend(RenderedLine(line, finding=False) for line in progress)
     findings = [status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING]
-    failures = (Status.MISMATCH, Status.ERROR) if new_files_recorded else (Status.MISMATCH, Status.ERROR, Status.NEW)
+    failures = (Status.MISMATCH, Status.ERROR)
+    if not (new_files_recorded or unknown_warns):
+        failures = (*failures, Status.NEW)
     collapsed = _unstored_everywhere(report)
     collapsed_shown = False
     for e in report.entries:
@@ -725,6 +748,8 @@ def _render_lines(
         findings.append(status_line(e, report.size_only_mode))
         if verbose:
             findings.extend(detail_lines(e))
+    if unknown_warns:
+        findings.extend(_unknown_file_lines(report, verbose))
     out.extend(RenderedLine(line, finding=True) for line in findings)
     return out
 

@@ -497,8 +497,8 @@ class TestRefactorClassic:
         assert (tree.findtext(".//log") or "").endswith("; excluded: /b.txt")
         assert mhl(["xsd", manifest])[0] == 0
         assert mhl(["verify", manifest])[0] == 0
-        rc, _, err = mhl(["diff", manifest])
-        assert (rc, "[ERROR] unknown file: b.txt" in err) == (21, True)
+        rc, _, err = mhl(["diff", "-v", manifest])
+        assert (rc, "[WARNING] unknown file: b.txt" in err) == (21, True)
         assert mhl(["diff", *flags, manifest])[0] == 0
 
     def test_excluded_rows_are_neither_recorded_nor_missing(self, mhl, tmp_path):

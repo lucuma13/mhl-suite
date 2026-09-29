@@ -288,20 +288,42 @@ class TestVerifyTree:
 
     def test_presence_findings_keep_their_codes_and_write_nothing(self, mhl, tmp_path):
         """
-        An unknown file (spec 5.6.3) is 21 and a missing one 10 - verify
-        findings, never recorded: the history keeps its one generation.
+        An unknown file (spec 5.6.3) is 21, a warning counted by default and
+        listed under -v; a missing one is 10 and outranks it. Findings, never
+        recorded: the history keeps its one generation.
         """
         root = generated_tree(mhl, tmp_path, {"a.txt": b"x", "b.txt": b"y"})
         (root / "c.txt").write_bytes(b"z")
         rc, _, err = mhl(["verify", root])
         assert rc == 21
-        assert "unknown file: c.txt" in err
-        (root / "c.txt").unlink()
+        assert f"⚠️ ASC MHL verified, with unknown files: {root}" in err
+        assert "[WARNING] 1 unknown file (list with -v)" in err
+        assert "c.txt" not in err
+        assert "unknown files were found" in err
+        assert "Verification failed" not in err
+        rc, _, err = mhl(["verify", "-v", root])
+        assert (rc, "[WARNING] unknown file: c.txt" in err) == (21, True)
         (root / "b.txt").unlink()
         rc, _, err = mhl(["verify", root])
         assert rc == 10
         assert "missing file: b.txt" in err
         assert generation_count(root) == 1
+
+    def test_unknown_files_never_mask_a_later_failure(self, mhl, tmp_path):
+        """
+        A walk exits on its first non-zero code, but unknown files (21) are a
+        warning: a failure in a later history replaces it.
+        """
+        day = tmp_path / "day"
+        make_tree(day, {"A001/a.mov": b"aa", "B001/b.mov": b"bb"})
+        for roll in ("A001", "B001"):
+            assert mhl(["generate", day / roll])[0] == 0
+        (day / "A001/extra.mov").write_bytes(b"e")
+        (day / "B001/b.mov").write_bytes(b"cc")
+        rc, _, err = mhl(["verify", "-r", day])
+        assert rc == 11
+        assert err.index("ASC MHL verified, with unknown files") < err.index("[ERROR] hash mismatch: b.mov")
+        assert "Verification failed for some of the MHL files" in err
 
     def test_unchained_generation_is_exit_34(self, mhl, tmp_path):
         """
@@ -1591,10 +1613,10 @@ class TestAscMhlVerifyIsReadOnly:
         (pkg / "extra.mov").write_bytes(b"new")
         emitted = []
         rc, _mr = discovery.verify_item(self._item(pkg), verbose=False, emit=emitted.append)
-        assert rc == 21  # an unknown file is a verify finding, not a recording
-        assert [line for line in emitted[0].lines if "extra.mov" in line.text] == [
-            RenderedLine("[ERROR] unknown file: extra.mov", finding=True)
-        ]
+        assert rc == 21  # an unknown file is a verify warning, not a recording
+        assert emitted[0].lines == [RenderedLine("[WARNING] 1 unknown file (list with -v)", finding=True)]
+        assert _mr is not None
+        assert _mr.manifest_status == "ok"
         assert self._snapshot(pkg) == before
 
     def test_nested_history_folds_into_one_read_only_item(self, tmp_path):

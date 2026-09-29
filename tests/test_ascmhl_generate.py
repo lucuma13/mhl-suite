@@ -162,7 +162,7 @@ class TestSealInitiate:
         result = generate(root)
 
         assert result.generate_code == 0
-        assert result.report.code == 21  # verify semantics: everything is new
+        assert result.report.code == 20  # verify semantics: nothing was recorded to find
         assert set(generate_statuses(result).values()) == {Status.NEW}
         manifest = manifest_of(result, root)
         assert re.fullmatch(r"0001_card_\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", manifest.name)

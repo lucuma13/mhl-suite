@@ -224,12 +224,25 @@ class TestVerifyPackage:
     def test_all_files_missing_is_single_file_not_found_exit_20(self, package):
         """
         When every recorded file is gone there is nothing to hash, so the result
-        is 'no file found at all' (20), which trumps the per-file missing code.
+        is 'no file found at all' (20), which trumps the per-file missing code
+        and any unknown file.
         """
         for f in (package / "top.txt", package / "A/a1.txt", package / "A/a2.txt"):
             f.unlink()
+        (package / "A/new.txt").write_bytes(b"surprise\n")
         report = verify.verify_ascmhl(package)
         assert report.code == 20
+
+    def test_missing_beats_mismatch(self, package):
+        """
+        Precedence 20 > 10 > 11 > 21: a missing file outranks a mismatch and an
+        unknown file.
+        """
+        (package / "top.txt").unlink()
+        (package / "A/a1.txt").write_bytes(b"CORRUPT")
+        (package / "A/new.txt").write_bytes(b"surprise\n")
+        report = verify.verify_ascmhl(package)
+        assert report.code == 10
 
     def test_relative_root_is_resolved_against_cwd(self, package, monkeypatch):
         """

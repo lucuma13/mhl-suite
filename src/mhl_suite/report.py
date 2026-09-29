@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import TextIO
 
 from mhl_suite import __version__
+from mhl_suite._exit_codes import ExitCode
 from mhl_suite.osutils import current_username, filename_timestamp, friendly_hostname, sync_to_disk
 from mhl_suite.verify import ErrorKind, Status, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
-#   * "ok"        - all files verified
+#   * "ok"        - all files verified (unknown files only warn)
 #   * "failed"    - one or more per-file failures
 #   * "error"     - manifest-level failure (malformed XML, etc.)
 
@@ -112,12 +113,14 @@ def _summary_line(
     existence-only <null> entries - the verdict names which kinds were used and,
     when warn_weak is set, is downgraded to ⚠️ VERIFIED WITH WARNINGS. The two
     kinds are labelled distinctly: an existence-only entry checked neither hash
-    nor size, so it must not read as a SIZE-ONLY check."""
+    nor size, so it must not read as a SIZE-ONLY check. Unknown files (spec
+    5.6.3) do not fail a run but always downgrade the verdict to a warning.
+    """
     n_weak = counts.n_size_only + counts.n_existence_only
     if not passed:
         verdict = "❌ FAILED"
     elif n_weak:
-        head = "⚠️ VERIFIED WITH WARNINGS" if warn_weak else "✅ VERIFIED"
+        head = "⚠️ VERIFIED WITH WARNINGS" if warn_weak or counts.n_new else "✅ VERIFIED"
         kinds = []
         if counts.n_size_only:
             kinds.append("SIZE-ONLY")
@@ -126,7 +129,7 @@ def _summary_line(
         prefix = "SOME " if n_weak != counts.n_ok else ""
         verdict = f"{head} ({prefix}{' AND '.join(kinds)} CHECKS)"
     else:
-        verdict = "✅ VERIFIED"
+        verdict = "⚠️ VERIFIED WITH WARNINGS" if counts.n_new else "✅ VERIFIED"
     parts = [verdict]
     if n_manifests is not None:
         parts.append(f"{n_manifests} {'manifest' if n_manifests == 1 else 'manifests'}")
@@ -183,7 +186,8 @@ def render_report(
     # -- Summary --------------------------------------------------------------
     line("Summary")
     line(_SEP_LIGHT)
-    line(_summary_line(totals, passed=exit_status == 0, warn_weak=True, n_manifests=n_manifests))
+    passed = exit_status in (ExitCode.OK, ExitCode.NEW_FILES)  # unknown files only warn
+    line(_summary_line(totals, passed=passed, warn_weak=True, n_manifests=n_manifests))
     line()
 
     # -- Issues ---------------------------------------------------------------

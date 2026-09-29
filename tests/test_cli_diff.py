@@ -32,12 +32,21 @@ def sealed_roll(mhl, root, spec):
 
 class TestDiff:
     def test_diff_reports_unknown_files_without_writing(self, mhl, tmp_path):
+        """
+        An unknown file is 21, a warning as in verify: counted by default,
+        listed under -v.
+        """
         root = generated_tree(mhl, tmp_path, {"a.txt": b"x"})
         (root / "new.txt").write_bytes(b"n")
         rc, _, err = mhl(["diff", root])
         assert rc == 21
-        assert "[ERROR] unknown file: new.txt" in err
-        assert f"❌ Differences found: {root}" in err
+        assert f"⚠️ No differences, with unknown files: {root}" in err
+        assert "[WARNING] 1 unknown file (list with -v)" in err
+        assert "new.txt" not in err
+        assert "⚠️ No differences found, but unknown files were found. See details above." in err
+        assert "❌" not in err
+        rc, _, err = mhl(["diff", "-v", root])
+        assert (rc, "[WARNING] unknown file: new.txt" in err) == (21, True)
         assert generation_count(root) == 1
 
     def test_diff_reports_missing_files(self, mhl, tmp_path):
@@ -72,7 +81,7 @@ class TestDiff:
         (root / "new.txt").write_bytes(b"n")
         for member in (next((root / "ascmhl").glob("*.mhl")), root / "ascmhl" / "ascmhl_chain.xml"):
             rc, _, err = mhl(["diff", member])
-            assert (rc, f"❌ Differences found: {root}" in err) == (21, True), member
+            assert (rc, f"⚠️ No differences, with unknown files: {root}" in err) == (21, True), member
         assert generation_count(root) == 1
 
     def test_standalone_manifest_diffs_against_the_named_root(self, mhl, tmp_path):
@@ -102,9 +111,9 @@ class TestDiff:
     def test_exclude_patterns_leave_a_history_to_its_recorded_ignores(self, mhl, tmp_path):
         root = generated_tree(mhl, tmp_path, {"a.txt": b"x"})
         (root / "new.txt").write_bytes(b"n")
-        rc, _, err = mhl(["diff", "-e", "new.txt", root])
+        rc, _, err = mhl(["diff", "-v", "-e", "new.txt", root])
         assert rc == 21
-        assert "[ERROR] unknown file: new.txt" in err
+        assert "[WARNING] unknown file: new.txt" in err
         notice = "[NOTICE] exclude patterns apply to classic MHLs only; ASC MHLs use their recorded ignore patterns"
         assert err.count(notice) == 1
 
@@ -116,14 +125,14 @@ class TestDiffClassic:
         assert (rc, err) == (0, "")
         assert f"✅ No differences: {manifest.name}" in out
 
-    def test_unknown_and_missing_files(self, mhl, tmp_path):
+    def test_missing_outranks_unknown(self, mhl, tmp_path):
         root = tmp_path / "roll"
         manifest = sealed_roll(mhl, root, {"a.mov": b"a", "b.mov": b"b"})
         (root / "b.mov").unlink()
         (root / "c.mov").write_bytes(b"c")
-        rc, _, err = mhl(["diff", manifest])
-        assert rc == 21
-        assert "[ERROR] unknown file: c.mov" in err
+        rc, _, err = mhl(["diff", "-v", manifest])
+        assert rc == 10
+        assert "[WARNING] unknown file: c.mov" in err
         assert "[ERROR] missing file: b.mov" in err
 
     def test_size_mismatch_outranks_unknown(self, mhl, tmp_path):
@@ -140,8 +149,8 @@ class TestDiffClassic:
         older = sealed_roll(mhl, root, {"a.mov": b"a"})
         newer = root / "later.mhl"
         newer.write_bytes(older.read_bytes())
-        rc, _, err = mhl(["diff", older])
-        assert (rc, "[ERROR] unknown file: later.mhl" in err) == (21, True)
+        rc, _, err = mhl(["diff", "-v", older])
+        assert (rc, "[WARNING] unknown file: later.mhl" in err) == (21, True)
 
     def test_a_directory_diffs_each_manifest_alone(self, mhl, tmp_path):
         root = tmp_path / "roll"
@@ -161,9 +170,10 @@ class TestDiffClassic:
         spec.write_text("notes.txt\n")
         assert mhl(["seal", root, "-e", "Proxy/", "--exclude-from", spec])[0] == 0
         manifest = next(root.glob("*.mhl"))
-        rc, _, err = mhl(["diff", manifest])
+        rc, _, err = mhl(["diff", "-v", manifest])
         assert rc == 21
-        assert ("[ERROR] unknown file: Proxy/a.mp4" in err, "[ERROR] unknown file: notes.txt" in err) == (True, True)
+        assert "[WARNING] unknown file: Proxy/a.mp4" in err
+        assert "[WARNING] unknown file: notes.txt" in err
         rc, out, err = mhl(["diff", "-v", "-e", "Proxy/", "--exclude-from", spec, manifest])
         assert (rc, err) == (0, "")
         assert "[SKIP] Proxy (excluded)" in out
@@ -200,14 +210,14 @@ class TestDiffDiscovery:
 
     def test_recursive_diffs_every_mhl_below(self, mhl, tree):
         (tree / "pkg" / "new.mov").write_bytes(b"n")
-        rc, out, err = mhl(["diff", "-r", tree])
+        rc, out, err = mhl(["diff", "-v", "-r", tree])
         assert rc == 21
         assert "✅ No differences:" in out
-        assert "[ERROR] unknown file: new.mov" in err
+        assert "[WARNING] unknown file: new.mov" in err
 
     def test_closing_line_tells_differences_from_undiffable_items(self, mhl, tree):
-        (tree / "pkg" / "new.mov").write_bytes(b"n")
         assert mhl(["flatten", tree / "pkg", tree / "flat"])[0] == 0
+        (tree / "pkg" / "b.mov").unlink()
         rc, _, err = mhl(["diff", "-r", tree])
         assert rc == 1  # the standalone manifest sorts first
         assert "❌ Differences found, and some MHL files could not be diffed. See details above." in err

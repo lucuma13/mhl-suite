@@ -97,10 +97,10 @@ def diff_ascmhl(
     Diff (spec 5.6.3) the media directory rooted at `root_path` against its
     History - or, with `manifest`, against that standalone ASC MHL Manifest:
     unknown files (on disk, neither recorded nor ignored), missing files
-    (recorded, absent) and recorded sizes that differ from the disk. Codes: size
-    mismatch 13 beats unknown files 21, which beats missing 10
-    (verify.diff_exit_code); history-integrity failures surface as their pinned
-    3x codes, exactly like verify_ascmhl.
+    (recorded, absent) and recorded sizes that differ from the disk. Codes:
+    missing 10 beats size mismatch 13, which beats unknown files 21;
+    history-integrity failures surface as their pinned 3x codes, exactly like
+    verify_ascmhl.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:
