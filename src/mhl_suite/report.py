@@ -91,7 +91,7 @@ def open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
     report_dir = src if src.is_dir() else src.parent
     timestamp = filename_timestamp(datetime.now(UTC))
     report_path = report_dir / f"mhl_report_{src.name}_{timestamp}.log"
-    with open(report_path, "w", encoding="utf-8") as fh:
+    with open(report_path, "w", encoding="utf-8", newline="\n") as fh:
         yield fh, report_path
         sync_to_disk(fh)
 
