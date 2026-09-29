@@ -102,6 +102,10 @@ class VerifyEntry:
 
     For Status.ERROR, `error` categorises the failure and `detail` carries the
     kind-specific text (OS error message, the missing format names, …).
+
+    `is_directory` marks an ASC MHL directory: a recorded one gone missing, an
+    unknown one, or one whose directory hashes were compared - `hashes` then
+    holds a content and a structure comparison per format.
     """
 
     path: str
@@ -113,6 +117,12 @@ class VerifyEntry:
     existence_only: bool = False
     error: "ErrorKind | None" = None
     detail: str = ""
+    is_directory: bool = False
+
+    @property
+    def display_path(self) -> str:
+        """The path as shown: a directory carries a trailing slash."""
+        return f"{self.path}/" if self.is_directory else self.path
 
     @property
     def hash_mismatch(self) -> bool:
@@ -120,12 +130,20 @@ class VerifyEntry:
         return any(not c.ok for c in self.hashes)
 
     @property
+    def warning(self) -> bool:
+        """
+        True for a directory hash mismatch: a warning - the files beneath carry
+        their own findings.
+        """
+        return self.is_directory and self.status == Status.MISMATCH
+
+    @property
     def failed(self) -> bool:
         """
-        True for the outcomes that fail a verification outright: a mismatch or a
-        per-file error.
+        True for the outcomes that fail a verification outright: a file
+        mismatch or a per-file error.
         """
-        return self.status in (Status.MISMATCH, Status.ERROR)
+        return self.status in (Status.MISMATCH, Status.ERROR) and not self.warning
 
 
 def unusable_hash_entry(path: str) -> VerifyEntry:
@@ -179,8 +197,8 @@ def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -
     """
     The exit code both dialects derive from per-file entries alike: a mismatch
     or per-file error (11, or 13 when only sizes were compared) wins over
-    missing files (10), else 0. ASC MHL's history verify layers its unknown-file
-    and nothing-verifiable codes on top of this.
+    missing files (10), else 0. ASC MHL's history verify layers its warnings and
+    nothing-verifiable code on top of this.
     """
     if any(e.failed for e in entries):
         return ExitCode.SIZE_MISMATCH if size_only else ExitCode.HASH_MISMATCH
@@ -580,11 +598,14 @@ def failure_label(entry: VerifyEntry) -> str:
     recorded), or the error kind's label. Shared with mhl_suite.report so both
     outputs name failures identically.
     """
+    noun = "directory" if entry.is_directory else "file"
     if entry.status == Status.MISSING:
-        return "missing file"
+        return f"missing {noun}"
     if entry.status == Status.NEW:
-        return "unknown file"
+        return f"unknown {noun}"
     if entry.status == Status.MISMATCH:
+        if entry.is_directory:
+            return "directory hash mismatch"
         return "hash mismatch" if entry.hash_mismatch else "size mismatch"
     # Status.ERROR
     if entry.error == ErrorKind.HASH_NOT_STORED:
@@ -612,8 +633,8 @@ def failure_paren(entry: VerifyEntry) -> str:
 
 
 def _new_file_line(entry: VerifyEntry) -> str:
-    """The line for a file found on disk that the manifest did not record."""
-    return f"[NEW] {entry.path}"
+    """The line for a file or directory found on disk that the manifest did not record."""
+    return f"[NEW] {entry.display_path}"
 
 
 def progress_line(entry: VerifyEntry) -> "str | None":
@@ -639,7 +660,7 @@ def _ok_line(entry: VerifyEntry, size_only_mode: bool) -> str:
         suffix = "" if size_only_mode else " (size-only check - no hash stored)"
         return f"[OK] {entry.path}  size: {size}{suffix}"
     shown = "  ".join(f"{c.tag}: {c.computed}" for c in entry.hashes)
-    return f"[OK] {entry.path}  {shown}"
+    return f"[OK] {entry.display_path}  {shown}"
 
 
 def status_line(entry: VerifyEntry, size_only_mode: bool = False) -> str:
@@ -649,7 +670,7 @@ def status_line(entry: VerifyEntry, size_only_mode: bool = False) -> str:
     label = failure_label(entry)
     if entry.status == Status.ERROR and entry.error == ErrorKind.IO:
         return f"[ERROR] cannot verify {entry.path}: {entry.detail}"
-    return f"[ERROR] {label}: {entry.path}"
+    return f"[{'WARNING' if entry.warning else 'ERROR'}] {label}: {entry.display_path}"
 
 
 def detail_lines(entry: VerifyEntry) -> list[str]:
@@ -696,24 +717,28 @@ def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool
     """
     Render the report of a verify-and-append run (ASC MHL generate, spec
     5.6.4/5.6.5): a Status.NEW file was recorded as `original`, so it lists as
-    "[NEW] path" (verbose only). `streamed` leaves out the [SKIP]/[OK]/[NEW]
-    lines an OnLine sink already showed as each file completed.
+    "[NEW] path" (verbose only); a new empty directory lists as "[NEW] path/".
+    `streamed` leaves out the [SKIP]/[OK]/[NEW] file lines an OnLine sink
+    already showed as each file completed.
     """
     return [line.text for line in _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)]
 
 
 def _unknown_file_lines(report: VerifyReport, verbose: bool) -> list[str]:
     """
-    Verify's warning for unknown files: under verbose one line per file,
-    otherwise one count line pointing at -v.
+    Verify's warning for unknown files, then unknown directories: under verbose
+    one line per path; otherwise one count line for the files, pointing at -v,
+    and nothing for the directories.
     """
     unknown = [e for e in report.entries if e.status == Status.NEW]
     if verbose:
-        return [f"[WARNING] {failure_label(e)}: {e.path}" for e in unknown]
-    if not unknown:
+        files = [e for e in unknown if not e.is_directory]
+        dirs = [e for e in unknown if e.is_directory]
+        return [f"[WARNING] {failure_label(e)}: {e.display_path}" for e in files + dirs]
+    n_files = sum(1 for e in unknown if not e.is_directory)
+    if not n_files:
         return []
-    noun = "file" if len(unknown) == 1 else "files"
-    return [f"[WARNING] {len(unknown)} unknown {noun} (list with -v)"]
+    return [f"[WARNING] {n_files} unknown {'file' if n_files == 1 else 'files'} (list with -v)"]
 
 
 def _render_lines(
@@ -725,12 +750,22 @@ def _render_lines(
     unknown_warns: bool = False,
 ) -> list[RenderedLine]:
     out = [RenderedLine(notice, finding=True) for notice in report.notices]
+    progress: list[str] = []
     if verbose and not streamed:
-        progress = [f"[SKIP] {path} ({reason})" for path, reason in report.skipped]
-        progress.extend(status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.OK)
-        if new_files_recorded:
-            progress.extend(_new_file_line(e) for e in report.entries if e.status == Status.NEW)
-        out.extend(RenderedLine(line, finding=False) for line in progress)
+        progress.extend(f"[SKIP] {path} ({reason})" for path, reason in report.skipped)
+    if verbose:
+        progress.extend(
+            status_line(e, report.size_only_mode)
+            for e in report.entries
+            if e.status == Status.OK and (e.is_directory or not streamed)
+        )
+    if new_files_recorded:
+        progress.extend(
+            _new_file_line(e)
+            for e in report.entries
+            if e.status == Status.NEW and (e.is_directory or (verbose and not streamed))
+        )
+    out.extend(RenderedLine(line, finding=False) for line in progress)
     findings = [status_line(e, report.size_only_mode) for e in report.entries if e.status == Status.MISSING]
     failures = (Status.MISMATCH, Status.ERROR)
     if not (new_files_recorded or unknown_warns):

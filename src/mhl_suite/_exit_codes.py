@@ -39,3 +39,7 @@ class ExitCode(IntEnum):
     # --- 4x: the manifest document itself is invalid -------------------------
     MALFORMED_XML = 40  # manifest is not well-formed / unparsable XML
     SCHEMA_NONCOMPLIANT = 41  # well-formed but fails XSD validation
+
+
+# The codes that only warn
+WARNINGS = frozenset({ExitCode.DIRECTORY_HASH_MISMATCH, ExitCode.NEW_FILES})

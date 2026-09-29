@@ -309,6 +309,27 @@ class TestVerifyTree:
         assert "missing file: b.txt" in err
         assert generation_count(root) == 1
 
+    def test_directory_hash_findings_are_warnings(self, mhl, tmp_path):
+        """
+        verify --directory-hashes: a directory whose pair moved warns and the
+        pass still verifies; an unknown directory is listed under -v only.
+        """
+        root = tmp_path / "pkg"
+        make_tree(root, {"Clips/a.mov": b"aa"})
+        assert mhl(["generate", root, "--directory-hashes"])[0] == 0
+        (root / "Loose").mkdir()
+        (root / "Clips" / "b.mov").write_bytes(b"bb")
+        rc, _, err = mhl(["verify", root, "--directory-hashes"])
+        assert rc == 12
+        assert f"⚠️ ASC MHL verified, with directory hash mismatches: {root}" in err
+        assert "[WARNING] directory hash mismatch: Clips/" in err
+        assert "[WARNING] directory hash mismatch: ./" in err
+        assert "Loose" not in err
+        assert "with warnings" in err
+        assert "Verification failed" not in err
+        rc, _, err = mhl(["verify", "-v", root, "--directory-hashes"])
+        assert (rc, "[WARNING] unknown directory: Loose/" in err) == (12, True)
+
     def test_unknown_files_never_mask_a_later_failure(self, mhl, tmp_path):
         """
         A walk exits on its first non-zero code, but unknown files (21) are a
@@ -794,13 +815,14 @@ class TestVerifyArguments:
         """
         called_with = {}
 
-        def _stub_run(src, verbose, manifest=None, selection=None, recursive=False):
+        def _stub_run(src, verbose, manifest=None, selection=None, recursive=False, directory_hashes=False):
             called_with.update(
                 src=src,
                 verbose=verbose,
                 manifest=manifest,
                 selection=selection,
                 recursive=recursive,
+                directory_hashes=directory_hashes,
             )
             return code, [], True
 
@@ -838,17 +860,18 @@ class TestVerifyArguments:
         assert called_with["src"] == tmp_path.resolve()
 
     def test_options_are_forwarded_to_run(self, mhl, monkeypatch, tmp_path):
-        """The path resolved, -v, -r and the merged -a selection reach _run."""
+        """The path resolved, -v, -r, --directory-hashes and the merged -a selection reach _run."""
         called_with = self._spy_run(monkeypatch)
         manifest = tmp_path / "manifest.mhl"
         manifest.write_text("")
-        assert mhl(["verify", "-v", "-r", "-a", "md5", "-a", "sha1", manifest])[0] == 0
+        assert mhl(["verify", "-v", "-r", "--directory-hashes", "-a", "md5", "-a", "sha1", manifest])[0] == 0
         assert called_with == {
             "src": manifest.resolve(),
             "verbose": True,
             "manifest": None,
             "selection": ["md5", "sha1"],
             "recursive": True,
+            "directory_hashes": True,
         }
 
     def test_exit_code_propagated_from_run(self, mhl, monkeypatch, tmp_path):
@@ -2108,7 +2131,7 @@ class TestVerifyPass:
         )
         verified = []
 
-        def _verify(item, verbose, selection=None, emit=None, on_bytes=None):
+        def _verify(item, verbose, selection=None, emit=None, on_bytes=None, directory_hashes=False):
             verified.append(item.path.name)
             return 0, mr
 
@@ -2254,7 +2277,7 @@ class TestSinglePassVerify:
     def test_ascmhl_history_invokes_engine_once(self, monkeypatch, tmp_path):
         calls = {"n": 0}
 
-        def _spy(root_path, *, selection=None, on_progress=None, history=None):
+        def _spy(root_path, *, selection=None, on_progress=None, history=None, directory_hashes=False):
             calls["n"] += 1
             return discovery.VerifyReport(entries=[], code=0)
 

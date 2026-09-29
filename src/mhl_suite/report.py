@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TextIO
 
 from mhl_suite import __version__
-from mhl_suite._exit_codes import ExitCode
+from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.osutils import current_username, filename_timestamp, friendly_hostname, sync_to_disk
 from mhl_suite.verify import ErrorKind, Status, VerifyEntry, failure_label, failure_paren
 
@@ -47,7 +47,11 @@ class ManifestResult:
 
     @property
     def n_mismatch(self) -> int:
-        return sum(1 for r in self.file_results if r.status == Status.MISMATCH)
+        return sum(1 for r in self.file_results if r.status == Status.MISMATCH and not r.warning)
+
+    @property
+    def n_directory_mismatch(self) -> int:
+        return sum(1 for r in self.file_results if r.warning)
 
     @property
     def n_new(self) -> int:
@@ -67,7 +71,11 @@ class ManifestResult:
 
     @property
     def n_files(self) -> int:
-        return len(self.file_results)
+        return sum(1 for r in self.file_results if not r.is_directory)
+
+    @property
+    def n_directories(self) -> int:
+        return sum(1 for r in self.file_results if r.is_directory)
 
 
 # -----------------------------------------------------------------------------
@@ -114,13 +122,14 @@ def _summary_line(
     when warn_weak is set, is downgraded to ⚠️ VERIFIED WITH WARNINGS. The two
     kinds are labelled distinctly: an existence-only entry checked neither hash
     nor size, so it must not read as a SIZE-ONLY check. Unknown files (spec
-    5.6.3) do not fail a run but always downgrade the verdict to a warning.
+    5.6.3) and directory hash mismatches downgrade the verdict to a warning.
     """
     n_weak = counts.n_size_only + counts.n_existence_only
+    warned = counts.n_new or counts.n_directory_mismatch
     if not passed:
         verdict = "❌ FAILED"
     elif n_weak:
-        head = "⚠️ VERIFIED WITH WARNINGS" if warn_weak or counts.n_new else "✅ VERIFIED"
+        head = "⚠️ VERIFIED WITH WARNINGS" if warn_weak or warned else "✅ VERIFIED"
         kinds = []
         if counts.n_size_only:
             kinds.append("SIZE-ONLY")
@@ -129,16 +138,20 @@ def _summary_line(
         prefix = "SOME " if n_weak != counts.n_ok else ""
         verdict = f"{head} ({prefix}{' AND '.join(kinds)} CHECKS)"
     else:
-        verdict = "⚠️ VERIFIED WITH WARNINGS" if counts.n_new else "✅ VERIFIED"
+        verdict = "⚠️ VERIFIED WITH WARNINGS" if warned else "✅ VERIFIED"
     parts = [verdict]
     if n_manifests is not None:
         parts.append(f"{n_manifests} {'manifest' if n_manifests == 1 else 'manifests'}")
     parts.append(f"{counts.n_files} {'file' if counts.n_files == 1 else 'files'}")
+    if counts.n_directories:
+        parts.append(f"{counts.n_directories} {'directory' if counts.n_directories == 1 else 'directories'}")
     parts.append(f"{counts.n_ok} verified")
     if counts.n_missing:
         parts.append(f"{counts.n_missing} missing")
     if counts.n_mismatch:
         parts.append(f"{counts.n_mismatch} mismatch")
+    if counts.n_directory_mismatch:
+        parts.append(f"{counts.n_directory_mismatch} directory hash mismatch")
     if counts.n_error:
         parts.append(f"{counts.n_error} error")
     if counts.n_new:
@@ -186,7 +199,7 @@ def render_report(
     # -- Summary --------------------------------------------------------------
     line("Summary")
     line(_SEP_LIGHT)
-    passed = exit_status in (ExitCode.OK, ExitCode.NEW_FILES)  # unknown files only warn
+    passed = exit_status == ExitCode.OK or exit_status in WARNINGS
     line(_summary_line(totals, passed=passed, warn_weak=True, n_manifests=n_manifests))
     line()
 
@@ -252,18 +265,21 @@ def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> str:
            (calc size: 122 | stored size: 4170)
     """
     cont = indent + "   "  # continuation/detail line indent
+    path = fr.display_path
     if fr.status == Status.OK:
-        return f"{indent}✓ {fr.path}"
+        return f"{indent}✓ {path}"
     if fr.status == Status.MISSING:
-        return f"{indent}❌ missing: {fr.path}"
+        return f"{indent}❌ missing: {path}"
+    if fr.warning:
+        return f"{indent}⚠️ {failure_label(fr)}: {path}"
     if fr.status == Status.MISMATCH:
         paren = failure_paren(fr)
         if paren:
-            return f"{indent}❌ {failure_label(fr)}: {fr.path}\n{cont}({paren})"
+            return f"{indent}❌ {failure_label(fr)}: {path}\n{cont}({paren})"
         # A multi-hash (-a all) mismatch has no single parenthetical.
-        return f"{indent}❌ {failure_label(fr)}: {fr.path}"
+        return f"{indent}❌ {failure_label(fr)}: {path}"
     if fr.status == Status.NEW:
-        return f"{indent}⚠️ new or unknown: {fr.path}"
+        return f"{indent}⚠️ new or unknown: {path}"
     # Status.ERROR - the label carries the category; IO errors add the OS text.
     reason = failure_label(fr)
     if fr.error == ErrorKind.IO and fr.detail:

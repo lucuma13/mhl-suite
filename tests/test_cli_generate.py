@@ -70,12 +70,25 @@ class TestGenerate:
         assert "not recorded in the chain" in out + err
         assert generation_count(root) == 2  # the orphan and 0001; no 0003 was written
 
-    def test_no_directory_hashes_flag(self, mhl, tmp_path):
+    def test_directory_hashes_are_opt_in(self, mhl, tmp_path):
+        """
+        Off by default; --directory-hashes records them and names a new empty
+        directory even without -v.
+        """
         root = tmp_path / "card"
         make_tree(root, {"Clips/a.mov": b"aa"})
-        rc, _, _ = mhl(["generate", root, "--no-directory-hashes"])
+        (root / "Empty").mkdir()
+        rc, out, _ = mhl(["generate", root])
         assert rc == 0
-        assert "<roothash>" not in next((root / "ascmhl").glob("*.mhl")).read_text()
+        text = next((root / "ascmhl").glob("*.mhl")).read_text()
+        assert "<roothash>" not in text
+        assert "<directoryhash>" not in text
+        assert "Empty/" not in out
+
+        rc, out, _ = mhl(["generate", root, "--directory-hashes"])
+        assert rc == 0
+        assert "<roothash>" in max((root / "ascmhl").glob("*.mhl")).read_text()
+        assert "[NEW] Empty/" in out
 
     def test_exclude_option_is_recorded_and_applied(self, mhl, tmp_path):
         root = tmp_path / "card"

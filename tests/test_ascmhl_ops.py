@@ -32,14 +32,14 @@ from .helpers import asc_hash_record, make_asc_package, make_tree, statuses
 XXH64_X = "5c80c09683041123"  # xxh64 of b"x"
 
 
-def generate(root, algorithms=("xxh64",)):
-    return generate_ascmhl(root, GenerateOptions(algorithms=algorithms))
+def generate(root, algorithms=("xxh64",), directory_hashes=False):
+    return generate_ascmhl(root, GenerateOptions(algorithms=algorithms, directory_hashes=directory_hashes))
 
 
-def generated_tree(tmp_path, spec):
+def generated_tree(tmp_path, spec, directory_hashes=False):
     root = tmp_path / "pkg"
     make_tree(root, spec)
-    generate(root)
+    generate(root, directory_hashes=directory_hashes)
     return root
 
 
@@ -198,7 +198,7 @@ class TestRenameDirectory:
         root = tmp_path / "pkg"
         make_tree(root, {"Clips/a.mov": b"aa", "Clips/Sub/b.mov": b"bb"})
         (root / "Clips" / "Empty").mkdir()  # recorded too, so it doesn't block the copy
-        generate(root)
+        generate(root, directory_hashes=True)
         result = rename(root / "Clips", root / "Footage")
         manifest = result.generation
 
@@ -232,7 +232,7 @@ class TestRenameDirectory:
         clips = root / "Clips"
         (clips / "Old").mkdir()
         (clips / "Locked").mkdir()
-        generate(root)
+        generate(root, directory_hashes=True)
         if change == "added file":
             (clips / "new.mov").write_bytes(b"nn")  # never recorded
         elif change == "added empty folder":
@@ -261,7 +261,7 @@ class TestRenameDirectory:
         assert ascmhl_schema_report(str(manifest))[0] == 0
 
         # The next generation records the directory as it really is.
-        result = generate(root)
+        result = generate(root, directory_hashes=True)
         text = result.manifests_written[-1].read_text()
         # generate writes the path with its date attributes; rename writes it bare.
         fresh = re.search(r"<directoryhash>.*?<path[^>]*>Footage</path>.*?</directoryhash>", text, re.DOTALL)
@@ -273,9 +273,9 @@ class TestRenameDirectory:
         The same hazard from the other direction: the newest records are newer
         than the newest directory hashes, so those hashes are already behind.
         """
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"}, directory_hashes=True)
         (root / "Clips" / "b.mov").write_bytes(b"bb")
-        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",), directory_hashes=False))
+        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",)))
 
         manifest = rename(root / "Clips", root / "Footage").generation
         assert manifest is not None
@@ -293,7 +293,7 @@ class TestRenameDirectory:
         one - without that record the old path stays recorded and every later
         verify reports it missing.
         """
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"}, directory_hashes=True)
         # Restate the directory the way a -n history does: recorded, no hashes.
         manifest = max((root / "ascmhl").glob("[0-9]*.mhl"))
         text = manifest.read_text()
@@ -318,7 +318,7 @@ class TestRenameDirectory:
         assert ascmhl_history.verify_ascmhl(root).code == 0, "the old path must not read as missing"
 
     def test_reference_tool_verifies_after_our_directory_rename(self, tmp_path):
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
+        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"}, directory_hashes=True)
         rename(root / "Clips", root / "Footage")
         result = CliRunner().invoke(commands.verify, [str(root)])
         assert result.exit_code == 0, result.output

@@ -30,14 +30,13 @@ from typing import TYPE_CHECKING
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
+from mhl_suite.ascmhl_dircheck import latest_dir_entries, records_directory
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
     ManifestOut,
     append_generation,
-    latest_dir_entries,
     next_generation_path,
     record_in_directory_file,
-    records_directory,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import (
@@ -136,7 +135,7 @@ def diff_ascmhl(
     recorded_identities = Counter(unicodedata.normalize("NFC", r.path) for r in recorded)
     dir_index: dict[str, dict[str, str | None]] = {}
     entries.extend(
-        VerifyEntry(path=r.path, status=Status.MISSING)
+        VerifyEntry(path=r.path, status=Status.MISSING, is_directory=True)
         for r in recorded
         if r.is_directory
         and resolve_on_disk(

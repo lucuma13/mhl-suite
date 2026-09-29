@@ -19,12 +19,12 @@ from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite import ascmhl_history
+from mhl_suite.ascmhl_dircheck import latest_dir_entries
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
     GenerateOptions,
     ManifestOut,
     generate_ascmhl,
-    latest_dir_entries,
     manifest_filename,
     write_directory_file,
     write_manifest,
@@ -193,7 +193,7 @@ class TestSealInitiate:
     def test_zero_byte_files_and_empty_directories_are_recorded(self, tmp_path):
         root = tmp_path / "card"
         make_tree(root, {"empty.bin": b"", "emptydir": None})
-        result = generate(root)
+        result = generate(root, directory_hashes=True)
         text = manifest_of(result, root).read_text()
         assert '<path size="0"' in text
         assert "<directoryhash>" in text  # the empty directory still gets hashes
@@ -202,7 +202,7 @@ class TestSealInitiate:
     def test_empty_scope_seals_to_a_manifest_without_hashes(self, tmp_path):
         root = tmp_path / "empty"
         root.mkdir()
-        result = generate(root)
+        result = generate(root, directory_hashes=True)
         assert result.generate_code == 0
         text = manifest_of(result, root).read_text()
         assert "<hashes>" not in text
@@ -214,14 +214,6 @@ class TestSealInitiate:
         (tmp_path / "file.bin").write_bytes(b"x")
         with pytest.raises(AscmhlGenerateError, match="is not a directory"):
             generate_ascmhl(tmp_path / "file.bin", GenerateOptions())
-
-    def test_directory_hashes_can_be_disabled(self, tmp_path):
-        root = tmp_path / "card"
-        make_tree(root, {"Clips/a.mov": b"aa"})
-        result = generate(root, directory_hashes=False)
-        text = manifest_of(result, root).read_text()
-        assert "<roothash>" not in text
-        assert "<directoryhash>" not in text
 
 
 class TestSealAppend:
@@ -426,20 +418,23 @@ class TestSealAppend:
         assert generate_statuses(result) == {"a.txt": Status.OK, "._a.txt": Status.NEW}
         assert ascmhl_history.load_history(root).latest_ignore_patterns() == [".DS_Store", "ascmhl", "ascmhl/"]
 
-    def test_directory_hashes_are_recorded_unlabeled_and_never_fail(self, tmp_path):
-        # A directory's pair is a function of the files beneath it, so it moves
-        # whenever a file is added or renamed - which the file entries already
-        # say. No action attribute (spec 6.5.1 requires one for files only),
-        # no notice, no exit 12: the rename is a file-level finding only.
+    def test_directory_hash_mismatch_warns_and_records_the_new_pair(self, tmp_path):
+        """
+        A directory's pair is a function of the files beneath it, so it moves
+        whenever a file is added. The mismatch only warns.
+        """
         root = tmp_path / "card"
         make_tree(root, {"Clips/a.mov": b"aa"})
-        first = manifest_of(generate(root), root).read_text()
-        (root / "Clips" / "a.mov").rename(root / "Clips" / "b.mov")
+        first = manifest_of(generate(root, directory_hashes=True), root).read_text()
         (root / "Clips" / "c.mov").write_bytes(b"cc")
-        result = generate(root)
+        result = generate(root, directory_hashes=True)
 
-        assert result.generate_code == 10  # a.mov missing; b.mov and c.mov new
+        assert result.generate_code == 0
+        assert result.report.code == 12
         assert result.report.notices == []
+        warned = {e.path for e in result.report.entries if e.warning}
+        assert warned == {"Clips", "."}
+        assert ascmhl_history.verify_ascmhl(root, directory_hashes=True).code == 0
         text = manifest_of(result, root).read_text()
         for manifest in (first, text):
             directoryhash = block(r"<directoryhash>.*?</directoryhash>", manifest)
@@ -485,8 +480,8 @@ class TestNestedHistories:
     def test_root_seal_propagates_into_nested_histories(self, tmp_path):
         base = tmp_path / "day"
         make_tree(base, {"A001/Clips/c1.mov": b"c1", "loose.txt": b"l"})
-        generate(base / "A001")
-        result = generate(base)
+        generate(base / "A001", directory_hashes=True)
+        result = generate(base, directory_hashes=True)
 
         # Bottom-up: the child got generation 2, the root generation 1, both
         # stamped with the operation's shared start time (spec 6.3).
@@ -542,7 +537,7 @@ class TestReferenceToolInterop:
         ours, refs = tmp_path / "ours", tmp_path / "refs"
         for d in (ours, refs):
             make_tree(d, {"Clips/x.bin": b"xxdata", "top.txt": b"top"})
-        generate(ours, algorithms=(fmt,))
+        generate(ours, algorithms=(fmt,), directory_hashes=True)
         assert CliRunner().invoke(commands.create, [str(refs), "-h", fmt]).exit_code == 0
 
         def roothash_digests(root):

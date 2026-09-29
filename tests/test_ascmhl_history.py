@@ -30,11 +30,12 @@ from click.testing import CliRunner
 from mhl_suite import ascmhl_history as verify
 from mhl_suite import hashing, xsd_check
 from mhl_suite.algorithms import ALGORITHMS
+from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
 from mhl_suite.hashing import get_hashes
 from mhl_suite.record import HashEntry
 from mhl_suite.verify import VERIFY_ALL, ErrorKind, Status
 
-from .helpers import asc_hash_record, make_asc_package, make_package, statuses
+from .helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
 
 
 def _write(path, content):
@@ -633,8 +634,9 @@ class TestDiskScanIdentityAmbiguity:
     """
 
     def _scan(self, monkeypatch, rows):
-        stubbed = [(rel, "/vol/" + rel, types.SimpleNamespace(st_size=size)) for rel, size in rows]
-        monkeypatch.setattr(verify, "scan_disk_files", lambda root, ignore, cb=None: iter(stubbed))
+        stubbed = [("/vol/" + rel, rel, types.SimpleNamespace(st_size=size)) for rel, size in rows]
+        tree = types.SimpleNamespace(ordered_files=lambda: iter(stubbed))
+        monkeypatch.setattr(verify, "walk_tree", lambda root, skip, on_skip: tree)
         # A real (empty) matcher - the stub above never consults it.
         ignore = verify.IgnoreMatcher(verify.History(root=Path("/vol"), generations=[]))
         return verify._DiskScan(Path("/vol"), ignore=ignore)
@@ -664,3 +666,65 @@ class TestDiskScanIdentityAmbiguity:
 
         assert scan.resolve("ros\u00e9.txt", allow_fallback=False) is None
         assert scan.resolve(nfd, allow_fallback=False) == ("/vol/" + nfd, 3)
+
+
+class TestVerifyDirectoryHashes:
+    """
+    verify --directory-hashes (spec 6.5.2): every directory with an up-to-date
+    recorded pair is compared; a mismatch and an unknown directory only warn.
+    """
+
+    @staticmethod
+    def _sealed(tmp_path, spec, *, directory_hashes=True):
+        root = tmp_path / "card"
+        make_tree(root, spec)
+        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",), directory_hashes=directory_hashes))
+        return root
+
+    @staticmethod
+    def _compared(report):
+        return {e.path: e.status for e in report.entries if e.is_directory and e.status != Status.NEW}
+
+    def test_directory_hashes_are_compared_only_on_request(self, tmp_path):
+        root = self._sealed(tmp_path, {"Clips/a.mov": b"aa", "Clips/Empty": None})
+
+        assert self._compared(verify.verify_ascmhl(root)) == {}
+        report = verify.verify_ascmhl(root, directory_hashes=True)
+        assert report.code == 0
+        assert self._compared(report) == {".": Status.OK, "Clips": Status.OK, "Clips/Empty": Status.OK}
+
+    def test_warnings_rank_below_file_failures(self, tmp_path):
+        """
+        An unknown file moves its ancestors' pairs: 12 (directory hash mismatch)
+        before 21 (unknown file and directory), both warnings; a file mismatch
+        (11) outranks them.
+        """
+        root = self._sealed(tmp_path, {"Clips/a.mov": b"aa", "Other/b.mov": b"bb"})
+        (root / "Clips" / "new.mov").write_bytes(b"n")
+        (root / "Loose").mkdir()
+
+        report = verify.verify_ascmhl(root, directory_hashes=True)
+        assert report.code == 12
+        assert {e.path for e in report.entries if e.warning} == {".", "Clips"}
+        assert self._compared(report)["Other"] == Status.OK
+        assert {e.path: e.is_directory for e in report.entries if e.status == Status.NEW} == {
+            "Clips/new.mov": False,
+            "Loose": True,
+        }
+
+        (root / "Other" / "b.mov").write_bytes(b"zz")
+        assert verify.verify_ascmhl(root, directory_hashes=True).code == 11
+
+    def test_out_of_date_pair_is_not_compared(self, tmp_path):
+        """
+        A generation without directory hashes that first records a file beneath
+        a directory leaves its older pair out of date: that directory and its
+        ancestors go uncompared, the rest still are.
+        """
+        root = self._sealed(tmp_path, {"Clips/a.mov": b"aa", "Other/b.mov": b"bb"})
+        (root / "Clips" / "c.mov").write_bytes(b"cc")
+        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",)))
+
+        report = verify.verify_ascmhl(root, directory_hashes=True)
+        assert report.code == 0
+        assert self._compared(report) == {"Other": Status.OK}

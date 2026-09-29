@@ -42,7 +42,7 @@ from rich.progress import BarColumn, Progress, TextColumn
 from rich.text import Text
 
 from mhl_suite import __version__
-from mhl_suite._exit_codes import ExitCode
+from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.algorithms import (
     ASC_NAMES,
     CLASSIC_NAMES,
@@ -667,6 +667,7 @@ def _run(
     manifest: "Path | None" = None,
     selection: "str | list[str] | None" = None,
     recursive: bool = False,
+    directory_hashes: bool = False,
 ) -> "tuple[int, list[ManifestResult], bool]":
     """
     Execute the verification pass on `src` - or, with `manifest`, verify the
@@ -709,6 +710,8 @@ def _run(
     items = _pass_items(src, recursive, manifest)
     if not items:
         return 0, [], False
+    if directory_hashes and any(not isinstance(item, AscmhlHistory | StandaloneManifest) for item in items):
+        _notice("directory hashes apply to ASC MHLs only; classic MHLs record none")
 
     exit_status = 0
     manifest_results: list[ManifestResult] = []
@@ -728,7 +731,12 @@ def _run(
             # is set to the running weight, which covers entries that read no
             # media bytes (directory/<null>) and corrects any over-read.
             code, mr = verify_item(
-                item, verbose, selection, emit=lambda sl: _render_status(sl, bar.console), on_bytes=bar.advance
+                item,
+                verbose,
+                selection,
+                emit=lambda sl: _render_status(sl, bar.console),
+                on_bytes=bar.advance,
+                directory_hashes=directory_hashes,
             )
             done += weight
             bar.reach(done)
@@ -742,10 +750,10 @@ def _run(
 
 def _pass_code(exit_status: int, code: int) -> int:
     """
-    A pass's exit code after one more item: the first non-zero code, except
-    that unknown files (21) are a warning and a later failure replaces them.
+    A pass's exit code after one more item: the first non-zero code, except that
+    a warning is replaced by a later failure.
     """
-    if exit_status == 0 or (exit_status == ExitCode.NEW_FILES and code not in (0, ExitCode.NEW_FILES)):
+    if exit_status == 0 or (exit_status in WARNINGS and code != 0 and code not in WARNINGS):
         return code
     return exit_status
 
@@ -765,6 +773,8 @@ def _log_summary(exit_status: int, manifest_results: "list[ManifestResult]") -> 
         )
     elif exit_status == ExitCode.NEW_FILES:
         log_warning("⚠️ All MHL manifests have been verified, but unknown files were found. See details above.")
+    elif exit_status in WARNINGS:
+        log_warning("⚠️ All MHL manifests have been verified, with warnings. See details above.")
     else:
         log_error(
             "❌ Verification failed for some of the MHL files. See details above.",
@@ -800,17 +810,19 @@ def verify(
     manifest: "Path | None",
     report: bool,
     recursive: bool = False,
+    directory_hashes: bool = False,
 ) -> None:
     """
     Verify the MHLs at `src` (every one under it with `recursive`, or `src`
     itself), read-only, and exit on the first non-zero code. With `report`,
     write the verification report into the target directory - after verifying,
     so a directory with no MHL files does not leave an empty log behind.
+    `directory_hashes` also compares ASC MHL directory hashes.
     """
     if not report:
-        sys.exit(_run(src, verbose, manifest, selection, recursive)[0])
+        sys.exit(_run(src, verbose, manifest, selection, recursive, directory_hashes)[0])
     started_at = datetime.now().astimezone()
-    exit_status, manifest_results, found = _run(src, verbose, manifest, selection, recursive)
+    exit_status, manifest_results, found = _run(src, verbose, manifest, selection, recursive, directory_hashes)
     finished_at = datetime.now().astimezone()
     if found:
         with open_report(src) as (rf, rp):
@@ -1280,7 +1292,9 @@ def _add_parsers(
         help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM})",
     )
     generate_p.add_argument(
-        "--no-directory-hashes", dest="directory_hashes", action="store_false", help="skip directory hashes"
+        "--directory-hashes",
+        action="store_true",
+        help="record directory hashes and compare them against the history's",
     )
     _add_exclude_arguments(generate_p)
     generate_p.set_defaults(
@@ -1303,6 +1317,11 @@ def _add_parsers(
         default=None,
         metavar="ALGO[,ALGO...]",
         help=f"hash algorithm: {', '.join([*ASC_NAMES, VERIFY_ALL])} (default: fastest recorded)",
+    )
+    verify_p.add_argument(
+        "--directory-hashes",
+        action="store_true",
+        help="also compare recorded directory hashes (ASC MHL only)",
     )
     verify_p.add_argument("--report", action="store_true", help="export a verification report to the target directory")
     verify_p.set_defaults(func=lambda a: _verify_args(verify_p, a))
@@ -1447,7 +1466,7 @@ def _standalone_pair(parser: argparse.ArgumentParser, a: argparse.Namespace) -> 
 
 def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     src, manifest = _standalone_pair(parser, a)
-    verify(src, a.verbose, combine_selection(a.algorithm), manifest, a.report, a.recursive)
+    verify(src, a.verbose, combine_selection(a.algorithm), manifest, a.report, a.recursive, a.directory_hashes)
 
 
 def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:

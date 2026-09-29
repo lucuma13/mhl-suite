@@ -48,6 +48,7 @@ from mhl_suite import hashing
 from mhl_suite import verify as verify_core
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
+from mhl_suite.ascmhl_dircheck import verify_directories
 from mhl_suite.errors import MhlError
 from mhl_suite.osutils import resolve_on_disk, unreadable_message, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord
@@ -182,6 +183,7 @@ class Generation:
     # queries rename resolution needs (first record in document order wins).
     by_path: dict[str, MediaRecord] = field(default_factory=dict)
     by_any_path: dict[str, MediaRecord] = field(default_factory=dict)
+    root_hash: "tuple[list[HashEntry], list[HashEntry]] | None" = None
 
     def __post_init__(self) -> None:
         for rec in self.records:
@@ -263,21 +265,28 @@ def parse_generation_manifest(file_path: Path, number: int) -> Generation:
     file and directory records with sizes/renames/hash entries, plus the
     recorded ignore patterns. The <roothash> block inside <processinfo>
     describes the root directory, not a file, and carries no <path> - it never
-    becomes a record.
+    becomes a record; its content/structure pair is kept on the Generation.
     """
     records: list[MediaRecord] = []
     ignore_patterns: list[str] = []
+    root_hash: tuple[list[HashEntry], list[HashEntry]] | None = None
+    tags = ("{*}hash", "{*}directoryhash", "{*}ignore", "{*}roothash")
     with open(file_path, "rb") as fh:
-        for _, element in etree.iterparse(fh, events=("end",), tag=("{*}hash", "{*}directoryhash", "{*}ignore")):
+        for _, element in etree.iterparse(fh, events=("end",), tag=tags):
             name = localname(element.tag)
             if name == "ignore":
                 ignore_patterns.extend(p.text.strip() for p in element.iterfind("{*}pattern") if p.text)
+            elif name == "roothash":
+                containers = {localname(child.tag): _hash_entries(child) for child in element}
+                root_hash = (containers.get("content", []), containers.get("structure", []))
             else:
                 record = _parse_media_element(element, is_directory=(name == "directoryhash"))
                 if record is not None:
                     records.append(record)
             release_processed(element)
-    return Generation(number=number, file_path=file_path, records=records, ignore_patterns=ignore_patterns)
+    return Generation(
+        number=number, file_path=file_path, records=records, ignore_patterns=ignore_patterns, root_hash=root_hash
+    )
 
 
 def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
@@ -640,13 +649,21 @@ def scan_disk_files(
     directory would leave any unknown files inside it undetected, so the caller
     must be able to surface it.
     """
+    tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=on_skip)
+    for abs_path, rel, stat_result in tree.ordered_files():
+        yield rel, abs_path, stat_result
+
+
+def _ignored_by(ignore: IgnoreMatcher) -> "Callable[[str, str, bool], bool]":
+    """
+    The walk_tree skip rule of `ignore`: directories are matched with a trailing
+    slash.
+    """
 
     def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
         return ignore.match_file(rel + "/" if is_dir else rel)
 
-    tree = walk_tree(os.fspath(root), skip=skip, on_skip=on_skip)
-    for abs_path, rel, stat_result in tree.ordered_files():
-        yield rel, abs_path, stat_result
+    return skip
 
 
 class _DiskScan(DiskIndex):
@@ -668,7 +685,8 @@ class _DiskScan(DiskIndex):
             else:
                 self.skipped.append((rel, reason))
 
-        for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_skip):
+        self.tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=on_skip)
+        for abs_path, rel, stat_result in self.tree.ordered_files():
             self.add(rel, abs_path, stat_result.st_size)
 
 
@@ -706,7 +724,7 @@ def _completeness_entries(
             disk.resolve(r.path, allow_fallback) is None
             and resolve_on_disk(str(root), r.path.replace("/", os.sep), dir_index, allow_fallback) is None
         ):
-            entries.append(VerifyEntry(path=r.path, status=Status.MISSING))
+            entries.append(VerifyEntry(path=r.path, status=Status.MISSING, is_directory=r.is_directory))
         elif not r.is_directory:
             entries.append(unusable_hash_entry(r.path))
 
@@ -729,14 +747,21 @@ def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
     The ASC MHL verification exit code for a set of per-file entries:
     nothing-verifiable 20 beats missing files 10, which beats a hash mismatch
-    11, which beats unknown files 21 (a warning).
+    11; then the warnings, a directory hash mismatch 12 before unknown files 21.
     """
-    if all(e.status == Status.MISSING for e in entries if e.status != Status.NEW):
+    files = [
+        e
+        for e in entries
+        if e.status != Status.NEW and not (e.is_directory and e.status in (Status.OK, Status.MISMATCH))
+    ]
+    if all(e.status == Status.MISSING for e in files):
         return ExitCode.SINGLE_FILE_NOT_FOUND
     if any(e.status == Status.MISSING for e in entries):
         return ExitCode.MISSING
     if any(e.failed for e in entries):
         return ExitCode.HASH_MISMATCH
+    if any(e.warning for e in entries):
+        return ExitCode.DIRECTORY_HASH_MISMATCH
     if any(e.status == Status.NEW for e in entries):
         return ExitCode.NEW_FILES
     return ExitCode.OK
@@ -749,6 +774,7 @@ def verify_ascmhl(
     on_progress: "Callable[[int], None] | None" = None,
     history: "History | None" = None,
     manifest: "str | Path | None" = None,
+    directory_hashes: bool = False,
 ) -> VerifyReport:
     """
     Verify the managed data set rooted at `root_path` (the media directory,
@@ -766,9 +792,11 @@ def verify_ascmhl(
     per-chunk byte counts from the engine's adaptive hasher and may fire from
     worker threads.
 
-    Report codes follow a fixed precedence (pinned for tool interop): hash
-    mismatch / per-file failure 11 beats unknown-files 21, which beats
-    nothing-verifiable-found 20, which beats missing-files 10.
+    `directory_hashes` also compares every recorded directory hash pair (spec
+    6.5.2) with the pair computed from disk, and reports an empty directory the
+    history does not record as unknown (see mhl_suite.ascmhl_dircheck).
+
+    Report codes follow a fixed precedence (see ascmhl_exit_code).
 
     `history` lets a caller that already loaded the History (mhl_suite.
     discovery, for progress weights) hand it over instead of paying the load -
@@ -811,5 +839,10 @@ def verify_ascmhl(
     # --- ASC-only policy: completeness of the rest of the recorded set -------
     verifiable_paths = {r.path for r in verifiable}
     entries.extend(_completeness_entries(root, recorded, verifiable_paths, disk))
+
+    if directory_hashes:
+        unreadable = {e.path for e in disk.unreadable}
+        dir_entries = verify_directories(history, disk.tree, unreadable, entries, disk, on_progress)
+        entries.extend(sorted(dir_entries, key=lambda e: sort_key(e.path, is_dir=True)))
 
     return VerifyReport(entries=entries, code=ascmhl_exit_code(entries), skipped=disk.skipped)

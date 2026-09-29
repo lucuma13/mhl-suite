@@ -43,9 +43,17 @@ from typing import TYPE_CHECKING, BinaryIO
 from lxml import etree
 
 from mhl_suite import __version__, hashing
-from mhl_suite import ascmhl_dirhash as dirhash
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
+from mhl_suite.ascmhl_dircheck import (
+    ROOT_PATH,
+    compare_pair,
+    new_directory_entry,
+    pair_of,
+    recorded_dir_pair,
+    recorded_root_pair,
+    records_directory,
+)
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
     CHAIN_FILENAME,
@@ -364,11 +372,12 @@ DEFAULT_ALGORITHM = min(ASC_FORMATS, key=lambda name: ASC_FORMATS[name].rank)
 class GenerateOptions:
     """
     What a generate/verify-append operation computes and records. Empty
-    `algorithms` means the history's own.
+    `algorithms` means the history's own. `directory_hashes` records directory
+    hashes and compares them against the history's.
     """
 
     algorithms: "tuple[str, ...]" = ()
-    directory_hashes: bool = True
+    directory_hashes: bool = False
     ignore_patterns: "tuple[str, ...]" = ()
 
 
@@ -760,35 +769,12 @@ def _completeness(level: _Level, entries: "list[VerifyEntry]") -> None:
         identity = unicodedata.normalize("NFC", r.path)
         present = r.path in pool or (recorded_identities[identity] == 1 and identity in identities)
         if not present:
-            entries.append(VerifyEntry(path=scope_path(level.prefix, r.path), status=Status.MISSING))
+            entries.append(
+                VerifyEntry(path=scope_path(level.prefix, r.path), status=Status.MISSING, is_directory=r.is_directory)
+            )
     entries.extend(
         unscannable_directory_entry(scope_path(level.prefix, rel_dir), reason) for rel_dir, reason in level.unreadable
     )
-
-
-def latest_dir_entries(history: History, rel: str) -> "tuple[dict[str, str], dict[str, str]]":
-    """
-    The recorded (content, structure) digests per format for a directory path,
-    both taken from the newest generation that records a usable pair.
-    """
-    for gen in reversed(history.generations):
-        rec = gen.by_path.get(rel)
-        if rec is None or not rec.is_directory:
-            continue
-        content = {e.fmt: e.digest for e in rec.dir_content if e.action != "failed"}
-        structure = {e.fmt: e.digest for e in rec.dir_structure if e.action != "failed"}
-        shared = content.keys() & structure.keys()
-        if shared:
-            return (
-                {f: d for f, d in content.items() if f in shared},
-                {f: d for f, d in structure.items() if f in shared},
-            )
-    return {}, {}
-
-
-def records_directory(history: History, rel: str) -> bool:
-    """Whether any generation records `rel` as a directory."""
-    return any((rec := gen.by_path.get(rel)) is not None and rec.is_directory for gen in history.generations)
 
 
 def _pair_entries(pairs: "dict[str, tuple[str, str]]") -> "tuple[list[HashEntry], list[HashEntry]]":
@@ -803,7 +789,7 @@ def _pair_entries(pairs: "dict[str, tuple[str, str]]") -> "tuple[list[HashEntry]
 
 
 def _directory_hashes(
-    level: _Level, options: GenerateOptions, records: "list[MediaRecord]"
+    level: _Level, options: GenerateOptions, records: "list[MediaRecord]", entries: "list[VerifyEntry]"
 ) -> "dict[str, tuple[str, str]]":
     """
     Compute content/structure hashes bottom-up for every directory of the
@@ -811,31 +797,33 @@ def _directory_hashes(
     from that child's fresh roothash (spec 6.5.2 Note 1). Returns the scope
     root's pair per format.
 
-    Directory hashes are recorded, not compared: a directory's pair is a pure
-    function of the file hashes and names beneath it, so it changes whenever a
-    file is added, removed, renamed or fails. No action attribute is written.
+    Each pair is also compared against the newest usable pair the history
+    records for that directory (mhl_suite.ascmhl_dircheck) and an empty
+    directory the history does not record is reported as new. A directory with
+    an unreadable directory beneath it is recorded but not compared: its pair
+    left out whatever could not be listed.
     """
+    unreadable = {rel for rel, _reason in level.unreadable}
 
-    def compute(node: _DirItem) -> "dict[str, tuple[str, str]]":
+    def compute(node: _DirItem) -> "tuple[dict[str, tuple[str, str]], bool]":
+        """The node's pair per format, and whether everything beneath it was read."""
         if node.child_history is not None:
             # A nested history root: its pair is the child's fresh roothash
             # (spec 6.5.2 Note 1), recorded here like any other directory.
             child_level = next(c for c in level.children if c.history is node.child_history)
-            pair = child_level.roothash or {}
+            pair, complete = child_level.roothash or {}, not child_level.unreadable
         else:
-            sub_hashes = [(sub, compute(sub)) for sub in node.subdirs]
-            pair = {}
-            for fmt in options.algorithms:
-                content = dirhash.content_hash(
+            sub_hashes = [(sub, *compute(sub)) for sub in node.subdirs]
+            complete = (node.rel or ".") not in unreadable and all(ok for _sub, _h, ok in sub_hashes)
+            pair = {
+                fmt: pair_of(
                     fmt,
-                    [item.digests[fmt] for item in node.files] + [h[fmt][0] for _sub, h in sub_hashes],
+                    [(os.path.basename(item.rel), item.digests[fmt]) for item in node.files],
+                    [(os.path.basename(sub.rel), h[fmt]) for sub, h, _ok in sub_hashes],
                 )
-                structure = dirhash.structure_hash(
-                    fmt,
-                    [(os.path.basename(item.rel), item.digests[fmt]) for item in node.files]
-                    + [(os.path.basename(sub.rel), h[fmt][1]) for sub, h in sub_hashes],
-                )
-                pair[fmt] = (content, structure)
+                for fmt in options.algorithms
+            }
+        _check_directory(level, node, pair, complete, entries)
         if node.rel:  # the scope root is recorded as <roothash>, not a record
             created, modified = (None, None) if node.stat is None else file_dates(node.stat)
             content_entries, structure_entries = _pair_entries(pair)
@@ -849,9 +837,30 @@ def _directory_hashes(
                     dir_structure=structure_entries,
                 )
             )
-        return pair
+        return pair, complete
 
-    return compute(level.tree)
+    return compute(level.tree)[0]
+
+
+def _check_directory(
+    level: _Level, node: _DirItem, pair: "dict[str, tuple[str, str]]", complete: bool, entries: "list[VerifyEntry]"
+) -> None:
+    """
+    File one directory's comparison against the history: a match or mismatch
+    entry, or a new-directory entry for an empty directory the history does not
+    record.
+    """
+    if not node.rel:
+        recorded = recorded_root_pair(level.history) if not level.prefix else None
+    else:
+        recorded = recorded_dir_pair(level.history, node.rel)
+        empty = not node.files and not node.subdirs and node.child_history is None
+        if recorded is None and empty and complete and not records_directory(level.history, node.rel):
+            entries.append(new_directory_entry(scope_path(level.prefix, node.rel)))
+    if recorded is not None and complete:
+        path = scope_path(level.prefix, node.rel) if node.rel else ROOT_PATH
+        if (entry := compare_pair(path, pair, recorded)) is not None:
+            entries.append(entry)
 
 
 def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, result: GenerateResult) -> None:
@@ -882,7 +891,7 @@ def _assemble_level(
 
     root_hash = None
     if options.directory_hashes:
-        level.roothash = _directory_hashes(level, options, records)
+        level.roothash = _directory_hashes(level, options, records, entries)
         root_hash = _pair_entries(level.roothash)
 
     references = []
@@ -955,7 +964,7 @@ def generate_ascmhl(
     _hash_and_label(levels, options, entries, on_progress=on_progress, on_total=on_total, on_line=on_line)
     _assemble_level(top, options, op_start, result, entries)
 
-    entries.sort(key=lambda e: sort_key(e.path))
+    entries.sort(key=lambda e: sort_key(e.path, is_dir=e.is_directory))
     result.report.entries = entries
     result.report.code = ascmhl_exit_code(entries)
     # Generate semantics: recording new files is the operation's purpose, so

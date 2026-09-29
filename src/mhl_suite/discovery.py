@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from lxml import etree
 
 from mhl_suite import ascmhl_history, classic_verify, xmlutil, xsd_check
-from mhl_suite._exit_codes import ExitCode
+from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.ascmhl_history import verify_ascmhl
 from mhl_suite.ascmhl_ops import COLLECTION_FILENAME, diff_ascmhl
 from mhl_suite.classic_verify import diff_classic, verify_classic
@@ -478,6 +478,7 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 ASC MHL verification error: {target}", "warning"),
     ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
+    ExitCode.DIRECTORY_HASH_MISMATCH: ("⚠️ ASC MHL verified, with directory hash mismatches: {target}", "warning"),
     ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NEW_FILES: ("⚠️ ASC MHL verified, with unknown files: {target}", "warning"),
     ExitCode.NO_HISTORY: ("❌ ASC MHL verification failed: {target}", "error"),
@@ -530,7 +531,7 @@ _STANDALONE_ASC_DIFF_HINT = "Use: mhl diff <file> --root <root_directory>"
 
 def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[int, tuple[str, str]]") -> ManifestResult:
     """Fold one item's VerifyReport into the report model (entries carried as-is - same type)."""
-    if report.code in (ExitCode.OK, ExitCode.NEW_FILES):  # unknown files only warn
+    if report.code == ExitCode.OK or report.code in WARNINGS:
         mstatus = "ok"
     elif report.entries:
         mstatus = "failed"
@@ -552,6 +553,7 @@ def verify_item(
     selection: "str | list[str] | None" = None,
     emit: "Callable[[StatusLine], None] | None" = None,
     on_bytes: "Callable[[int], None] | None" = None,
+    directory_hashes: bool = False,
 ) -> "tuple[int, ManifestResult | None]":
     """
     Verify one discovered item with the right dialect engine. Read-only: nothing
@@ -565,17 +567,18 @@ def verify_item(
     names - a file recording none of them fails, never skipped). `emit`, if
     given, receives a StatusLine per manifest for the CLI to render; `on_bytes`
     advances a progress bar as each file is hashed (per chunk, possibly from
-    worker threads). Validating against the XSDs is schema_check_file's job,
-    file by file.
+    worker threads). `directory_hashes` also compares an ASC MHL item's
+    recorded directory hashes (classic MHLs record none). Validating against
+    the XSDs is schema_check_file's job, file by file.
 
     Returns (exit_code, ManifestResult | None). ManifestResult is None when a
     classic item cannot be verified as a manifest at all (unreadable, not one,
     malformed XML, a standalone ASC MHL manifest met in a walk).
     """
     if isinstance(item, AscmhlHistory):
-        return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes)
+        return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes, directory_hashes)
     if isinstance(item, StandaloneManifest):
-        return _verify_standalone_item(item, verbose, selection, emit, on_bytes)
+        return _verify_standalone_item(item, verbose, selection, emit, on_bytes, directory_hashes)
     return _verify_classic_item(item, verbose, selection, emit, on_bytes)
 
 
@@ -635,6 +638,7 @@ def _verify_standalone_item(
     selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
+    directory_hashes: bool = False,
 ) -> "tuple[int, ManifestResult | None]":
     """
     Standalone ASC MHL manifest: a Manifest Verify (spec 5.6.4) of the data
@@ -648,6 +652,7 @@ def _verify_standalone_item(
         on_progress=on_bytes,
         history=item.try_history(),
         manifest=item.path,
+        directory_hashes=directory_hashes,
     )
     _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
@@ -659,9 +664,16 @@ def _verify_ascmhl_item(
     selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
+    directory_hashes: bool = False,
 ) -> "tuple[int, ManifestResult | None]":
     """ASC MHL History: a flatten → Manifest Verify via the shared engine."""
-    report = verify_ascmhl(item.root, selection=selection, on_progress=on_bytes, history=item.try_history())
+    report = verify_ascmhl(
+        item.root,
+        selection=selection,
+        on_progress=on_bytes,
+        history=item.try_history(),
+        directory_hashes=directory_hashes,
+    )
     _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
