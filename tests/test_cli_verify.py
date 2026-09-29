@@ -20,16 +20,11 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 import xxhash
 from hypothesis import HealthCheck, given, settings, strategies
 from lxml import etree
-from rich.console import Console
-from rich.live import Live
-from rich.progress import Progress
-from rich.text import Text
 
 from mhl_suite import ascmhl_history, discovery, osutils
 from mhl_suite.algorithms import get_hash
@@ -2080,51 +2075,29 @@ class TestVerifyAggregation:
         assert "---" in report
 
 
-class TestProgressBar:
-    """_run on a TTY: the rich Live progress bar branch."""
+class TestVerifyPass:
+    """_run's loop over the discovered manifests."""
 
-    @staticmethod
-    def _stub_build_live(monkeypatch):
-        """Replace _build_live with lightweight no-op stubs."""
+    def test_each_manifest_is_verified_once_and_its_result_collected(self, tmp_path, monkeypatch):
+        mr = mhl_tool.ManifestResult(
+            manifest_path=tmp_path / "a.mhl",
+            manifest_status="ok",
+            file_results=[VerifyEntry(path="a.bin", status=Status.OK)],
+        )
+        verified = []
 
-        label = MagicMock()
-        label.plain = ""
+        def _verify(item, verbose, selection=None, emit=None, on_bytes=None):
+            verified.append(item.path.name)
+            return 0, mr
 
-        progress = MagicMock()
-        progress.add_task.return_value = 0
-
-        live = MagicMock()
-        live.__enter__ = lambda s: s
-        live.__exit__ = MagicMock(return_value=False)
-
-        console = MagicMock()
-        console.file = io.StringIO()
-
-        monkeypatch.setattr(mhl_tool, "_build_live", lambda: (live, progress, label, console))
-        return progress
-
-    def test_progress_branch_calls_verify_item_for_each_manifest(self, tmp_path, monkeypatch):
-        """verify_item is called once per manifest on the progress-bar branch."""
-        monkeypatch.setattr(mhl_tool.sys.stdout, "isatty", lambda: True)
-        self._stub_build_live(monkeypatch)
-        call_count = 0
-
-        def _counting_verify(*a, **kw):
-            nonlocal call_count
-            call_count += 1
-            return 0, None
-
-        monkeypatch.setattr(mhl_tool, "verify_item", _counting_verify)
+        monkeypatch.setattr(mhl_tool, "verify_item", _verify)
         (tmp_path / "a.mhl").write_text("")
         (tmp_path / "b.mhl").write_text("")
-        rc, _, _ = mhl_tool._run(tmp_path, verbose=False)
-        assert rc == 0
-        assert call_count == 2
+        assert mhl_tool._run(tmp_path, verbose=False) == (0, [mr, mr], True)
+        assert verified == ["a.mhl", "b.mhl"]
 
-    def test_progress_branch_propagates_first_failure(self, tmp_path, monkeypatch):
+    def test_exit_code_is_the_first_failure(self, tmp_path, monkeypatch):
         """First non-zero exit code is preserved; a later one does not override it."""
-        monkeypatch.setattr(mhl_tool.sys.stdout, "isatty", lambda: True)
-        self._stub_build_live(monkeypatch)
         results = iter([(30, None), (40, None)])
         monkeypatch.setattr(mhl_tool, "verify_item", lambda *a, **kw: next(results))
         (tmp_path / "a.mhl").write_text("")
@@ -2132,54 +2105,25 @@ class TestProgressBar:
         rc, _, _ = mhl_tool._run(tmp_path, verbose=False)
         assert rc == 30
 
-    def test_progress_branch_advances_bar_per_manifest(self, tmp_path, monkeypatch):
-        """progress.advance() is called once per manifest with its byte weight."""
-        monkeypatch.setattr(mhl_tool.sys.stdout, "isatty", lambda: True)
-        progress = self._stub_build_live(monkeypatch)
-        monkeypatch.setattr(mhl_tool, "verify_item", lambda *a, **kw: (0, None))
-        (tmp_path / "a.mhl").write_text("")
-        (tmp_path / "b.mhl").write_text("")
-        mhl_tool._run(tmp_path, verbose=False)
-        assert progress.advance.call_count == 2
 
-    def test_progress_branch_collects_manifest_result_and_advances_via_on_bytes(self, tmp_path, monkeypatch):
+class TestProgressBar:
+    def test_verify_on_a_terminal_paces_a_bar_to_the_recorded_volume(self, mhl, mhl_tty, live_bars, tmp_path):
         """
-        When verify_item returns a ManifestResult and reports bytes through
-        on_bytes, the result is collected and the per-chunk _advance callback
-        runs (driving progress.advance with the streamed byte counts).
+        On a terminal verify runs under one live bar whose total is the bytes
+        every found manifest records and which ends full; the label names the
+        manifest being verified, and the summary still reaches stdout.
         """
-        monkeypatch.setattr(mhl_tool.sys.stdout, "isatty", lambda: True)
-        progress = self._stub_build_live(monkeypatch)
-        mr = mhl_tool.ManifestResult(
-            manifest_path=tmp_path / "a.mhl",
-            manifest_status="ok",
-            file_results=[VerifyEntry(path="a.bin", status=Status.OK)],
-        )
-
-        def _verify(f, verbose, selection=None, emit=None, on_bytes=None):
-            assert on_bytes is not None
-            on_bytes(100)  # exercise the _advance callback from the progress branch
-            return 0, mr
-
-        monkeypatch.setattr(mhl_tool, "verify_item", _verify)
-        (tmp_path / "a.mhl").write_text("")
-        rc, mrs, _ = mhl_tool._run(tmp_path, verbose=False)
+        make_tree(tmp_path / "A", {"a.mov": b"a" * 1000, "B/b.mov": b"b" * 2000})
+        make_tree(tmp_path / "C", {"c.mov": b"c" * 500})
+        assert mhl(["seal", tmp_path / "A"])[0] == 0
+        assert mhl(["seal", tmp_path / "C"])[0] == 0
+        rc, out, _ = mhl_tty(["verify", "-r", tmp_path])
         assert rc == 0
-        assert mrs == [mr]
-        # _advance(100) plus the post-manifest top-up both call progress.advance.
-        assert progress.advance.call_count >= 1
-
-    def test_build_live_returns_live_progress_label_console(self):
-        """
-        _build_live constructs the rich Live display: a Live, a Progress, a Text
-        label and a Console, all bound together (no stubbing - the real
-        builder).
-        """
-        live, progress, label, console = mhl_tool._build_live()
-        assert isinstance(live, Live)
-        assert isinstance(progress, Progress)
-        assert isinstance(label, Text)
-        assert isinstance(console, Console)
+        (bar,) = live_bars
+        (task,) = bar.progress.tasks
+        assert task.total == task.completed == 3500
+        assert re.fullmatch(rf"{re.escape(mhl_tool._VERIFY_HEADING)}C_.*\.mhl", bar.label.plain)
+        assert "All MHL manifests have been successfully verified" in out
 
 
 # ---------------------------------------------------------------------------

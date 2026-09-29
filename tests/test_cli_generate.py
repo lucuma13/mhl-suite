@@ -142,6 +142,24 @@ class TestGenerateVerbose:
         assert min(failed) > max(passed)
 
 
+class TestGenerateProgress:
+    def test_generate_on_a_terminal_paces_a_bar_to_the_hashed_volume(self, mhl, mhl_tty, live_bars, tmp_path):
+        """
+        On a terminal generate runs under one live bar whose total is the byte
+        volume it hashes and which ends full; the label names the root, and -v
+        lines still reach stdout through the bar's console.
+        """
+        root = generated_tree(mhl, tmp_path, {"a.bin": b"x" * 1000})
+        (root / "new.bin").write_bytes(b"z" * 5000)
+        rc, out, _ = mhl_tty(["generate", "-v", root])
+        assert rc == 0
+        (bar,) = live_bars
+        (task,) = bar.progress.tasks
+        assert task.total == task.completed == 6000
+        assert bar.label.plain == f"{mhl_tool._GENERATE_HEADING}pkg"
+        assert "new.bin" in out
+
+
 class TestGenerateAlgorithms:
     def test_algorithm_selection_and_rejection(self, mhl, tmp_path):
         root = tmp_path / "card"

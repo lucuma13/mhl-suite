@@ -25,16 +25,16 @@ code is the first non-zero one across the manifests verified; diff's likewise.
 """
 
 import argparse
+import contextlib
 import os
 import sys
-import threading
 from datetime import datetime
 from functools import partial
 from importlib.metadata import metadata
 from itertools import groupby
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TextIO
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TextIO
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -89,7 +89,7 @@ from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import VERIFY_ALL, OnLine, render_verify_lines
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
 # -----------------------------------------------------------------------------
 # Terminal colours
@@ -121,12 +121,12 @@ class _ConsoleLike(Protocol):
     only method ever used is .print(). Typing against this minimal Protocol
     rather than the concrete rich Console keeps the annotation honest about what
     is required and lets the test doubles (e.g. FakeConsole) satisfy it without
-    an `Any` escape hatch or a cast. markup/highlight are declared keyword-only
-    so their call sites stay type-checked; msg is positional-only so a
-    single-positional double like FakeConsole conforms.
+    an `Any` escape hatch or a cast. markup/highlight/soft_wrap are declared
+    keyword-only so their call sites stay type-checked; msg is positional-only
+    so a single-positional double like FakeConsole conforms.
     """
 
-    def print(self, msg: object, /, *, markup: bool = ..., highlight: bool = ...) -> None: ...
+    def print(self, msg: object, /, *, markup: bool = ..., highlight: bool = ..., soft_wrap: bool = ...) -> None: ...
 
 
 def _log(
@@ -145,9 +145,12 @@ def _log(
     combined log (2>&1) in the order the lines were written.
     """
     if console is not None:
-        # markup=False: filenames contain bracket sequences (e.g. "[26_163234]") that rich would misinterpret as markup
-        # tags, causing bold artefacts. highlight=False: prevents rich auto-colouring numbers/paths.
-        console.print(msg, markup=False, highlight=False)
+        # markup=False: filenames contain bracket sequences (e.g. "[26_163234]")
+        # that rich would misinterpret as markup tags. highlight=False: prevents
+        # rich auto-colouring numbers/paths. soft_wrap=True: rich would
+        # otherwise break a long path at the console width with real newlines,
+        # splitting it on copy.
+        console.print(msg, markup=False, highlight=False, soft_wrap=True)
         return
     if stream is sys.stderr:
         sys.stdout.flush()
@@ -201,12 +204,14 @@ def print_lines(lines: "Iterable[str]") -> None:
         print(to_terminal_sep(line))
 
 
-def line_sink(verbose: bool) -> "OnLine | None":
+def line_sink(verbose: bool, console: "_ConsoleLike | None" = None) -> "OnLine | None":
     """
     Where an engine that streams sends each entry's line as it happens: stdout
-    under -v, else None.
+    under -v - through `console` while a progress bar is live - else None.
     """
-    return (lambda line: print_lines([line])) if verbose else None
+    if not verbose:
+        return None
+    return lambda line: _log(to_terminal_sep(line), colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
@@ -241,47 +246,110 @@ def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> Non
 # -----------------------------------------------------------------------------
 # Progress bar helpers
 # -----------------------------------------------------------------------------
+# One byte-paced bar per run, for every verb that hashes, and only on a
+# terminal: off one, _live_bar yields a _NullBar whose methods do nothing and
+# whose console is None, so callers run one code path.
 
 
-def _build_live() -> "tuple[Live, Progress, Text, Console]":
+_VERIFY_HEADING = "🔎 Verifying… "
+_GENERATE_HEADING = "📝 Generating… "
+_SEAL_HEADING = "🔏 Sealing… "
+
+
+class _Bar:
     """
-    Construct a rich Live display for two-line progress output:
+    A rich Live display: a label over a byte-paced bar. It pulses until given a
+    total.
 
-    We use Live + Group(Text, Progress) rather than two Progress tasks because
-    rich renders all columns on every task row - there is no per-task column
-    visibility. This approach keeps the label line and the bar line completely
-    clean.
+    Live + Group(Text, Progress) rather than two Progress tasks because rich
+    renders all columns on every task row - there is no per-task column
+    visibility. This keeps the label line and the bar line clean.
     """
-    # no_color is passed explicitly so the progress display answers to the same
-    # predicate as our own ANSI writes; rich's built-in NO_COLOR handling keys
-    # off the variable merely being present.
-    stdout_console = Console(file=sys.stdout, force_terminal=True, no_color=not supports_color(sys.stdout))
 
-    label = Text()
-    label.append("🔎 Verifying… ", style="bold")
-    label.append("scanning…", style="dim")
+    def __init__(self, heading: str) -> None:
+        # no_color is passed explicitly so the display answers to the same
+        # predicate as our own ANSI writes; rich's built-in NO_COLOR handling
+        # keys off the variable merely being present.
+        self.console = Console(file=sys.stdout, force_terminal=True, no_color=not supports_color(sys.stdout))
+        self.heading = heading
+        self.label = Text()
+        self.progress = Progress(
+            BarColumn(bar_width=None, complete_style="green", finished_style="green"),
+            TextColumn("{task.percentage:>5.1f}%"),
+            console=self.console,
+        )
+        self._task = self.progress.add_task(" ", total=None)
+        self.live = Live(Group(self.label, self.progress), console=self.console, refresh_per_second=20, transient=True)
+        self.show("scanning…", "dim")
 
-    # Bar columns: fill bar + percentage. The percentage is byte-weighted (the
-    # task total is the byte volume to hash) and advances per chunk as each file
-    # is read.
-    progress = Progress(
-        BarColumn(
-            bar_width=None,
-            complete_style="green",
-            finished_style="green",
-        ),
-        TextColumn("{task.percentage:>5.1f}%"),
-        console=stdout_console,
-        transient=False,
-    )
+    def show(self, text: str, style: str = "cyan") -> None:
+        """Rewrite the label line: the heading, then `text` in `style`."""
+        self.label.plain = ""
+        self.label.append(self.heading, style="bold")
+        self.label.append(text, style=style)
 
-    live = Live(
-        Group(label, progress),
-        console=stdout_console,
-        refresh_per_second=20,
-        transient=True,
-    )
-    return live, progress, label, stdout_console
+    def total(self, n: int) -> None:
+        """
+        Pace the bar against `n` bytes. Zero keeps it pulsing.
+        """
+        if n:
+            self.progress.update(self._task, total=n)
+
+    def advance(self, n: int) -> None:
+        """Add `n` bytes read; thread-safe, so hashing workers call it."""
+        self.progress.advance(self._task, n)
+
+    def reach(self, n: int) -> None:
+        """Set the bytes done outright."""
+        self.progress.update(self._task, completed=n)
+
+
+class _NullBar:
+    """_Bar's stand-in off a terminal."""
+
+    console = None
+
+    def show(self, text: str, style: str = "cyan") -> None: ...
+    def total(self, n: int) -> None: ...
+    def advance(self, n: int) -> None: ...
+    def reach(self, n: int) -> None: ...
+
+
+@contextlib.contextmanager
+def _live_bar(heading: str) -> "Iterator[_Bar | _NullBar]":
+    """A live _Bar for the duration of the block on a terminal."""
+    if not sys.stdout.isatty():
+        yield _NullBar()
+        return
+    bar = _Bar(heading)
+    with bar.live:
+        yield bar
+
+
+class _HashingHooks(NamedTuple):
+    """The callbacks a writing engine (seal, generate) is run with."""
+
+    on_line: "OnLine | None"
+    on_total: "Callable[[int], None]"
+    on_progress: "Callable[[int], None]"
+
+
+@contextlib.contextmanager
+def _hashing_progress(heading: str, path: str, verbose: bool) -> "Iterator[_HashingHooks]":
+    """
+    The hooks for one seal or generate run under a _live_bar: pulsing while the
+    engine walks the tree, then named after the root and byte-paced from the
+    moment it reports the volume it is about to hash (on_total). -v lines go
+    through the bar's console, so they print above it.
+    """
+    name = os.path.basename(os.path.abspath(path))
+    with _live_bar(heading) as bar:
+
+        def on_total(n: int) -> None:
+            bar.total(n)
+            bar.show(name)
+
+        yield _HashingHooks(line_sink(verbose, bar.console), on_total, bar.advance)
 
 
 # -----------------------------------------------------------------------------
@@ -490,7 +558,16 @@ def seal(
     if os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
         _notice(f"'{path}' also holds an ASC MHL history")
     try:
-        result = seal_classic(path, algorithms, output_dir, exclude_patterns=patterns, on_line=line_sink(verbose))
+        with _hashing_progress(_SEAL_HEADING, path, verbose) as hooks:
+            result = seal_classic(
+                path,
+                algorithms,
+                output_dir,
+                exclude_patterns=patterns,
+                on_line=hooks.on_line,
+                on_total=hooks.on_total,
+                on_progress=hooks.on_progress,
+            )
     except MhlError as e:
         sys.exit(fail(e))
     for line in result.warnings():
@@ -506,7 +583,10 @@ def generate(
         _notice(f"'{path}' also holds classic MHL files: {', '.join(classic)}")
     options = GenerateOptions(algorithms=algorithms, directory_hashes=directory_hashes, ignore_patterns=patterns)
     try:
-        result = generate_ascmhl(path, options, on_line=line_sink(verbose))
+        with _hashing_progress(_GENERATE_HEADING, path, verbose) as hooks:
+            result = generate_ascmhl(
+                path, options, on_line=hooks.on_line, on_total=hooks.on_total, on_progress=hooks.on_progress
+            )
     except MhlError as e:
         sys.exit(fail(e))
     print_lines(result.lines(verbose))
@@ -535,72 +615,6 @@ def gather_exclude_patterns(patterns: "list[str] | None", spec_file: "str | None
 def _item_display_name(item: DiscoveredItem) -> str:
     """The short name shown on the progress label: the manifest's filename."""
     return item.latest.name if isinstance(item, AscmhlHistory) else item.path.name
-
-
-def _verify_with_progress(
-    items: "list[DiscoveredItem]",
-    weights: "dict[DiscoveredItem, int]",
-    verbose: bool,
-    selection: "str | list[str] | None",
-) -> "tuple[int, list[ManifestResult], Console]":
-    """
-    Verify each discovered item with a live rich progress bar.
-
-    Used for both a single-manifest invocation and a directory scan: both
-    dialects verify in-process and report byte progress via on_bytes, so even
-    one manifest gets a moving bar.
-
-    Returns (exit_status, manifest_results, console). exit_status follows the
-    first-non-zero rule (see _run); console is the stdout-bound rich Console
-    that callers reuse for the post-scan summary line so it lands below the bar.
-    """
-    exit_status = 0
-    manifest_results: list[ManifestResult] = []
-
-    live, progress, label, stdout_console = _build_live()
-    total_bytes = sum(weights.values())
-    bar_task = progress.add_task(" ", total=total_bytes)
-    # Both dialects verify in-process and report byte progress via on_bytes, so
-    # the rich Live display (auto-refreshing on its own timer, see _build_live)
-    # animates the bar without any manual poll/refresh thread.
-    with live:
-        for f in items:
-            label.plain = ""
-            label.append("🔎 Verifying… ", style="bold")
-            label.append(_item_display_name(f), style="cyan")
-            # Both backends report bytes per chunk via on_bytes, so the bar
-            # advances live within a manifest (and within a large file). We
-            # track what was advanced and top up the remainder afterwards so the
-            # manifest still contributes exactly its weight (covering
-            # directory/<null> entries that read no media bytes). Under the
-            # adaptive controller on_bytes fires from worker threads, so the
-            # byte tally is guarded by a lock; rich's own Progress.advance is
-            # already thread-safe.
-            advanced_box: list[int] = [0]
-            advance_lock = threading.Lock()
-
-            def _advance(n: int, box: list[int] = advanced_box, lock: threading.Lock = advance_lock) -> None:
-                progress.advance(bar_task, n)
-                with lock:
-                    box[0] += n
-
-            code, mr = verify_item(
-                f,
-                verbose,
-                selection,
-                emit=lambda sl: _render_status(sl, stdout_console),
-                on_bytes=_advance,
-            )
-            if mr is not None:
-                manifest_results.append(mr)
-            progress.advance(bar_task, max(0, weights[f] - advanced_box[0]))
-            if exit_status == 0:
-                exit_status = code
-        label.plain = ""
-        label.append("🔎 Verifying… ", style="bold")
-        label.append("done", style="green")
-
-    return exit_status, manifest_results, stdout_console
 
 
 def _warn_nothing_found(src: Path, below: int) -> None:
@@ -662,50 +676,51 @@ def _run(
     lines printed to the terminal always show the full picture; the exit code is
     intentionally coarse.
 
-    On a terminal, all output produced during verification - per-manifest status
-    lines, backend ERROR: lines, verbose OK: lines - is routed through the rich
-    Console so the live bar is not disrupted. The bar stays on screen after
-    completion (transient=False); the summary line prints below it. Otherwise
-    each line goes to the stream of its kind (see _render_status).
+    On a terminal the pass runs under a live bar and all output produced during
+    it - per-manifest status lines, backend ERROR: lines, verbose OK: lines - is
+    routed through the bar's console so the display is not disrupted. The bar
+    clears when the pass ends; the summary line prints after it. Otherwise each
+    line goes to the stream of its kind (see _render_status).
     """
-    exit_status = 0
-    manifest_results: list[ManifestResult] = []
-    console = None
-
     # Discovery finds and classifies every manifest once (a single file verifies
     # just itself); each item parses/loads itself lazily and caches the result,
     # so the weights below and the verify pass share one parse.
     items = _pass_items(src, recursive, manifest)
-    found = bool(items)
+    if not items:
+        return 0, [], False
 
-    if items and sys.stdout.isatty():
-        # Byte weights for an accurate ETA come from the items' own parsed
+    exit_status = 0
+    manifest_results: list[ManifestResult] = []
+    with _live_bar(_VERIFY_HEADING) as bar:
+        # Byte weights pace the bar; they come from the items' own parsed
         # manifests (XML parse only, no hashing). Classic MHL requires a <size>
-        # on every entry, so a zero weight there means a genuinely malformed
-        # manifest. ASC MHL's size is an optional path/@size attribute, so a
-        # low/zero weight can be legitimate. Verify is the source of truth, the
-        # weight only paces the bar.
-        weights = {item: item.weight() for item in items}
-        exit_status, manifest_results, console = _verify_with_progress(items, weights, verbose, selection)
-    else:
-        for f in items:
-            code, mr = verify_item(f, verbose, selection, emit=_render_status)
+        # on every entry, so a zero weight there means a malformed manifest. ASC
+        # MHL's size is optional. Verify is the source of truth, the weight only
+        # paces the bar. Without a bar nothing is parsed ahead.
+        weights = [item.weight() for item in items] if bar.console is not None else [0] * len(items)
+        bar.total(sum(weights))
+        done = 0
+        for item, weight in zip(items, weights, strict=True):
+            bar.show(_item_display_name(item))
+            # The bar advances per chunk as files hash (from worker threads
+            # under the adaptive controller; rich locks); after each manifest it
+            # is set to the running weight, which covers entries that read no
+            # media bytes (directory/<null>) and corrects any over-read.
+            code, mr = verify_item(
+                item, verbose, selection, emit=lambda sl: _render_status(sl, bar.console), on_bytes=bar.advance
+            )
+            done += weight
+            bar.reach(done)
             if mr is not None:
                 manifest_results.append(mr)
             if exit_status == 0:
                 exit_status = code
 
-    # A summary line only makes sense when manifests were found; with none, the
-    # "No MHL files found" warning already stands on its own (nothing was
-    # verified or failed, so neither the success nor the failure line applies).
-    if found:
-        _log_summary(exit_status, manifest_results, console=console)
-    return exit_status, manifest_results, found
+    _log_summary(exit_status, manifest_results)
+    return exit_status, manifest_results, True
 
 
-def _log_summary(
-    exit_status: int, manifest_results: "list[ManifestResult]", console: "_ConsoleLike | None" = None
-) -> None:
+def _log_summary(exit_status: int, manifest_results: "list[ManifestResult]") -> None:
     """The closing line of a pass: success on stdout, failure on stderr."""
     if exit_status == 0:
         # Flag when any manifest relied on non-hash checks (<null>) - the ✨
@@ -717,12 +732,10 @@ def _log_summary(
         suffix = f" (some of them with {' and '.join(kinds)} checks)." if kinds else "."
         log_success(
             f"{emoji} All MHL manifests have been successfully verified{suffix}",
-            console=console,
         )
     else:
         log_error(
             "❌ Verification failed for some of the MHL files. See details above.",
-            console=console,
         )
 
 

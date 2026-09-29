@@ -308,9 +308,9 @@ class TestSealAppend:
         assert "<xxh128" in manifest_of(result, root).read_text()
 
     def test_append_reports_true_byte_total_including_new_files(self, tmp_path):
-        # The progress weight is recorded bytes only; the append path also
-        # hashes new files, so on_total must report the real hashed volume
-        # (recorded + new) - the number a bar needs to pace to 100%, not past.
+        # The append path hashes unknown files too, so on_total must report the
+        # real hashed volume (recorded + new) - the number a bar needs to pace
+        # to 100%, not past.
         root = tmp_path / "card"
         make_tree(root, {"a.bin": b"x" * 1000})
         generate(root)

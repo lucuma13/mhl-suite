@@ -25,6 +25,24 @@ class TestSealMixedDialects:
         assert len(list(root.glob("*.mhl"))) == 1
 
 
+class TestSealProgress:
+    def test_seal_on_a_terminal_paces_a_bar_to_the_hashed_volume(self, mhl_tty, live_bars, tmp_path):
+        """
+        On a terminal seal runs under one live bar whose total is the byte
+        volume it hashes and which ends full; the label names the root, and -v
+        lines still reach stdout through the bar's console.
+        """
+        root = tmp_path / "roll"
+        make_tree(root, {"a.mov": b"a" * 1000, "B/b.mov": b"b" * 2000})
+        rc, out, _ = mhl_tty(["seal", "-v", root])
+        assert rc == 0
+        (bar,) = live_bars
+        (task,) = bar.progress.tasks
+        assert task.total == task.completed == 3000
+        assert bar.label.plain == f"{mhl_tool._SEAL_HEADING}roll"
+        assert f"Created MHL: {next(root.glob('*.mhl'))}" in out
+
+
 class TestSealAlgorithmHelpHint:
     """
     The seal edges of the `-h <algo>` slip hint (the hint itself:

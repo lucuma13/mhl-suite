@@ -390,6 +390,32 @@ class TestSealVerbose:
         assert ".mhl" in out
 
 
+class TestSealProgress:
+    """seal_classic's on_total/on_progress hooks: what a progress bar paces against."""
+
+    def test_seal_reports_the_hashed_volume_before_hashing(self, tmp_path):
+        """
+        on_total fires once with the bytes about to be hashed - what the walk
+        skipped left out - and the per-chunk on_progress counts add up to it.
+        """
+        root = tmp_path / "card"
+        make_tree(root, {"a.bin": b"x" * 1000, "B/c.bin": b"y" * 3000, ".DS_Store": b"junk"})
+        totals: list[int] = []
+        chunks: list[int] = []
+        core_seal.seal_classic(str(root), ["md5"], on_total=totals.append, on_progress=chunks.append)
+        assert totals == [4000]
+        assert sum(chunks) == 4000
+
+    def test_null_seal_reports_nothing_to_read(self, tmp_path):
+        root = tmp_path / "card"
+        make_tree(root, {"a.bin": b"x" * 1000})
+        totals: list[int] = []
+        chunks: list[int] = []
+        core_seal.seal_classic(str(root), ["null"], on_total=totals.append, on_progress=chunks.append)
+        assert totals == [0]
+        assert chunks == []
+
+
 class TestSealMultiFormat:
     """seal -a md5,xxhash records multiple hashes per file in a single read pass."""
 

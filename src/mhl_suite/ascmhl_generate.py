@@ -650,14 +650,12 @@ def _hash_and_label(
     read-once across each file's formats, per Implementation Guidelines 2.3,
     hashdate stamped per file) and label each one the moment its digests land -
     its report entry appended to `entries`, its record to the owning level, and
-    its line handed to `on_line` while the rest of the run is still hashing.
-    The requested formats drive the parallelism decision.
+    its line handed to `on_line` while the rest of the run is still hashing. The
+    requested formats drive the parallelism decision.
 
     `on_total`, if given, is called once with the byte volume about to be hashed
-    (every file on disk, recorded or new) before hashing starts - the true
-    progress weight for the append path, which the recorded-bytes estimate can
-    undercount when new files are present. Sizes come from the scan's cached
-    stats, so this reads nothing extra.
+    (every file on disk, recorded or new) before hashing starts. Sizes come from
+    the scan's cached stats, so this reads nothing extra.
     """
     items = sorted(
         ((level, item) for level in levels for item in level.files),
@@ -913,19 +911,19 @@ def generate_ascmhl(
     on_line: "OnLine | None" = None,
 ) -> GenerateResult:
     """
-    Generate a new generation for (or verify-append) the directory `root` as an ASC MHL managed data
-    set: initiate or append one generation per history level, bottom-up, all
-    sharing this operation's UTC start timestamp. Never prints, never exits.
+    Generate a new generation for (or verify-append) the directory `root` as an
+    ASC MHL managed data set: initiate or append one generation per history
+    level, bottom-up, all sharing this operation's UTC start timestamp. Never
+    prints, never exits.
 
     Raises AscmhlGenerateError for unusable arguments and lets
     ascmhl_history.HistoryError propagate for a broken existing history (the
-    chain gate runs before any media is read). Manifest write failures (e.g.
-    a read-only volume, Implementation Guidelines 2.7) are reported in
+    chain gate runs before any media is read). Manifest write failures (e.g. a
+    read-only volume, Implementation Guidelines 2.7) are reported in
     `write_failures` while the verification outcome stands.
 
     `on_progress` receives per-chunk byte counts as files hash; `on_total`, if
-    given, receives the total byte volume to be hashed once, before hashing -
-    letting a caller correct a progress bar whose weight excluded new files.
+    given, receives the total byte volume to be hashed once, before hashing.
     `on_line`, if given, receives each file's line as it is labelled, so a long
     run reports live rather than at the end; the remaining lines (notices,
     missing files, failures) are then rendered from the result.

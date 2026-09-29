@@ -433,12 +433,18 @@ def seal_classic(
     *,
     exclude_patterns: "Sequence[str]" = (),
     on_line: "OnLine | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
+    on_progress: "Callable[[int], None] | None" = None,
 ) -> SealResult:
     """
     Walk `root`, hash every non-excluded file, and write an MHL manifest.
     Returns the SealResult (manifest path, records, what was skipped); raises
     SealError (CLI-ready message) when the seal cannot proceed. `on_line`, if
-    given, receives each entry's line as it happens.
+    given, receives each entry's line as it happens. `on_total`, if given, is
+    called once with the byte volume about to be hashed (0 for a null seal,
+    which reads nothing) after the walk and before hashing; `on_progress`
+    receives per-chunk byte counts as files hash - together, what a progress
+    bar paces against.
 
     `algorithms` is one or more hash-algorithm keys (see mhl_suite.algorithms).
     When more than one is given, every file is read once and all digests are
@@ -513,11 +519,15 @@ def seal_classic(
 
     # `null` records no digest, so a null seal reads no bytes - each record
     # just gets an empty <null> and the run timestamp.
-    if algorithms == [NULL_TAG]:
+    null_seal = algorithms == [NULL_TAG]
+    sizes = [st.st_size for _, st in entries]
+    if on_total is not None:
+        on_total(0 if null_seal else sum(sizes))
+    if null_seal:
         hashed: Iterator[list[HashEntry]] = ([HashEntry(NULL_TAG, "", hashdate=start_date)] for _ in entries)
     else:
         formats = [classic_seal_algorithm(a).name for a in algorithms]
-        hashed = compute_entries([fp for fp, _ in entries], [st.st_size for _, st in entries], [formats] * len(entries))
+        hashed = compute_entries([fp for fp, _ in entries], sizes, [formats] * len(entries), on_progress=on_progress)
 
     # Paths are relative to the manifest's own directory (output_dir) so
     # verify resolves them correctly; forward slashes per the MHL spec.

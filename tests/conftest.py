@@ -24,26 +24,58 @@ def _no_update_check(monkeypatch):
     monkeypatch.setenv("NO_UPDATE_CHECK", "1")
 
 
+class _TerminalIO(io.StringIO):
+    """A captured stream that reports itself as a terminal."""
+
+    def isatty(self):
+        return True
+
+
+def _invoke(argv, stdout_type=io.StringIO):
+    old_argv, old_stdout, old_stderr = sys.argv, sys.stdout, sys.stderr
+    sys.argv = ["mhl", *(str(arg) for arg in argv)]
+    out, err = stdout_type(), io.StringIO()
+    sys.stdout, sys.stderr = out, err
+    exit_code = 0
+    try:
+        try:
+            mhl_tool.main()
+        except SystemExit as e:
+            exit_code = e.code if e.code is not None else 0
+    finally:
+        sys.argv, sys.stdout, sys.stderr = old_argv, old_stdout, old_stderr
+    return exit_code, out.getvalue(), err.getvalue()
+
+
 @pytest.fixture
 def mhl():
-    """Execute the mhl CLI in-process and capture (exit_code, stdout, stderr)."""
+    """Execute the mhl CLI in-process and capture."""
+    return _invoke
 
-    def _run(argv):
-        old_argv, old_stdout, old_stderr = sys.argv, sys.stdout, sys.stderr
-        sys.argv = ["mhl", *(str(arg) for arg in argv)]
-        out, err = io.StringIO(), io.StringIO()
-        sys.stdout, sys.stderr = out, err
-        exit_code = 0
-        try:
-            try:
-                mhl_tool.main()
-            except SystemExit as e:
-                exit_code = e.code if e.code is not None else 0
-        finally:
-            sys.argv, sys.stdout, sys.stderr = old_argv, old_stdout, old_stderr
-        return exit_code, out.getvalue(), err.getvalue()
 
-    return _run
+@pytest.fixture
+def mhl_tty():
+    """
+    As `mhl`, with a stdout that is a terminal (the live progress bar branch).
+    """
+    return lambda argv: _invoke(argv, _TerminalIO)
+
+
+@pytest.fixture
+def live_bars(monkeypatch):
+    """
+    Every progress bar a CLI run shows: the real _Bar, each instance kept for
+    inspection.
+    """
+    bars = []
+    real = mhl_tool._Bar
+
+    def _recording(heading):
+        bars.append(real(heading))
+        return bars[-1]
+
+    monkeypatch.setattr(mhl_tool, "_Bar", _recording)
+    return bars
 
 
 @pytest.fixture
