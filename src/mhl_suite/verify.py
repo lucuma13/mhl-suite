@@ -42,7 +42,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
@@ -611,7 +611,7 @@ def failure_label(entry: VerifyEntry) -> str:
     if entry.error == ErrorKind.HASH_NOT_STORED:
         label = "hash" if "," not in entry.detail else "hashes"
         return f"requested {label} {entry.detail} not stored"
-    return _ERROR_LABELS[entry.error]
+    return _ERROR_LABELS[cast("ErrorKind", entry.error)]  # Status.ERROR always sets it
 
 
 def failure_paren(entry: VerifyEntry) -> str:

@@ -171,6 +171,7 @@ class TestRefactorAscFromMhl:
         assert tree.findtext(f".//{NS}process") == "in-place"
         assert tree.findtext(f".//{NS}comment") == "digests refactored from classic MHL card.mhl (Offloader 1.0)"
         path = tree.find(f".//{NS}hash/{NS}path")
+        assert path is not None
         assert (path.text, path.get("size"), path.get("lastmodificationdate")) == (
             "Clips/a.mov",
             "9",
@@ -178,6 +179,7 @@ class TestRefactorAscFromMhl:
         )
         assert path.get("creationdate") is None  # not recorded, not made up
         xxh64 = tree.find(f".//{NS}hash/{NS}xxh64")
+        assert xxh64 is not None
         assert (xxh64.text, xxh64.get("action"), xxh64.get("hashdate")) == (
             xxhash.xxh64(b"data of a").hexdigest(),
             "original",
@@ -215,8 +217,8 @@ class TestRefactorAscFromMhl:
             "[NEW] b.txt",
         ]
         gen1, gen2 = _generations(card)
-        assert "first.mhl" in etree.parse(str(gen1)).findtext(f".//{NS}comment")
-        assert "second.mhl" in etree.parse(str(gen2)).findtext(f".//{NS}comment")
+        assert "first.mhl" in (etree.parse(str(gen1)).findtext(f".//{NS}comment") or "")
+        assert "second.mhl" in (etree.parse(str(gen2)).findtext(f".//{NS}comment") or "")
         assert {fmt: action for fmt, (_, action) in _hashes(gen2)["Clips/a.mov"].items()} == {
             "md5": "verified",
             "xxh64": "verified",
@@ -248,8 +250,8 @@ class TestRefactorAscFromMhl:
         assert err.endswith("is a standalone ASC MHL manifest\n  Pass --root with the directory it describes.\n")
         assert mhl(["refactor", "asc", "--root", card, packinglist])[0] == 0
         (generation,) = _generations(card)
-        assert "digests refactored from ASC MHL manifest packinglist_" in etree.parse(str(generation)).findtext(
-            f".//{NS}comment"
+        assert "digests refactored from ASC MHL manifest packinglist_" in (
+            etree.parse(str(generation)).findtext(f".//{NS}comment") or ""
         )
         assert mhl(["verify", card / "ascmhl"])[0] == 0
 
@@ -325,7 +327,7 @@ class TestRefactorClassicFromMhl:
         assert [e.text for e in tree.iter("file")] == ["Clips/a.mov", "b.txt"]
         assert tree.findtext(".//hash/md5") == hashlib.md5(b"data of a").hexdigest()
         assert tree.findtext(".//hash/xxhash64be") == xxhash.xxh64(b"data of a").hexdigest()
-        assert tree.findtext(".//log").endswith("; digests refactored from ASC MHL history card/ascmhl")
+        assert (tree.findtext(".//log") or "").endswith("; digests refactored from ASC MHL history card/ascmhl")
         assert mhl(["verify", "-a", "all", manifest])[0] == 0
         assert mhl(["xsd", manifest])[0] == 0
 
@@ -342,7 +344,7 @@ class TestRefactorClassicFromMhl:
         assert "Pass --root with the directory it describes." in err
         assert mhl(["refactor", "classic", "--root", card, packinglist])[0] == 0
         (manifest,) = card.glob("*.mhl")
-        log = etree.parse(str(manifest)).findtext(".//log")
+        log = etree.parse(str(manifest)).findtext(".//log") or ""
         assert "; digests refactored from ASC MHL manifest packinglist_" in log
         assert log.endswith(
             "; size from disk at refactor time; hashdate is the generation's creation date where none was recorded"
@@ -360,7 +362,7 @@ class TestRefactorClassicFromMhl:
         rc, _, err = mhl(["refactor", "classic", "-e", "/empty.txt", card])
         assert (rc, err) == (0, "")
         (manifest,) = card.glob("*.mhl")
-        assert etree.parse(str(manifest)).findtext(".//log").endswith("; excluded: /empty.txt")
+        assert (etree.parse(str(manifest)).findtext(".//log") or "").endswith("; excluded: /empty.txt")
 
     def test_root_is_refused_for_a_history(self, mhl, tmp_path):
         card = tmp_path / "card"
