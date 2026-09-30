@@ -1,4 +1,4 @@
-"""mhl-suite - verify and seal MHL manifests (classic MHL and ASC MHL)."""
+"""mhl-suite - one tool to rule all MHL manifests."""
 
 from importlib.metadata import version
 

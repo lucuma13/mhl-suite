@@ -7,10 +7,10 @@
 [![CI](https://github.com/lucuma13/mhl-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/lucuma13/mhl-suite/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/github/lucuma13/mhl-suite/graph/badge.svg?token=X6Z7IRDZ6U)](https://codecov.io/github/lucuma13/mhl-suite)
 
-`mhl-suite` is the ultimate toolkit for operating with MHL files: sealing, verifying and much more, for both *classic flat MHL* and *modern ASC MHL*. It improves the reference implementations [mhl-tool](https://github.com/pomfort/mhl-tool) and [ASC MHL Specification](https://theasc.com/society/ancillary-committees/asc-mhl) in several ways:
+`mhl-suite` is the ultimate toolkit for working with MHL files: generating, verifying and much more, for both *classic flat MHL* and *modern ASC MHL*.
 * Fast: size pre-checks before hashing, smart parallel hashing
 * Modern: progress bar, clean output
-* Authoritative: XSD schema validation
+* Authoritative: XSD schema validation, MHL spec-compliant
 * Extra features: verification reports, refactor transfer reports from ShotPut Pro or OffShoot into MHL, cross-convert between classic MHL and ASC MHL, rename files/folders while keeping every MHL up to date
 * Actively maintained
 
@@ -64,32 +64,32 @@ List unknown, missing and resized files, recursively:
 mhl diff -r path/to/directory/
 ```
 
-Seal a directory into a classic MHL:
-
-```bash
-mhl seal path/to/directory/
-mhl seal -a md5 -a xxh64 path/to/directory/         # use both MD5 and xxh64 algorithms
-mhl seal -o path/to/output/mhl path/to/directory/   # write the MHL into a parent directory
-```
-
-Create or extend an ASC MHL history:
+Create or extend an ASC MHL history (`generate` is `generate asc`):
 
 ```bash
 mhl generate path/to/directory/
 ```
 
-Build an MHL from a ShotPut Pro or OffShoot transfer report(s):
+Write a classic MHL of a directory:
 
 ```bash
-mhl refactor asc path/to/report.txt
-mhl refactor asc path/to/job.txt path/to/job.csv        # one job's two complementary reports
-mhl refactor classic path/to/*_Reports/*.csv            # one classic MHL per job
+mhl generate classic path/to/directory/
+mhl generate classic -a md5 -a xxh64 path/to/directory/         # use both MD5 and xxh64 algorithms
+mhl generate classic -o path/to/output/mhl path/to/directory/   # write the MHL into a parent directory
+```
+
+Build an MHL from a ShotPut Pro or OffShoot transfer report(s) (`refactor` is `refactor asc`):
+
+```bash
+mhl refactor path/to/report.txt
+mhl refactor path/to/job.txt path/to/job.csv                # one job's two complementary reports
+mhl refactor classic path/to/*_Reports/*.csv                # one classic MHL per job
 ```
 
 Convert manifests between classic MHL and ASC MHL:
 
 ```bash
-mhl refactor asc path/to/classic.mhl
+mhl refactor path/to/classic.mhl
 mhl refactor classic path/to/ascmhl/
 ```
 
@@ -121,8 +121,8 @@ A name's byte form can therefore change in transit through an offload – HFS+ r
 
 Verification tools split into two camps over this: some compare manifest paths to disk byte-for-byte, others tolerate normalisation differences. `mhl-suite` is built for interoperability:
 
-* Sealing records names verbatim. The exact bytes the filesystem reports land in the manifest. Since recorded bytes are only as meaningful as the filesystem that reported them, we also include seal-context on the manifest (OS, kernel, filesystem, driver).
-* Sealing refuses ambiguous sources. If two names in the tree are Unicode-equivalent, the seal aborts before any hashing and names both byte forms. Such trees would silently merge, overwrite, or lose one file's data on the first copy to a normalisation-insensitive volume, and no manifest could tell the resulting entries apart – refusing early, while the source media is still in hand, is the only moment this is fixable.
+* Generating an MHL records names verbatim. The exact bytes the filesystem reports land in the manifest. Since recorded bytes are only as meaningful as the filesystem that reported them, we also include seal-context on the manifest (OS, kernel, filesystem, driver).
+* Generating refuses ambiguous sources. If two names in the tree are Unicode-equivalent, generate aborts before any hashing and names both byte forms. Such trees would silently merge, overwrite, or lose one file's data on the first copy to a normalisation-insensitive volume, and no manifest could tell the resulting entries apart – refusing early, while the source media is still in hand, is the only moment this is fixable.
 * Verifying matches bytes first, equivalence second. A name whose normalisation form drifted still verifies via Unicode equivalence – but only when the match cannot guess wrong. If equivalent forms coexist on disk or in the manifest, no fallback is attempted and the discrepancy is reported as plain missing/unknown findings.
 #### 🔄 Update check
 
