@@ -5,12 +5,11 @@ mhl - one tool for classic MHL and ASC MHL (CLI).
 The engines never print or exit: they return results or raise MhlError, and
 this module renders them and maps them to exit codes.
 
-    mhl seal <directory>                  - write a classic MHL of a directory
-    mhl generate <directory>              - create or extend an ASC MHL history
+    mhl generate [asc]|classic <directory>- generate a classic MHL manifest or an ASC MHL history
     mhl verify [path] [-r]                - verify MHLs, both dialects, read-only
     mhl diff [path] [-r]                  - unknown/missing files and size differences, no hashing
     mhl flatten <directory> <dest>        - consolidate an ASC MHL history into a packing list
-    mhl refactor asc|classic <source...>  - write an MHL from transfer reports or from a different version MHL
+    mhl refactor [asc]|classic <src...>   - write an MHL from transfer reports or from a different version MHL
     mhl rename <old> <new>                - rename and update every MHL recording it
     mhl xsd <path> [-r]                   - validate against the XML Schema Definitions
 
@@ -53,7 +52,7 @@ from mhl_suite.algorithms import (
 from mhl_suite.ascmhl_generate import DEFAULT_ALGORITHM, GenerateOptions, generate_ascmhl
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER
 from mhl_suite.ascmhl_ops import flatten_ascmhl
-from mhl_suite.classic_seal import DEFAULT_ALGORITHM as SEAL_DEFAULT_ALGORITHM
+from mhl_suite.classic_seal import DEFAULT_ALGORITHM as CLASSIC_DEFAULT_ALGORITHM
 from mhl_suite.classic_seal import seal_classic
 from mhl_suite.discovery import (
     AscmhlHistory,
@@ -272,8 +271,8 @@ def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> Non
 
 
 _VERIFY_HEADING = "🔎 Verifying… "
-_GENERATE_HEADING = "📝 Generating… "
-_SEAL_HEADING = "🔏 Sealing… "
+_GENERATE_ASC_HEADING = "📝 Generating… "
+_GENERATE_CLASSIC_HEADING = "🔏 Generating… "
 
 
 class _Bar:
@@ -347,7 +346,7 @@ def _live_bar(heading: str) -> "Iterator[_Bar | _NullBar]":
 
 
 class _HashingHooks(NamedTuple):
-    """The callbacks a writing engine (seal, generate) is run with."""
+    """The callbacks a writing engine is run with."""
 
     on_line: "OnLine | None"
     on_total: "Callable[[int], None]"
@@ -357,10 +356,10 @@ class _HashingHooks(NamedTuple):
 @contextlib.contextmanager
 def _hashing_progress(heading: str, path: str, verbose: bool) -> "Iterator[_HashingHooks]":
     """
-    The hooks for one seal or generate run under a _live_bar: pulsing while the
-    engine walks the tree, then named after the root and byte-paced from the
-    moment it reports the volume it is about to hash (on_total). -v lines go
-    through the bar's console, so they print above it.
+    The hooks for one generate run under a _live_bar: pulsing while the engine
+    walks the tree, then named after the root and byte-paced from the moment it
+    reports the volume it is about to hash (on_total). -v lines go through the
+    bar's console, so they print above it.
     """
     name = os.path.basename(os.path.abspath(path))
     with _live_bar(heading) as bar:
@@ -420,12 +419,12 @@ def root_path(value: str) -> Path:
 
 def history_path(verb: str) -> "Callable[[str], str]":
     """
-    argparse type= for the `path` of generate/flatten: the media directory
+    argparse type= for the `path` of generate asc/flatten: the media directory
     carrying an ASC MHL history - given directly, or by any of its generation
     files. A directory is left to the engine, except that flatten refuses one
     holding classic MHLs and no history; a classic manifest is refused by name.
-    generate takes a directory, so a file that is no manifest is reported as not
-    one.
+    generate asc takes a directory, so a file that is no manifest is reported as
+    not one.
     """
     only_asc = f"{verb} works on ASC MHL histories only"
 
@@ -433,7 +432,11 @@ def history_path(verb: str) -> "Callable[[str], str]":
         if not os.path.exists(value):
             raise argparse.ArgumentTypeError(not_found_message(value))
         if not os.path.isfile(value):
-            if verb != "generate" and not os.path.isdir(os.path.join(value, ASCMHL_FOLDER)) and classic_mhls_in(value):
+            if (
+                verb != "generate asc"
+                and not os.path.isdir(os.path.join(value, ASCMHL_FOLDER))
+                and classic_mhls_in(value)
+            ):
                 raise argparse.ArgumentTypeError(
                     f"'{value}' holds classic MHL files but no ASC MHL history\n  {only_asc}"
                 )
@@ -449,7 +452,7 @@ def history_path(verb: str) -> "Callable[[str], str]":
         if dialect == "classic":
             raise argparse.ArgumentTypeError(f"'{value}' is a classic MHL manifest\n  {only_asc}")
         raise argparse.ArgumentTypeError(
-            f"'{value}' is not {'a directory' if verb == 'generate' else 'an ASC MHL manifest'}"
+            f"'{value}' is not {'a directory' if verb == 'generate asc' else 'an ASC MHL manifest'}"
         )
 
     return vet
@@ -462,7 +465,7 @@ def history_path(verb: str) -> "Callable[[str], str]":
 
 def parse_algorithm_list(value: str, *, resolve: "Callable[[str], str | None]", choices: "Iterable[str]") -> list[str]:
     """
-    argparse type= core of every `-a` (seal, generate, verify): a
+    argparse type= core of every `-a` (generate asc|classic, verify): a
     comma-separated list of names, case-insensitive, each put through the
     dialect's `resolve` and de-duplicated in order; empty is "no algorithm
     given"; an unknown name is a usage error listing `choices`.
@@ -481,7 +484,7 @@ def parse_algorithm_list(value: str, *, resolve: "Callable[[str], str | None]", 
     return list(dict.fromkeys(resolved))
 
 
-def _seal_name(name: str) -> "str | None":
+def _classic_name(name: str) -> "str | None":
     """
     `null`, or the canonical classic name - so `xxhash` and `xxh64` collapse to
     <xxhash64be>.
@@ -489,32 +492,32 @@ def _seal_name(name: str) -> "str | None":
     return NULL_TAG if name == NULL_TAG else classic_canonical_name(name)
 
 
-def parse_seal_algorithms(value: str) -> list[str]:
+def parse_classic_algorithms(value: str) -> list[str]:
     """
-    argparse type= for `seal -a`: canonical classic names (or `null`, whose
-    exclusivity the engine enforces).
+    argparse type= for `generate classic -a`: canonical classic names (or
+    `null`, whose exclusivity the engine enforces).
     """
-    return parse_algorithm_list(value, resolve=_seal_name, choices=[*CLASSIC_NAMES, NULL_TAG])
+    return parse_algorithm_list(value, resolve=_classic_name, choices=[*CLASSIC_NAMES, NULL_TAG])
 
 
-def combine_seal_algorithms(parsed: "list[list[str]] | None") -> list[str]:
+def combine_classic_algorithms(parsed: "list[list[str]] | None") -> list[str]:
     """
-    Merge repeated `seal -a` occurrences in order; no `-a` at all means the
-    engine's default.
+    Merge repeated `generate classic -a` occurrences in order; no `-a` at all
+    means the engine's default.
     """
     if not parsed:
-        return [SEAL_DEFAULT_ALGORITHM]
+        return [CLASSIC_DEFAULT_ALGORITHM]
     return list(dict.fromkeys(name for group in parsed for name in group))
 
 
-def parse_generate_algorithms(value: str) -> list[str]:
-    """argparse type= for `generate -a`: canonical ASC MHL format names."""
+def parse_asc_algorithms(value: str) -> list[str]:
+    """argparse type= for `generate asc -a`: canonical ASC MHL format names."""
     return parse_algorithm_list(value, resolve=asc_canonical_name, choices=ASC_NAMES)
 
 
-def combine_generate_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
+def combine_asc_algorithms(parsed: "list[list[str]] | None") -> tuple[str, ...]:
     """
-    Merge repeated `generate -a` occurrences into one ordered tuple. Empty when
+    Merge repeated `generate asc -a` occurrences into one ordered tuple. Empty when
     none was given: the engine then continues in the history's own format(s), or
     starts a fresh history in its default.
     """
@@ -557,7 +560,7 @@ def combine_selection(parsed: "list[str | list[str]] | None") -> "str | list[str
 
 
 # -----------------------------------------------------------------------------
-# seal / generate
+# generate asc|classic
 # -----------------------------------------------------------------------------
 
 
@@ -565,7 +568,7 @@ def _notice(message: str) -> None:
     sys.stderr.write(to_terminal_sep(f"[NOTICE] {message}") + "\n")
 
 
-def seal(
+def generate_classic(
     path: str,
     algorithms: "list[str]",
     verbose: bool,
@@ -573,12 +576,12 @@ def seal(
     patterns: tuple[str, ...] = (),
 ) -> None:
     """
-    Seal a directory into a classic MHL.
+    Seal a directory with a classic MHL.
     """
     if os.path.isdir(os.path.join(path, ASCMHL_FOLDER)):
         _notice(f"'{path}' also holds an ASC MHL history")
     try:
-        with _hashing_progress(_SEAL_HEADING, path, verbose) as hooks:
+        with _hashing_progress(_GENERATE_CLASSIC_HEADING, path, verbose) as hooks:
             result = seal_classic(
                 path,
                 algorithms,
@@ -594,7 +597,7 @@ def seal(
         sys.stderr.write(to_terminal_sep(line) + "\n")
 
 
-def generate(
+def generate_asc(
     path: str, algorithms: tuple[str, ...], directory_hashes: bool, patterns: tuple[str, ...], verbose: bool
 ) -> None:
     """Generate a new generation: initiate or append one per history level."""
@@ -603,7 +606,7 @@ def generate(
         _notice(f"'{path}' also holds classic MHL files: {', '.join(classic)}")
     options = GenerateOptions(algorithms=algorithms, directory_hashes=directory_hashes, ignore_patterns=patterns)
     try:
-        with _hashing_progress(_GENERATE_HEADING, path, verbose) as hooks:
+        with _hashing_progress(_GENERATE_ASC_HEADING, path, verbose) as hooks:
             result = generate_ascmhl(
                 path, options, on_line=hooks.on_line, on_total=hooks.on_total, on_progress=hooks.on_progress
             )
@@ -848,7 +851,7 @@ def diff(
     Diff the MHLs at `src` - verify's discovery rule, or `src` against a
     standalone `manifest` - each alone: unknown, missing and size-differing
     files. `patterns` exclude paths from a classic manifest's unknown files, as
-    a `seal -e` left them out. Exits with the first non-zero code (unknown
+    a `generate classic -e` left them out. Exits with the first non-zero code (unknown
     files, a warning, yield to a later failure); the closing line tells found
     differences from items that could not be diffed at all.
     """
@@ -1155,8 +1158,11 @@ def rename(old: str, new: str, verbose: bool) -> None:
 # argparse scaffolding
 # -----------------------------------------------------------------------------
 
-_SUBCOMMANDS = {"seal", "generate", "verify", "diff", "flatten", "refactor", "rename", "xsd"}
+_SUBCOMMANDS = {"generate", "verify", "diff", "flatten", "refactor", "rename", "xsd"}
 _GLOBAL_FLAGS = {"-v", "--verbose"}  # valid before the subcommand, so the dispatcher looks past them
+_DIALECT_VERBS = {"generate", "refactor"}  # the verbs that name the dialect they write
+_DIALECTS = ("asc", "classic")
+_DEFAULT_DIALECT = "asc"
 
 
 # Every parser: help is `--help` only (global_opts), no -h.
@@ -1203,12 +1209,31 @@ def dispatch_bare_argument(parser: argparse.ArgumentParser) -> None:
     if os.path.isdir(target):
         parser.error(
             f"'{target}' is a directory; name the verb:\n"
-            f"  mhl seal {target}       write a classic MHL\n"
-            f"  mhl generate {target}   create or extend an ASC MHL history\n"
-            f"  mhl verify {target}     verify its MHLs (-r: every MHL under it)"
+            f"  mhl generate {target}           create or extend an ASC MHL history\n"
+            f"  mhl generate classic {target}   write a classic MHL\n"
+            f"  mhl verify {target}             verify its MHLs (-r: every MHL under it)"
         )
     elif target.lower().endswith(".mhl"):
         sys.argv[at + 1 : at + 1] = ["verify"]
+
+
+def default_dialect() -> None:
+    """
+    generate and refactor name the dialect they write as a subcommand, `asc`
+    when none is given: `mhl generate <dir>` is `mhl generate asc <dir>`. Only
+    the first argument after the verb (global flags looked past) is taken as a
+    dialect, so a directory named like one is spelt `./classic`. `--help`
+    without a dialect is the verb's own help, listing both.
+    """
+    raw = sys.argv[1:]
+    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
+    if at == len(raw) or raw[at] not in _DIALECT_VERBS:
+        return
+    rest = raw[at + 1 :]
+    first = next((i for i, t in enumerate(rest) if t not in _GLOBAL_FLAGS), len(rest))
+    if (first < len(rest) and rest[first] in _DIALECTS) or "--help" in rest:
+        return
+    sys.argv.insert(at + 2 + first, _DEFAULT_DIALECT)
 
 
 def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callable[[str], bool]]]") -> None:
@@ -1216,16 +1241,22 @@ def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callabl
     `verb -h <algo>` might slip for `verb -a <algo>` ('-h' for "hash"; there is
     no -h). When -h is immediately followed by a name `valid` accepts for that
     verb, the usage error points at -a instead of argparse's generic one. Runs
-    after the parsers are built, before parsing.
+    after the parsers are built and the dialect defaulted, before parsing.
+    `verbs` is keyed by verb, or by `verb dialect` for generate and refactor.
     """
     argv = sys.argv[1:]
     for i in range(len(argv) - 1):
         if argv[i] != "-h":
             continue
-        verb = next((t for t in argv[:i] if t in verbs), None)
-        if verb is None:
+        at = next((j for j, t in enumerate(argv[:i]) if t in _SUBCOMMANDS), None)
+        if at is None:
             continue
-        parser, valid = verbs[verb]
+        key = argv[at]
+        if key in _DIALECT_VERBS:
+            key += " " + next((t for t in argv[at + 1 : i] if t in _DIALECTS), _DEFAULT_DIALECT)
+        if key not in verbs:
+            continue
+        parser, valid = verbs[key]
         if valid(argv[i + 1]):
             parser.error(f"unrecognized argument: -h; did you mean '-a {argv[i + 1]}' (-a / --algorithm)?")
 
@@ -1245,19 +1276,60 @@ def main() -> None:
 def _add_parsers(
     subparsers: "argparse._SubParsersAction", global_opts: argparse.ArgumentParser
 ) -> "dict[str, argparse.ArgumentParser]":
-    """Every verb's parser; returns those that take -a, by verb."""
-    seal_p = subparsers.add_parser("seal", help="write a classic MHL of a directory", parents=[global_opts])
-    seal_p.add_argument("path", help="path to directory to seal")
-    seal_p.add_argument(
+    """Every verb's parser; returns those that take -a, by verb (`generate <dialect>` for generate)."""
+    generate_p = subparsers.add_parser(
+        "generate",
+        help="write a new ASC MHL history generation (default) or a classic MHL",
+        description="Write an MHL of a directory; the dialect defaults to asc.",
+        parents=[global_opts],
+    )
+    generate_dialects = generate_p.add_subparsers(dest="dialect", required=True, parser_class=_parser)
+
+    generate_asc_p = generate_dialects.add_parser(
+        "asc", help="verify data and write a new ASC MHL history generation (default)", parents=[global_opts]
+    )
+    generate_asc_p.add_argument(
+        "path", type=history_path("generate asc"), help="directory to generate a generation for, or a generation .mhl"
+    )
+    generate_asc_p.add_argument(
         "-a",
         "--algorithm",
-        type=parse_seal_algorithms,
+        type=parse_asc_algorithms,
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"hash algorithm: {', '.join([*CLASSIC_NAMES, NULL_TAG])} (default: {SEAL_DEFAULT_ALGORITHM})",
+        help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM})",
     )
-    seal_p.add_argument(
+    generate_asc_p.add_argument(
+        "--directory-hashes",
+        action="store_true",
+        help="record directory hashes and compare them against the history's",
+    )
+    _add_exclude_arguments(generate_asc_p)
+    generate_asc_p.set_defaults(
+        func=lambda a: generate_asc(
+            a.path,
+            combine_asc_algorithms(a.algorithm),
+            a.directory_hashes,
+            gather_exclude_patterns(a.exclude, a.exclude_from),
+            a.verbose,
+        )
+    )
+
+    generate_classic_p = generate_dialects.add_parser(
+        "classic", help="write a classic MHL of a directory, nothing verified first", parents=[global_opts]
+    )
+    generate_classic_p.add_argument("path", help="directory to write a classic MHL of")
+    generate_classic_p.add_argument(
+        "-a",
+        "--algorithm",
+        type=parse_classic_algorithms,
+        action="append",
+        default=None,
+        metavar="ALGO[,ALGO...]",
+        help=f"hash algorithm: {', '.join([*CLASSIC_NAMES, NULL_TAG])} (default: {CLASSIC_DEFAULT_ALGORITHM})",
+    )
+    generate_classic_p.add_argument(
         "-o",
         "--output-dir",
         dest="output_dir",
@@ -1265,45 +1337,14 @@ def _add_parsers(
         metavar="DIR",
         help="directory to write the MHL into (default: directory root)",
     )
-    _add_exclude_arguments(seal_p)
-    seal_p.set_defaults(
-        func=lambda a: seal(
+    _add_exclude_arguments(generate_classic_p)
+    generate_classic_p.set_defaults(
+        func=lambda a: generate_classic(
             a.path,
-            combine_seal_algorithms(a.algorithm),
+            combine_classic_algorithms(a.algorithm),
             a.verbose,
             a.output_dir,
             gather_exclude_patterns(a.exclude, a.exclude_from),
-        )
-    )
-
-    generate_p = subparsers.add_parser(
-        "generate", help="verify data and write a new ASC MHL history generation", parents=[global_opts]
-    )
-    generate_p.add_argument(
-        "path", type=history_path("generate"), help="directory to generate a generation for, or a generation .mhl"
-    )
-    generate_p.add_argument(
-        "-a",
-        "--algorithm",
-        type=parse_generate_algorithms,
-        action="append",
-        default=None,
-        metavar="ALGO[,ALGO...]",
-        help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM})",
-    )
-    generate_p.add_argument(
-        "--directory-hashes",
-        action="store_true",
-        help="record directory hashes and compare them against the history's",
-    )
-    _add_exclude_arguments(generate_p)
-    generate_p.set_defaults(
-        func=lambda a: generate(
-            a.path,
-            combine_generate_algorithms(a.algorithm),
-            a.directory_hashes,
-            gather_exclude_patterns(a.exclude, a.exclude_from),
-            a.verbose,
         )
     )
 
@@ -1332,7 +1373,7 @@ def _add_parsers(
         parents=[global_opts],
     )
     _add_walk_arguments(diff_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes")
-    _add_exclude_arguments(diff_p, help_suffix=", as sealed (classic MHLs only)")
+    _add_exclude_arguments(diff_p, help_suffix=", as given to generate classic (classic MHLs only)")
     diff_p.set_defaults(func=lambda a: _diff_args(diff_p, a))
 
     flatten_p = subparsers.add_parser(
@@ -1346,14 +1387,16 @@ def _add_parsers(
 
     refactor_p = subparsers.add_parser(
         "refactor",
-        help="refactor transfer reports or MHLs into ASC MHL histories or classic MHLs",
+        help="refactor transfer reports or MHLs into ASC MHL histories (default) or classic MHLs",
+        description="Refactor reports or MHLs into another MHL; the dialect defaults to asc.",
         parents=[global_opts],
     )
     dialects = refactor_p.add_subparsers(dest="dialect", required=True, parser_class=_parser)
     for dialect, help_text, source_help in (
         (
             "asc",
-            "initiate an ASC MHL history from each job's report, or from classic MHLs and standalone manifests",
+            "initiate an ASC MHL history from each job's report, or from classic MHLs and standalone manifests "
+            "(default)",
             "transfer reports, or classic MHLs and standalone ASC MHL manifests of one directory "
             "(one generation each, oldest first)",
         ),
@@ -1400,11 +1443,11 @@ def _add_parsers(
     _add_walk_arguments(xsd_p, schema=True)
     xsd_p.set_defaults(func=lambda a: sys.exit(_schema_check(a.path, a.recursive)))
 
-    return {"seal": seal_p, "generate": generate_p, "verify": verify_p}
+    return {"generate asc": generate_asc_p, "generate classic": generate_classic_p, "verify": verify_p}
 
 
 def _add_exclude_arguments(parser: argparse.ArgumentParser, *, help_suffix: str = "") -> None:
-    """The path-exclusion options shared by `seal`, `generate`, `diff` and `refactor classic`."""
+    """The path-exclusion options shared by `generate asc|classic`, `diff` and `refactor classic`."""
     parser.add_argument(
         "-e",
         "--exclude",
@@ -1504,10 +1547,11 @@ def _main() -> None:
     parser, subparsers, global_opts = build_parser("mhl", metadata("mhl-suite")["Summary"])
     takes_algorithm = _add_parsers(subparsers, global_opts)
     dispatch_bare_argument(parser)
+    default_dialect()
     hint_algorithm_flag(
         {
-            "seal": (takes_algorithm["seal"], lambda name: _seal_name(name) is not None),
-            "generate": (takes_algorithm["generate"], lambda name: asc_canonical_name(name) is not None),
+            "generate classic": (takes_algorithm["generate classic"], lambda name: _classic_name(name) is not None),
+            "generate asc": (takes_algorithm["generate asc"], lambda name: asc_canonical_name(name) is not None),
             "verify": (takes_algorithm["verify"], lambda name: name == VERIFY_ALL or _verify_name(name) is not None),
         }
     )

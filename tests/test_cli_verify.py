@@ -234,7 +234,7 @@ def mixed_tree(mhl, tmp_path):
     """
     day = tmp_path / "day"
     make_tree(day, {"A001/Clips/a.mov": b"aa", "B001/Clips/b.mov": b"bb"})
-    assert mhl(["seal", day / "A001"])[0] == 0
+    assert mhl(["generate", "classic", day / "A001"])[0] == 0
     assert mhl(["generate", day / "B001"])[0] == 0
     return day
 
@@ -450,7 +450,7 @@ class TestBareDirectory:
         make_tree(tmp_path, {"a.mov": b"a"})
         rc, out, err = mhl([tmp_path])
         assert (rc, out) == (2, "")
-        for verb in ("seal", "generate", "verify"):
+        for verb in ("generate", "generate classic", "verify"):
             assert f"mhl {verb} {tmp_path}" in err
         assert os.listdir(tmp_path) == ["a.mov"]
 
@@ -544,7 +544,7 @@ class TestVerifyAlgorithmSelection:
         End to end: a real md5,xxhash seal verifies clean by default and per -a.
         """
         make_tree(tmp_path, {"a.bin": b"hello", "b/c.bin": b"world"})
-        assert mhl(["seal", tmp_path, "-a", "md5,xxhash"])[0] == 0
+        assert mhl(["generate", "classic", tmp_path, "-a", "md5,xxhash"])[0] == 0
         manifest = next(tmp_path.glob("*.mhl"))
         assert mhl(["verify", manifest])[0] == 0
         assert mhl(["verify", manifest, "-a", "md5"])[0] == 0
@@ -629,7 +629,7 @@ class TestVerifyAlgorithmSelection:
         """
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a", "b.mov": b"b", "c.mov": b"c"})
-        assert mhl(["seal", root])[0] == 0
+        assert mhl(["generate", "classic", root])[0] == 0
         rc, _, err = mhl(["verify", "-a", "xxh128", root])
         assert rc == 11
         assert "[ERROR] requested hash xxh128 not stored for any of 3 files" in err
@@ -716,7 +716,7 @@ class TestUnicodeNormalization:
         assert rc == 11
         assert "hash mismatch" in err
 
-    @pytest.mark.parametrize("write_verb", ["seal", "generate"])
+    @pytest.mark.parametrize("write_verb", [["generate", "classic"], ["generate"]])
     def test_verify_stays_clean_after_form_drift(self, mhl, tmp_path, write_verb):
         """
         A recorded name whose form drifts on disk later (HFS+ round-trip,
@@ -728,7 +728,7 @@ class TestUnicodeNormalization:
         root.mkdir()
         (root / _NFC).write_bytes(b"payload")
         (root / "plain.txt").write_bytes(b"control")
-        assert mhl([write_verb, root])[0] == 0
+        assert mhl([*write_verb, root])[0] == 0
         os.rename(root / _NFC, root / _NFD)
         if _NFD not in os.listdir(root):
             pytest.skip("host filesystem does not preserve the renamed normalization form")
@@ -2160,8 +2160,8 @@ class TestProgressBar:
         """
         make_tree(tmp_path / "A", {"a.mov": b"a" * 1000, "B/b.mov": b"b" * 2000})
         make_tree(tmp_path / "C", {"c.mov": b"c" * 500})
-        assert mhl(["seal", tmp_path / "A"])[0] == 0
-        assert mhl(["seal", tmp_path / "C"])[0] == 0
+        assert mhl(["generate", "classic", tmp_path / "A"])[0] == 0
+        assert mhl(["generate", "classic", tmp_path / "C"])[0] == 0
         rc, out, _ = mhl_tty(["verify", "-r", tmp_path])
         assert rc == 0
         (bar,) = live_bars

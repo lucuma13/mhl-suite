@@ -26,7 +26,7 @@ def generated_tree(mhl, tmp_path, spec):
 
 def sealed_roll(mhl, root, spec):
     make_tree(root, spec)
-    assert mhl(["seal", root])[0] == 0
+    assert mhl(["generate", "classic", root])[0] == 0
     return next(root.glob("*.mhl"))
 
 
@@ -168,7 +168,7 @@ class TestDiffClassic:
         make_tree(root, {"a.mov": b"a", "Proxy/a.mp4": b"p", "notes.txt": b"n"})
         spec = tmp_path / "excludes"
         spec.write_text("notes.txt\n")
-        assert mhl(["seal", root, "-e", "Proxy/", "--exclude-from", spec])[0] == 0
+        assert mhl(["generate", "classic", root, "-e", "Proxy/", "--exclude-from", spec])[0] == 0
         manifest = next(root.glob("*.mhl"))
         rc, _, err = mhl(["diff", "-v", manifest])
         assert rc == 21

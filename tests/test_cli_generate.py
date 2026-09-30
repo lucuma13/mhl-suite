@@ -169,7 +169,7 @@ class TestGenerateProgress:
         (bar,) = live_bars
         (task,) = bar.progress.tasks
         assert task.total == task.completed == 6000
-        assert bar.label.plain == f"{mhl_tool._GENERATE_HEADING}pkg"
+        assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}pkg"
         assert "new.bin" in out
 
 
@@ -211,13 +211,13 @@ class TestGenerateAlgorithms:
         assert "<xxh128" not in text
 
     def test_parsed_names_are_canonical_and_deduped(self):
-        assert mhl_tool.parse_generate_algorithms(" XXH64 , md5,xxh64") == ["xxh64", "md5"]
+        assert mhl_tool.parse_asc_algorithms(" XXH64 , md5,xxh64") == ["xxh64", "md5"]
         with pytest.raises(argparse.ArgumentTypeError):
-            mhl_tool.parse_generate_algorithms(" , ")
+            mhl_tool.parse_asc_algorithms(" , ")
 
     def test_repeated_flags_merge_and_no_flag_leaves_the_choice_to_the_engine(self):
-        assert mhl_tool.combine_generate_algorithms([["md5"], ["c4", "md5"]]) == ("md5", "c4")
-        assert mhl_tool.combine_generate_algorithms(None) == ()
+        assert mhl_tool.combine_asc_algorithms([["md5"], ["c4", "md5"]]) == ("md5", "c4")
+        assert mhl_tool.combine_asc_algorithms(None) == ()
 
 
 class TestGenerateTargets:
@@ -261,7 +261,7 @@ class TestGenerateMixedDialects:
     def test_a_directory_with_classic_mhls_is_flagged_and_generated(self, mhl, tmp_path):
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a"})
-        assert mhl(["seal", root])[0] == 0
+        assert mhl(["generate", "classic", root])[0] == 0
         classic = next(root.glob("*.mhl")).name
         rc, _, err = mhl(["generate", root])
         assert rc == 0
@@ -271,10 +271,10 @@ class TestGenerateMixedDialects:
     def test_a_classic_manifest_is_refused_by_name(self, mhl, tmp_path):
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a"})
-        assert mhl(["seal", root])[0] == 0
+        assert mhl(["generate", "classic", root])[0] == 0
         rc, _, err = mhl(["generate", next(root.glob("*.mhl"))])
         assert rc == 2
-        assert "generate works on ASC MHL histories only" in err
+        assert "generate asc works on ASC MHL histories only" in err
         assert not (root / "ascmhl").exists()
 
 

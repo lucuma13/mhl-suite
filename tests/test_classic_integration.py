@@ -26,7 +26,7 @@ class TestRoundTrip:
 
     def _round_trip(self, mhl, tmp_path, spec, algo="md5"):
         make_tree(tmp_path, spec)
-        rc1, _, _ = mhl(["seal", str(tmp_path), "-a", algo])
+        rc1, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", algo])
         assert rc1 == 0
         mhl_file = next(tmp_path.glob("*.mhl"))
         rc2, _, _ = mhl(["verify", str(mhl_file)])
@@ -57,7 +57,7 @@ class TestStressAndEdgeCases:
             (tmp_path / f"f{i:05d}.bin").write_bytes(f"data-{i}".encode())
 
         t0 = time.perf_counter()
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         seal_time = time.perf_counter() - t0
         assert rc == 0
         print(f"\n  seal 1000 files: {seal_time * 1000:.0f}ms")
@@ -88,7 +88,7 @@ class TestStressAndEdgeCases:
             except OSError:
                 continue
 
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         mhl_file = next(tmp_path.glob("*.mhl"))
@@ -103,7 +103,7 @@ class TestStressAndEdgeCases:
         except OSError:
             pytest.skip("FS doesn't allow 200-char names")
 
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         mhl_file = next(tmp_path.glob("*.mhl"))
@@ -112,7 +112,7 @@ class TestStressAndEdgeCases:
 
     def test_empty_directory(self, mhl, tmp_path):
         """Sealing an empty directory should produce a manifest with no <hash>."""
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         mhl_file = next(tmp_path.glob("*.mhl"))
@@ -126,7 +126,7 @@ class TestStressAndEdgeCases:
             chunk = os.urandom(1024 * 1024)
             f.writelines(chunk for _ in range(50))
 
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         mhl_file = next(tmp_path.glob("*.mhl"))
@@ -136,7 +136,7 @@ class TestStressAndEdgeCases:
     def test_subtle_corruption(self, mhl, tmp_path):
         """Flipping one byte in a 10MB file should be caught."""
         (tmp_path / "data.bin").write_bytes(b"X" * (10 * 1024 * 1024))
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         with open(tmp_path / "data.bin", "r+b") as f:
@@ -217,7 +217,7 @@ class TestWalkEdgeCases:
         locked = tmp_path / "locked"
         locked.chmod(0o000)
         try:
-            rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+            rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
             assert rc == 0
             mhl_file = next(tmp_path.glob("*.mhl"))
             text = mhl_file.read_text()
@@ -261,7 +261,7 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        rc, _, _ = mhl(["seal", str(pkg), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(pkg), "-a", "md5"])
         assert rc == 0
         text = next(pkg.glob("*.mhl")).read_text()
         # Only the real file is sealed; the symlink is excluded entirely.
@@ -285,7 +285,7 @@ class TestSymlinks:
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this filesystem")
 
-        rc, _, _ = mhl(["seal", str(pkg), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(pkg), "-a", "md5"])
         assert rc == 0
         text = next(pkg.glob("*.mhl")).read_text()
         # Only the real file is sealed; both symlinks are excluded entirely.

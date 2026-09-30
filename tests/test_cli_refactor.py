@@ -392,12 +392,12 @@ class TestRefactorDialect:
         assert len(list(dest.glob("*.mhl"))) == 1
         assert not (dest / "ascmhl").exists()
 
-    def test_the_dialect_is_required(self, mhl, tmp_path):
+    def test_no_dialect_is_asc(self, mhl, tmp_path):
         (dest,), report = report_job(tmp_path)
         rc, _, err = mhl(["refactor", report])
-        assert rc == 2
-        assert "invalid choice" in err
-        assert not list(dest.rglob("*.mhl"))
+        assert (rc, err) == (0, "")
+        assert len(list((dest / "ascmhl").glob("*.mhl"))) == 1
+        assert not list(dest.glob("*.mhl"))
 
     @pytest.mark.parametrize("option", ["-o", "-e"])
     def test_output_dir_and_excludes_are_classic_only(self, mhl, tmp_path, option):

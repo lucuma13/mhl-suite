@@ -31,7 +31,7 @@ class TestRenameClassic:
         rc, out, _ = mhl(["rename", card / "b.mov", card / "c.mov"])
         assert (rc, out) == (0, f"Updated MHL: {manifest} (1 entry renamed)\n")  # edits listed even without -v
 
-        assert mhl(["seal", card])[0] == 0  # a second seal records the first manifest
+        assert mhl(["generate", "classic", card])[0] == 0  # a second seal records the first manifest
         second = next(m for m in card.glob("*.mhl") if m != manifest)
         rc, out, _ = mhl(["rename", card / "c.mov", card / "d.mov"])
         assert rc == 0
@@ -83,7 +83,7 @@ class TestRenameBothDialects:
         card = tmp_path / "card"
         make_tree(card, {"Clips/a.mov": b"a"})
         # As an offload tool leaves it: neither dialect records the other.
-        assert mhl(["seal", card])[0] == 0
+        assert mhl(["generate", "classic", card])[0] == 0
         classic = next(card.glob("*.mhl"))
         aside = shutil.move(classic, tmp_path / classic.name)
         assert mhl(["generate", card])[0] == 0

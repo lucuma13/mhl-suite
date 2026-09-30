@@ -1,4 +1,4 @@
-"""Tests for classic_seal, driven through `mhl seal`."""
+"""Tests for classic_seal, driven through `mhl generate classic`."""
 
 import builtins
 import errno
@@ -32,7 +32,7 @@ class TestSeal:
     def test_seal_basic_md5(self, mhl, tmp_path):
         """A simple seal with md5 produces a valid manifest, quietly, naming the suite as its creator tool."""
         make_tree(tmp_path, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, out, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, out, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert (rc, out, err) == (0, "", "")
         mhls = list(tmp_path.glob("*.mhl"))
@@ -60,7 +60,7 @@ class TestSeal:
                 "Bravo/b1.mov": b"z",
             },
         )
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -78,7 +78,7 @@ class TestSeal:
         hashing, not after it.
         """
         make_tree(tmp_path, {f"Alpha/take{n}.mov": b"x" * (n + 1) for n in range(6)} | {"z.mov": b"y"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -93,7 +93,7 @@ class TestSeal:
         under `Error: `.
         """
         make_tree(tmp_path, {"zz.bin": b"", "Alpha/a.bin": b"", "ok.bin": b"data"})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 2
         assert err.splitlines() == [
@@ -108,11 +108,11 @@ class TestSeal:
         The hint's patterns are gitignore syntax.
         """
         make_tree(tmp_path, {"zz.bin": b"", "sub/zz.bin": b"data", "take[1].wav": b"", "take1.wav": b"x"})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 2
         flags = shlex.split(err.splitlines()[-1].split("exclude them with: ", 1)[1])
 
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5", *flags])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5", *flags])
         assert (rc, err) == (0, "")
         text = next(tmp_path.glob("*.mhl")).read_text()
         assert re.findall(r"<file>(.*?)</file>", text) == ["sub/zz.bin", "take1.wav"]
@@ -123,7 +123,7 @@ class TestSeal:
         the real backslash→'/' conversion; on POSIX it confirms we never emit native separators. Pairs with
         TestToTerminalSep, which locks the inverse - the terminal is the one place the native separator appears."""
         make_tree(tmp_path, {"sub/b.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -133,7 +133,7 @@ class TestSeal:
     def test_seal_with_sha1(self, mhl, tmp_path):
         """sha1 algorithm produces sha1 tags."""
         make_tree(tmp_path, {"a.bin": b"x"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "sha1"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "sha1"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -152,7 +152,7 @@ class TestSeal:
                 "._visible.bin": b"resource fork",
             },
         )
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -173,7 +173,7 @@ class TestSeal:
                 "🎬.mp4": b"emoji",
             },
         )
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text(encoding="utf-8")
@@ -198,7 +198,7 @@ class TestSeal:
         spec_file = tmp_path / "excludes.txt"
         spec_file.write_text("TrashDir/\n", encoding="utf-8")
         rc, out, err = mhl(
-            ["seal", "-v", "-a", "md5", "-e", ".*_sounddev", "--exclude-from", str(spec_file), str(card)]
+            ["generate", "classic", "-v", "-a", "md5", "-e", ".*_sounddev", "--exclude-from", str(spec_file), str(card)]
         )
 
         assert (rc, err) == (0, "")
@@ -216,7 +216,7 @@ class TestSeal:
     def test_seal_null_aborts_on_empty_file(self, mhl, tmp_path):
         """The empty-file refusal is universal - it applies to a null seal too."""
         make_tree(tmp_path, {"empty.bin": b""})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "null"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "null"])
 
         assert rc == 2
         assert "empty.bin" in err
@@ -225,7 +225,7 @@ class TestSeal:
     def test_seal_null_produces_null_tag(self, mhl, tmp_path):
         """`-a null` records <null> entries with <size> and no computed digest."""
         make_tree(tmp_path, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "null"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "null"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -239,7 +239,7 @@ class TestSeal:
         """A null manifest must validate against the bundled XSD (guards the
         fixed="" / positiveInteger constraints)."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "null"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "null"])
         assert rc == 0
         manifest = next(tmp_path.glob("*.mhl"))
         rc, _, _ = mhl(["xsd", str(manifest)])
@@ -248,16 +248,16 @@ class TestSeal:
     def test_seal_null_round_trips_through_verify(self, mhl, tmp_path):
         """A null manifest verifies clean (existence + size)."""
         make_tree(tmp_path, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "null"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "null"])
         assert rc == 0
         manifest = next(tmp_path.glob("*.mhl"))
         rc, _, _ = mhl(["verify", str(manifest)])
         assert rc == 0
 
     def test_seal_null_verbose_shows_size(self, mhl, tmp_path):
-        """`seal -v -a null` reports each file by size, not a hash."""
+        """`generate classic -v -a null` reports each file by size, not a hash."""
         make_tree(tmp_path, {"a.bin": b"hello"})  # 5 bytes
-        rc, out, _ = mhl(["seal", "-v", "-a", "null", str(tmp_path)])
+        rc, out, _ = mhl(["generate", "classic", "-v", "-a", "null", str(tmp_path)])
         assert rc == 0
         assert "[OK] a.bin  size: 5" in out
 
@@ -269,13 +269,13 @@ class TestSeal:
             raise AssertionError("null seal must not hash files")
 
         monkeypatch.setattr(core_hashing, "get_hashes", _boom)
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "null"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "null"])
         assert rc == 0
 
     def test_seal_null_rejects_combination_one_flag(self, mhl, tmp_path):
         """`-a null,md5` is contradictory (null is size-only) and rejected."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "null,md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "null,md5"])
         assert rc == 2
         assert "null" in err
         assert list(tmp_path.glob("*.mhl")) == []
@@ -283,7 +283,7 @@ class TestSeal:
     def test_seal_null_rejects_combination_repeated_flags(self, mhl, tmp_path):
         """`-a null -a md5` (separate flags) is rejected the same way."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "null", "-a", "md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "null", "-a", "md5"])
         assert rc == 2
         assert "null" in err
         assert list(tmp_path.glob("*.mhl")) == []
@@ -291,19 +291,19 @@ class TestSeal:
     def test_seal_invalid_algorithm(self, mhl, tmp_path):
         """Unknown algorithm should be rejected by argparse with exit 2."""
         make_tree(tmp_path, {"a.bin": b"x"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "blake2"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "blake2"])
         assert rc == 2
 
     def test_seal_nonexistent_directory(self, mhl):
         """Non-existent path should fail cleanly with exit 2."""
-        rc, _, _ = mhl(["seal", "/nonexistent/path/xyz", "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", "/nonexistent/path/xyz", "-a", "md5"])
         assert rc == 2
 
     def test_seal_output_dir_writes_manifest_to_ancestor(self, mhl, tmp_path):
         """-o writes the MHL into the chosen ancestor, with paths relative to it."""
         shoot = tmp_path / "shoot"
         make_tree(shoot, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(shoot), "-a", "md5", "-o", str(tmp_path)])
+        rc, _, _ = mhl(["generate", "classic", str(shoot), "-a", "md5", "-o", str(tmp_path)])
 
         assert rc == 0
         # Manifest lands in the ancestor, not the sealed directory.
@@ -319,7 +319,7 @@ class TestSeal:
         """A manifest sealed into an ancestor verifies cleanly from that location."""
         shoot = tmp_path / "shoot"
         make_tree(shoot, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(shoot), "-a", "md5", "-o", str(tmp_path)])
+        rc, _, _ = mhl(["generate", "classic", str(shoot), "-a", "md5", "-o", str(tmp_path)])
         assert rc == 0
         manifest = next(tmp_path.glob("*.mhl"))
 
@@ -329,7 +329,7 @@ class TestSeal:
     def test_seal_output_dir_default_unchanged(self, mhl, tmp_path):
         """Without -o the manifest stays at the root with bare relative paths."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
@@ -341,50 +341,50 @@ class TestSeal:
         make_tree(shoot, {"a.bin": b"x"})
         sibling = tmp_path / "elsewhere"
         sibling.mkdir()
-        rc, _, err = mhl(["seal", str(shoot), "-a", "md5", "-o", str(sibling)])
+        rc, _, err = mhl(["generate", "classic", str(shoot), "-a", "md5", "-o", str(sibling)])
         assert rc == 2
         assert "one of its parents" in err
         # A descendant of the sealed tree is likewise rejected.
         descendant = shoot / "b"
         descendant.mkdir()
-        rc, _, _ = mhl(["seal", str(shoot), "-a", "md5", "-o", str(descendant)])
+        rc, _, _ = mhl(["generate", "classic", str(shoot), "-a", "md5", "-o", str(descendant)])
         assert rc == 2
 
     def test_seal_output_dir_nonexistent_is_rejected(self, mhl, tmp_path):
         """-o pointing at a non-existent / non-directory path fails with exit 2."""
         make_tree(tmp_path, {"a.bin": b"x"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-o", str(tmp_path / "missing")])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-o", str(tmp_path / "missing")])
         assert rc == 2
 
 
 class TestSealVerbose:
-    """seal -v streams per-file hashes, skipped files, and a completion line."""
+    """generate classic -v streams per-file hashes, skipped files, and a completion line."""
 
     def test_seal_verbose_success_output(self, mhl, tmp_path):
         """Umbrella for seal's verbose per-file success line - strengthen this
         rather than adding a sibling per detail (skip / completion lines have their own scenario tests)."""
         make_tree(tmp_path, {"clip.mxf": b"data"})
-        rc, out, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-v"])
+        rc, out, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-v"])
         assert rc == 0
         assert "[OK] clip.mxf" in out
         assert "md5:" in out  # the algorithm tag and digest are shown
 
     def test_verbose_prints_skip_for_os_junk(self, mhl, tmp_path):
         make_tree(tmp_path, {"clip.mxf": b"data", ".DS_Store": b"junk"})
-        rc, out, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-v"])
+        rc, out, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-v"])
         assert rc == 0
         assert "[SKIP] .DS_Store (OS metadata)" in out
 
     def test_os_junk_skip_silent_without_verbose(self, mhl, tmp_path):
         make_tree(tmp_path, {"clip.mxf": b"data", ".DS_Store": b"junk"})
-        rc, out, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, out, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         assert "[SKIP]" not in out
         assert "[OK]" not in out
 
     def test_verbose_prints_completion_line(self, mhl, tmp_path):
         make_tree(tmp_path, {"clip.mxf": b"data"})
-        rc, out, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-v"])
+        rc, out, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-v"])
         assert rc == 0
         assert "Created MHL:" in out
         assert ".mhl" in out
@@ -417,7 +417,7 @@ class TestSealProgress:
 
 
 class TestSealMultiFormat:
-    """seal -a md5,xxhash records multiple hashes per file in a single read pass."""
+    """generate classic -a md5,xxhash records multiple hashes per file in a single read pass."""
 
     @staticmethod
     def _hash_element(mhl_path):
@@ -425,7 +425,7 @@ class TestSealMultiFormat:
 
     def test_two_formats_emitted_per_file(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5,xxhash"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,xxhash"])
         assert rc == 0
         h = self._hash_element(next(tmp_path.glob("*.mhl")))
         assert h.findtext("md5") == hashlib.md5(b"hello").hexdigest()
@@ -436,7 +436,7 @@ class TestSealMultiFormat:
 
     def test_multi_format_passes_xsd(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"hello", "b/c.bin": b"world"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5,sha1,xxhash"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,sha1,xxhash"])
         assert rc == 0
         rc2, _, err = mhl(["xsd", str(next(tmp_path.glob("*.mhl")))])
         assert rc2 == 0, err
@@ -444,14 +444,14 @@ class TestSealMultiFormat:
     def test_alias_dedup_single_element(self, mhl, tmp_path):
         """Aliases that resolve to the same manifest tag collapse to one element."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "xxhash,xxh64,xxhash64be"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "xxhash,xxh64,xxhash64be"])
         assert rc == 0
         assert next(tmp_path.glob("*.mhl")).read_text().count("<xxhash64be>") == 1
 
     def test_default_is_single_xxhash(self, mhl, tmp_path):
         """No -a still produces exactly one xxhash64be - byte-compatible with before."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path)])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path)])
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
         assert text.count("<xxhash64be>") == 1
@@ -459,13 +459,13 @@ class TestSealMultiFormat:
 
     def test_bad_name_in_list_errors(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5,blake2"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5,blake2"])
         assert rc == 2
         assert "blake2" in err
 
     def test_verbose_prints_each_format(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, out, _ = mhl(["seal", str(tmp_path), "-a", "md5,xxhash", "-v"])
+        rc, out, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,xxhash", "-v"])
         assert rc == 0
         assert "md5:" in out
         assert "xxhash64be:" in out
@@ -473,7 +473,7 @@ class TestSealMultiFormat:
     def test_repeated_flag_records_each_format(self, mhl, tmp_path):
         """-a md5 -a sha1 is equivalent to -a md5,sha1."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-a", "sha1"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-a", "sha1"])
         assert rc == 0
         h = self._hash_element(next(tmp_path.glob("*.mhl")))
         assert h.findtext("md5") == hashlib.md5(b"hello").hexdigest()
@@ -482,7 +482,7 @@ class TestSealMultiFormat:
     def test_repeated_flag_mixed_with_comma_list(self, mhl, tmp_path):
         """Repeated and comma forms combine: -a md5,sha1 -a xxhash records all three."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5,sha1", "-a", "xxhash"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,sha1", "-a", "xxhash"])
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
         assert text.count("<md5>") == 1
@@ -492,7 +492,7 @@ class TestSealMultiFormat:
     def test_repeated_flag_dedups_across_occurrences(self, mhl, tmp_path):
         """-a md5 -a md5 collapses to a single md5 element."""
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5", "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-a", "md5"])
         assert rc == 0
         assert next(tmp_path.glob("*.mhl")).read_text().count("<md5>") == 1
 
@@ -509,7 +509,7 @@ class TestSealMultiFormat:
             return real_open(path, *args, **kwargs)
 
         monkeypatch.setattr(core_hashing, "open", counting_open, raising=False)
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5,sha1,xxhash"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,sha1,xxhash"])
         assert rc == 0
         assert opens == [str(target)], f"expected one read pass, got {len(opens)}"
 
@@ -570,7 +570,7 @@ class TestSealAtomicCollision:
     def test_no_collision_writes_primary_path(self, mhl, tmp_path):
         """Under no collision the manifest lands at the bare timestamped name."""
         make_tree(tmp_path, {"a.bin": b"data"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         mhls = list(tmp_path.glob("*.mhl"))
         assert len(mhls) == 1
@@ -583,10 +583,10 @@ class TestSealAtomicCollision:
         """A collision must produce a _1.mhl rather than overwriting or failing.
         Two seals → two distinct files."""
         make_tree(tmp_path, {"a.bin": b"data"})
-        rc1, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc1, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc1 == 0
 
-        rc2, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc2, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc2 == 0
 
         mhls = sorted(tmp_path.glob("*.mhl"))
@@ -603,7 +603,7 @@ class TestSealAtomicCollision:
         (tmp_path / f"{base}_{frozen_dt.ts}.mhl").write_text("placeholder")
         (tmp_path / f"{base}_{frozen_dt.ts}_1.mhl").write_text("placeholder")
 
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 0
         expected = tmp_path / f"{base}_{frozen_dt.ts}_2.mhl"
@@ -628,7 +628,7 @@ class TestSealLeavesNoUnfinishedManifest:
             raise OSError(errno.EIO, "Input/output error")
 
         monkeypatch.setattr(os, "fsync", eio)
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
 
         assert rc == 1
         assert re.search(r"Error: '.+\.mhl' cannot be written: Input/output error", err)
@@ -670,7 +670,7 @@ class TestSealConcurrency:
     def test_auto_parallel_produces_correct_digests(self, mhl, tmp_path, monkeypatch):
         make_tree(tmp_path, {"a.bin": b"hello", "sub/b.bin": b"world"})
         self._force_parallel(monkeypatch)
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         text = next(tmp_path.glob("*.mhl")).read_text()
         assert hashlib.md5(b"hello").hexdigest() in text
@@ -698,7 +698,7 @@ class TestSealContextLog:
 
     def test_seal_records_context_in_log(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"data"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
 
         text = next(tmp_path.glob("*.mhl")).read_text(encoding="utf-8")
@@ -709,7 +709,7 @@ class TestSealContextLog:
 
     def test_manifest_with_log_is_xsd_valid(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"data"})
-        mhl(["seal", str(tmp_path), "-a", "md5"])
+        mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         rc, _, err = mhl(["xsd", str(next(tmp_path.glob("*.mhl")))])
         assert rc == 0, err
 
@@ -718,7 +718,7 @@ class TestSealContextLog:
         proceeds and simply omits <log>."""
         monkeypatch.setattr(core_seal, "seal_context", lambda path: {})
         make_tree(tmp_path, {"a.bin": b"data"})
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         assert "<log>" not in next(tmp_path.glob("*.mhl")).read_text(encoding="utf-8")
 
@@ -754,7 +754,7 @@ class TestSealUnicodeCollisionGuard:
 
         monkeypatch.setattr(core_seal, "_iter_files_for_seal", twin_iter)
 
-        rc, _, err = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 2
         assert "Unicode-equivalent" in err
         # Both byte spellings are named - visually identical, so the message
@@ -768,6 +768,6 @@ class TestSealUnicodeCollisionGuard:
         different accented names seal fine."""
         (tmp_path / self._NFD).write_bytes(b"one")  # e + combining acute (NFD)
         (tmp_path / "ros\u00e8.txt").write_bytes(b"two")  # precomposed e-grave: a different canonical name
-        rc, _, _ = mhl(["seal", str(tmp_path), "-a", "md5"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         assert len(list(tmp_path.glob("*.mhl"))) == 1

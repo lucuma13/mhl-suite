@@ -47,7 +47,7 @@ class TestFlattenClassicInputRefused:
     def classic_roll(self, mhl, tmp_path):
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a"})
-        assert mhl(["seal", root])[0] == 0
+        assert mhl(["generate", "classic", root])[0] == 0
         return root
 
     def test_a_classic_manifest_is_refused(self, mhl, tmp_path, classic_roll):
