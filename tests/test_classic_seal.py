@@ -425,12 +425,11 @@ class TestSealMultiFormat:
 
     def test_two_formats_emitted_per_file(self, mhl, tmp_path):
         make_tree(tmp_path, {"a.bin": b"hello"})
-        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5,xxhash"])
+        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "xxhash,md5"])
         assert rc == 0
         h = self._hash_element(next(tmp_path.glob("*.mhl")))
         assert h.findtext("md5") == hashlib.md5(b"hello").hexdigest()
         assert h.findtext("xxhash64be") == xxhash.xxh64(b"hello").hexdigest()
-        # Both hash elements precede a single shared <hashdate>, in -a order.
         tags = [etree.QName(e).localname for e in h]
         assert tags == ["file", "size", "lastmodificationdate", "md5", "xxhash64be", "hashdate"]
 

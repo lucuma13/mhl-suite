@@ -44,7 +44,7 @@ from lxml import etree
 
 from mhl_suite import __version__, hashing
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import ASC_FORMATS, asc_check
+from mhl_suite.algorithms import ASC_FORMATS, FORMAT_ORDER, asc_check
 from mhl_suite.ascmhl_dircheck import (
     ROOT_PATH,
     compare_pair,
@@ -103,10 +103,6 @@ from mhl_suite.xmlutil import serialize
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
-
-# The hash-format element order inside HashType and the directory-hash
-# containers - both are XSD <sequence>s, so emission order is normative.
-FORMAT_ORDER = ("c4", "md5", "sha1", "xxh128", "xxh3", "xxh64")
 
 MANIFEST_NAMESPACE = "urn:ASC:MHL:v2.0"
 DIRECTORY_NAMESPACE = "urn:ASC:MHL:DIRECTORY:v2.0"

@@ -159,6 +159,10 @@ ALGORITHMS: dict[str, Algorithm] = {
     )
 }
 
+# The order hash elements are serialised in. It is normative for ASC MHL, and
+# classic subset follows suit.
+FORMAT_ORDER = ("c4", "md5", "sha1", "xxh128", "xxh3", "xxh64")
+
 
 def get_hash(filepath: str, name: str, on_progress: "Callable[[int], None] | None" = None) -> str:
     """

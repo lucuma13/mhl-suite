@@ -27,7 +27,7 @@ from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import ExitCode
-from mhl_suite.algorithms import CLASSIC_NAMES, NULL_TAG, classic_seal_algorithm, classic_seal_tag
+from mhl_suite.algorithms import CLASSIC_NAMES, FORMAT_ORDER, NULL_TAG, classic_seal_algorithm, classic_seal_tag
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
@@ -183,7 +183,7 @@ def _resolve_seal_algorithms(algorithms: "list[str]") -> list[str]:
     argparse's type= normally catches bad names, but seal_classic() can be
     called directly, so we re-validate here and raise SealError on an unknown
     algorithm. Aliases resolving to the same manifest tag (e.g.
-    xxhash/xxh64/xxhash64be) are deduped, preserving first-appearance order.
+    xxhash/xxh64/xxhash64be) are deduped.
 
     `null` records no digest, so combining it with any computable algorithm is
     contradictory and rejected.
@@ -323,6 +323,15 @@ def _write_header(fh: BinaryIO, start_date: str, log: str = "") -> int:
     return placeholder_at
 
 
+def _format_sorted(record: MediaRecord) -> MediaRecord:
+    """
+    `record` with its hash entries in FORMAT_ORDER - the ASC XSD sequence, which
+    classic adopts for its subset.
+    """
+    order = {fmt: i for i, fmt in enumerate(FORMAT_ORDER)}
+    return replace(record, entries=sorted(record.entries, key=lambda e: order.get(e.fmt, len(order))))
+
+
 def _hash_element(record: MediaRecord) -> "etree._Element":
     """
     One <hash> element: <file>, <size>, <lastmodificationdate>, a child per
@@ -400,7 +409,8 @@ def _write_manifest(
     try:
         with _writing(mhl_path):
             finishdate_at = _write_header(fh, start_date, log)
-        for record in records:
+        for incoming in records:
+            record = _format_sorted(incoming)
             with _writing(mhl_path):
                 fh.write(serialize(_hash_element(record)))
             written.append(record)
