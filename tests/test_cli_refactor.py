@@ -240,13 +240,23 @@ class TestRefactorContract:
         assert rc == 0
         assert len(dialect.manifests(dest)) == 1
         if dialect.records_directories:
-            assert sorted(err.splitlines()) == [f"[WARNING] missing directory: {rel}" for rel in absent]
+            assert err.splitlines() == [f"[WARNING] {len(absent)} missing empty directories: {', '.join(absent)}"]
             assert "not on disk" not in out
         else:
             assert err == ""
             assert sorted(line for line in out.splitlines() if "not on disk" in line) == [
                 f"[SKIP] {rel} (empty directory, not on disk)" for rel in absent
             ]
+
+    def test_single_absent_empty_folder_uses_singular_noun(self, dialect, tmp_path):
+        (dest,), report = report_job(tmp_path, rel_paths=("Clips/a.mov", "Clips/empty/"))
+        (dest / "Clips" / "empty").rmdir()
+        rc, _, err = dialect.refactor(report)
+        assert rc == 0
+        if dialect.records_directories:
+            assert err.splitlines() == ["[WARNING] 1 missing empty directory: Clips/empty"]
+        else:
+            assert err == ""
 
     def test_multi_root_source_shotput_txt_resolves_parent_destination(self, dialect, tmp_path):
         """
@@ -287,11 +297,7 @@ class TestRefactorContract:
         assert rc == 0
         assert len(dialect.manifests(shuttle)) == 1
         if dialect.records_directories:
-            assert sorted(err.splitlines()) == [
-                "[WARNING] missing directory: SONY",
-                "[WARNING] missing directory: SONY/PRO",
-                "[WARNING] missing directory: SONY/PRO/LUT",
-            ]
+            assert err.splitlines() == ["[WARNING] 3 missing empty directories: SONY, SONY/PRO, SONY/PRO/LUT"]
         else:
             assert err == ""
 

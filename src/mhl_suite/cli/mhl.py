@@ -966,8 +966,8 @@ def resolve_report_root(
     """
     Check the report's entries under `root` against disk. Directories, OS
     metadata and the rows `patterns` exclude show as [SKIP] lines (verbose);
-    absent empty folders as [WARNING] lines (`warn_absent_empty_dirs`) or
-    verbose [SKIP] ones. Any other listed path absent from disk is an [ERROR]
+    absent empty folders as a [WARNING] summary line (`warn_absent_empty_dirs`)
+    or verbose [SKIP] ones. Any other listed path absent from disk is an [ERROR]
     line and makes the root unusable (exit code 10). [SKIP] lines go to stdout,
     [WARNING] and [ERROR] lines to stderr.
     """
@@ -984,9 +984,9 @@ def resolve_report_root(
             for rel in resolved.absent_empty_directories:
                 print(to_terminal_sep(f"[SKIP] {rel} (empty directory, not on disk)"))
         sys.stdout.flush()  # the findings below go to stderr: keep them after these in a merged log
-    if warn_absent_empty_dirs:
-        for rel in resolved.absent_empty_directories:
-            sys.stderr.write(to_terminal_sep(f"[WARNING] missing directory: {rel}") + "\n")
+    if warn_absent_empty_dirs and (dirs := resolved.absent_empty_directories):
+        noun = "directory" if len(dirs) == 1 else "directories"
+        sys.stderr.write(to_terminal_sep(f"[WARNING] {len(dirs)} missing empty {noun}: {', '.join(dirs)}") + "\n")
     for rel, kind in resolved.absent:
         sys.stderr.write(to_terminal_sep(f"[ERROR] missing {kind}: {rel}") + "\n")
     return int(ExitCode.MISSING) if resolved.absent else resolved
