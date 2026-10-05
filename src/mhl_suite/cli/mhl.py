@@ -314,11 +314,17 @@ _VERIFY_HEADING = "🔎 Verifying… "
 _GENERATE_ASC_HEADING = "📝 Generating… "
 _GENERATE_CLASSIC_HEADING = "🔏 Generating… "
 
+# Frames that stand in for the heading's emoji until the total arrives: the
+# lens tilting right then left. Both glyphs are two cells wide, so the text
+# after them holds still.
+_SCAN_FRAMES = ("🔎", "🔍")
+_SCAN_INTERVAL = 0.35  # seconds per frame
+
 
 class _Bar:
     """
-    A rich Live display: a label over a byte-paced bar. It pulses until given a
-    total.
+    A rich Live display: a label over a byte-paced bar. Until given a total, the
+    heading's emoji wiggles as a magnifier and the bar sits empty.
 
     Live + Group(Text, Progress) rather than two Progress tasks because rich
     renders all columns on every task row - there is no per-task column
@@ -332,26 +338,39 @@ class _Bar:
         self.console = Console(file=sys.stdout, force_terminal=True, no_color=not supports_color(sys.stdout))
         self.heading = heading
         self.label = Text()
+        self._status = Text()
+        self._scanning = True
         self.progress = Progress(
             BarColumn(bar_width=None, complete_style="green", finished_style="green"),
             TextColumn("{task.percentage:>5.1f}%"),
             console=self.console,
         )
-        self._task = self.progress.add_task(" ", total=None)
-        self.live = Live(Group(self.label, self.progress), console=self.console, refresh_per_second=20, transient=True)
+        # A placeholder total of 1 keeps the bar still and empty; rich pulses
+        # a task whose total is None.
+        self._task = self.progress.add_task(" ", total=1)
+        self.live = Live(console=self.console, refresh_per_second=20, transient=True, get_renderable=self._render)
         self.show("scanning…", "dim")
+
+    def _render(self) -> Group:
+        line = self.label
+        if self._scanning:
+            frame = _SCAN_FRAMES[int(self.console.get_time() / _SCAN_INTERVAL) % len(_SCAN_FRAMES)]
+            _, _, rest = self.heading.partition(" ")
+            line = Text.assemble((f"{frame} {rest}", "bold"), self._status)
+        return Group(line, self.progress)
 
     def show(self, text: str, style: str = "cyan") -> None:
         """Rewrite the label line: the heading, then `text` in `style`."""
-        self.label.plain = ""
-        self.label.append(self.heading, style="bold")
-        self.label.append(text, style=style)
+        self._status = Text(text, style=style)
+        self.label = Text.assemble((self.heading, "bold"), self._status)
 
     def total(self, n: int) -> None:
         """
-        Pace the bar against `n` bytes. Zero keeps it pulsing.
+        Pace the bar against `n` bytes and stop the wiggle. Zero keeps it
+        wiggling.
         """
         if n:
+            self._scanning = False
             self.progress.update(self._task, total=n)
 
     def advance(self, n: int) -> None:
