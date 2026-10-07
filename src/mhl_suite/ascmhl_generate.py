@@ -104,9 +104,6 @@ from mhl_suite.xmlutil import serialize
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
-MANIFEST_NAMESPACE = "urn:ASC:MHL:v2.0"
-DIRECTORY_NAMESPACE = "urn:ASC:MHL:DIRECTORY:v2.0"
-
 
 class AscmhlGenerateError(MhlError):
     """The operation cannot proceed (bad arguments, unusable target)."""
@@ -985,18 +982,18 @@ def initiate_from_records(
     *,
     algorithms: "Sequence[str]",
     comment: "str | None" = None,
-    process: str = "transfer",
     on_line: "OnLine | None" = None,
 ) -> Path:
     """
-    Initiate an ASC MHL history for `root` from pre-computed records.
+    Initiate an ASC MHL history for `root` from pre-computed records, as a
+    "transfer" generation.
     """
     algorithms = tuple(dict.fromkeys(algorithms))
     picked = [
         replace(record, entries=[{e.fmt: e for e in record.entries}[fmt] for fmt in algorithms]) for record in records
     ]
     (manifest,), _entries = initiate_from_generations(
-        root, [RefactoredGeneration(picked, comment=comment, process=process)], on_line=on_line
+        root, [RefactoredGeneration(picked, comment=comment, process="transfer")], on_line=on_line
     )
     return manifest
 

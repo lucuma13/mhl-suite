@@ -426,15 +426,14 @@ def nested_histories(root: Path) -> "list[History]":
 # -----------------------------------------------------------------------------
 
 
-def final_names(history: History, *, include_directories: bool = True) -> "Iterator[str]":
+def final_names(history: History) -> "Iterator[str]":
     """
     Every recorded path's final name within one history, in recorded order,
     de-duplicated.
 
     A record's final name is found by applying the maps of every later
     generation in order. The walk follows previousPath whatever the record's
-    action. `include_directories` is False for flatten, which does not
-    consolidate directory hashes (spec 5.6.7).
+    action.
     """
     rename_steps = [
         {rec.previous_path: rec.path for rec in gen.records if rec.previous_path is not None}
@@ -443,8 +442,6 @@ def final_names(history: History, *, include_directories: bool = True) -> "Itera
     names: dict[str, None] = {}  # ordered de-dup, final names only
     for gen_index, gen in enumerate(history.generations):
         for rec in gen.records:
-            if rec.is_directory and not include_directories:
-                continue
             name = rec.path
             for step in rename_steps[gen_index + 1 :]:
                 name = step.get(name, name)
@@ -728,13 +725,8 @@ def _completeness_entries(
         elif not r.is_directory:
             entries.append(unusable_hash_entry(r.path))
 
-    def _has_record(rel: str) -> bool:
-        if rel in recorded_paths:
-            return True
-        return disk.identity_is_unique(rel) and recorded_identities.get(unicodedata.normalize("NFC", rel)) == 1
-
     entries.extend(disk.unreadable)
-    entries.extend(VerifyEntry(path=rel, status=Status.NEW) for rel in disk.files if not _has_record(rel))
+    entries.extend(disk.unknown_files(recorded_paths, recorded_identities))
     return entries
 
 

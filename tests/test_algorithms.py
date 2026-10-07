@@ -1,33 +1,22 @@
 """
-The hash-algorithm registry (mhl_suite.algorithms): single-format hashing and
-the classic xxHash matching rules (endianness and legacy-decimal shapes) that
-decide whether a stored value accepts a computed digest.
+The hash-algorithm registry (mhl_suite.algorithms): the classic xxHash matching
+rules (endianness and legacy-decimal shapes) that decide whether a stored value
+accepts a computed digest.
 
 These test algorithms in isolation - the endianness rules are also driven
-end-to-end through verify_classic in test_classic_verify (TestVerifyXxhashVariants).
+end-to-end through verify_classic in test_classic_verify.
 """
 
 import pytest
 import xxhash
 
 from mhl_suite import algorithms
-from mhl_suite.algorithms import asc_canonical_name, classic_seal_algorithm, classic_seal_tag, get_hash
+from mhl_suite.algorithms import asc_canonical_name, classic_seal_algorithm, classic_seal_tag
 
 
 def _le_hex(value: int, nbytes: int) -> str:
     """Little-endian hex of an integer - the byte order some xxHash tags record."""
     return value.to_bytes(nbytes, "little").hex()
-
-
-class TestGetHash:
-    """get_hash is the single-format convenience over get_hashes."""
-
-    def test_get_hash_rejects_unsupported_algorithm(self, tmp_path):
-        """get_hash raises ValueError for a name absent from the registry."""
-        f = tmp_path / "a.bin"
-        f.write_bytes(b"data")
-        with pytest.raises(ValueError, match="Unsupported hash algorithm"):
-            get_hash(str(f), "blake2")
 
 
 class TestClassicSealKeys:

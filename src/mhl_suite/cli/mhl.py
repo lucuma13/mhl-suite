@@ -119,7 +119,6 @@ if TYPE_CHECKING:
 
 RED = "\033[0;31m"
 ORANGE = "\033[38;5;208m"
-GREEN = "\033[0;32m"
 RESET = "\033[0m"
 
 
@@ -205,13 +204,13 @@ def log_error(
 # -----------------------------------------------------------------------------
 
 
-def fail(error: "Exception | str", code: ExitCode = ExitCode.USAGE) -> int:
+def fail(error: "Exception | str") -> int:
     """
     Present an engine error and return the exit code to end with: the error's
-    own for an MhlError, else `code`. The caller exits with it.
+    own for an MhlError, else USAGE. The caller exits with it.
     """
     sys.stderr.write(f"Error: {error}\n")
-    return int(error.code) if isinstance(error, MhlError) else int(code)
+    return int(error.code) if isinstance(error, MhlError) else int(ExitCode.USAGE)
 
 
 class Signalled(KeyboardInterrupt):

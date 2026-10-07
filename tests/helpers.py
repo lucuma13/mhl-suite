@@ -19,6 +19,12 @@ from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite.algorithms import ALGORITHMS, asc_canonical_name
+from mhl_suite.hashing import get_hashes
+
+
+def get_hash(filepath, name, on_progress=None):
+    """One digest of `filepath` by canonical algorithm name - the single-format reference over get_hashes."""
+    return get_hashes(filepath, [ALGORITHMS[name].factory], on_progress=on_progress)[0]
 
 
 def make_package(root, files, hash_format="xxh64"):

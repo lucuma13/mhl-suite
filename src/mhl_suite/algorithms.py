@@ -25,10 +25,10 @@ from typing import TYPE_CHECKING, cast
 
 import xxhash
 
-from mhl_suite.hashing import Hasher, get_hashes
-
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from mhl_suite.hashing import Hasher
 
 
 # -----------------------------------------------------------------------------
@@ -162,19 +162,6 @@ ALGORITHMS: dict[str, Algorithm] = {
 # The order hash elements are serialised in. It is normative for ASC MHL, and
 # classic subset follows suit.
 FORMAT_ORDER = ("c4", "md5", "sha1", "xxh128", "xxh3", "xxh64")
-
-
-def get_hash(filepath: str, name: str, on_progress: "Callable[[int], None] | None" = None) -> str:
-    """
-    Compute the digest of `filepath` using algorithm `name` (canonical or
-    classic alias). Thin single-format convenience over get_hashes.
-    """
-    algo = ALGORITHMS.get(name)
-    if algo is None and name in _CLASSIC_TAG_ALIASES:
-        algo = classic_seal_algorithm(name)
-    if algo is None:
-        raise ValueError(f"Unsupported hash algorithm: {name}")
-    return get_hashes(filepath, [algo.factory], on_progress=on_progress)[0]
 
 
 # -----------------------------------------------------------------------------

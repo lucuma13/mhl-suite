@@ -21,8 +21,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mhl_suite import hashing as core_hashing
-from mhl_suite.algorithms import ALGORITHMS, get_hash
+from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.record import compute_entries
+from tests.helpers import get_hash
 
 if TYPE_CHECKING:
     from collections.abc import Callable

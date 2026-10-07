@@ -541,6 +541,20 @@ class DiskIndex:
         """True when `rel` is the only walked name carrying its NFC identity."""
         return self._nfc.get(unicodedata.normalize("NFC", rel)) is not None
 
+    def unknown_files(self, recorded_paths: "set[str]", recorded_identities: "Counter[str]") -> list[VerifyEntry]:
+        """
+        An unknown-file entry (spec 5.6.3) for every walked file no record
+        covers. A walked file is known beyond an exact hit only while it and
+        exactly one record are the sole carriers of its NFC identity.
+        """
+
+        def has_record(rel: str) -> bool:
+            if rel in recorded_paths:
+                return True
+            return self.identity_is_unique(rel) and recorded_identities.get(unicodedata.normalize("NFC", rel)) == 1
+
+        return [VerifyEntry(path=rel, status=Status.NEW) for rel in self.files if not has_record(rel)]
+
 
 def diff_records(base_dir: "str | os.PathLike[str]", records: "list[FileRecord]", disk: DiskIndex) -> list[VerifyEntry]:
     """
@@ -558,13 +572,7 @@ def diff_records(base_dir: "str | os.PathLike[str]", records: "list[FileRecord]"
     entries = [e for e in checked if e.status != Status.OK]
     recorded_paths = {r.path for r in records}
     recorded_identities = Counter(unicodedata.normalize("NFC", p) for p in recorded_paths)
-
-    def _has_record(rel: str) -> bool:
-        if rel in recorded_paths:
-            return True
-        return disk.identity_is_unique(rel) and recorded_identities.get(unicodedata.normalize("NFC", rel)) == 1
-
-    entries.extend(VerifyEntry(path=rel, status=Status.NEW) for rel in disk.files if not _has_record(rel))
+    entries.extend(disk.unknown_files(recorded_paths, recorded_identities))
     return entries
 
 
