@@ -271,7 +271,8 @@ def diff_classic(
 ) -> VerifyReport:
     """
     Diff `mhl_file` against the directory it lives in: missing files, unknown
-    files, and recorded sizes that differ from the disk.
+    files, recorded sizes that differ from the disk, and directories the walk
+    could not scan.
 
     Unknown means on disk but not recorded, judged over what a classic seal of
     that directory records (classic_seal.sealable_files: OS metadata, this
@@ -283,18 +284,10 @@ def diff_classic(
         parsed = parse_classic_manifest(mhl_file)
     mhl_path = os.path.abspath(mhl_file)
     base = os.path.dirname(mhl_path)
-    notices: list[str] = []
-    skipped: list[tuple[str, str]] = []
-
-    def on_skip(rel: str, reason: str, is_warning: bool) -> None:
-        if is_warning:  # nothing beneath an unscannable directory can be diffed
-            notices.append(f"[WARNING] cannot scan directory: {rel} ({reason})")
-        else:
-            skipped.append((rel, reason))
 
     disk = verify_core.DiskIndex()
-    for abs_path, rel, stat_result in sealable_files(base, mhl_path, on_skip, exclude_patterns):
+    for abs_path, rel, stat_result in sealable_files(base, mhl_path, disk.on_skip, exclude_patterns):
         disk.add(rel, abs_path, stat_result.st_size)
     entries = verify_core.diff_records(base, parsed.records, disk)
     entries.sort(key=lambda e: sort_key(e.path))
-    return VerifyReport(entries=entries, code=verify_core.diff_exit_code(entries), notices=notices, skipped=skipped)
+    return VerifyReport(entries=entries, code=verify_core.diff_exit_code(entries), skipped=disk.skipped)

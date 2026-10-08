@@ -210,8 +210,9 @@ def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -
 def diff_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
     The diff exit code, both dialects: missing files (10) beat a size mismatch
-    or per-file failure (13), which beats unknown files (21), else 0 - verify's
-    order, where unknown files rank last as a warning.
+    or per-file failure (13, an unscannable directory included), which beats
+    unknown files (21), else 0 - verify's order, where unknown files rank last
+    as a warning.
     """
     if any(e.status == Status.MISSING for e in entries):
         return ExitCode.MISSING
@@ -511,11 +512,18 @@ class DiskIndex:
     NFC form. The NFC fallback refuses to guess - an identity carried by two
     walked names maps to None and never matches - and a miss is not final:
     verify_records falls back to resolve_on_disk (case-insensitive spellings).
+
+    `on_skip` is the walk's reporter: a directory it could not list becomes an
+    IO error entry in `unreadable` - whatever it holds went unchecked, so the
+    run must say so - and everything else passed over (OS junk, non-regular
+    files, vanished entries) lands in `skipped` as (rel, reason), walk order.
     """
 
     def __init__(self) -> None:
         self.files: dict[str, tuple[str, int]] = {}  # rel as on disk → (abs path, size)
         self._nfc: dict[str, tuple[str, int] | None] = {}
+        self.unreadable: list[VerifyEntry] = []
+        self.skipped: list[tuple[str, str]] = []
 
     def add(self, rel: str, abs_path: str, size: int) -> None:
         """Index one walked file."""
@@ -523,6 +531,13 @@ class DiskIndex:
         self.files[rel] = info
         identity = unicodedata.normalize("NFC", rel)
         self._nfc[identity] = None if identity in self._nfc else info
+
+    def on_skip(self, rel: str, reason: str, is_warning: bool) -> None:
+        """The walk's on_skip(rel, reason, is_warning) callback."""
+        if is_warning:
+            self.unreadable.append(unscannable_directory_entry(rel, reason))
+        else:
+            self.skipped.append((rel, reason))
 
     def resolve(self, rel: str, allow_fallback: bool = True) -> "tuple[str, int] | None":
         """
@@ -559,10 +574,11 @@ class DiskIndex:
 def diff_records(base_dir: "str | os.PathLike[str]", records: "list[FileRecord]", disk: DiskIndex) -> list[VerifyEntry]:
     """
     The findings of a diff (spec 5.6.3) of `records` against the walked `disk`:
-    missing files, unknown files, and every recorded size compared with the
-    walked one. Per record this is verify_records' size-only path, fed by the
-    walk. A record without a size is only existence-checked. Only findings are
-    returned: a record that passes leaves no entry.
+    missing files, unknown files, every recorded size compared with the walked
+    one, and each directory the walk could not scan. Per record this is
+    verify_records' size-only path, fed by the walk. A record without a size is
+    only existence-checked. Only findings are returned: a record that passes
+    leaves no entry.
 
     A walked file is known beyond an exact hit only while it and exactly one
     record are the sole carriers of its NFC identity; ambiguity on either side
@@ -572,6 +588,7 @@ def diff_records(base_dir: "str | os.PathLike[str]", records: "list[FileRecord]"
     entries = [e for e in checked if e.status != Status.OK]
     recorded_paths = {r.path for r in records}
     recorded_identities = Counter(unicodedata.normalize("NFC", p) for p in recorded_paths)
+    entries.extend(disk.unreadable)
     entries.extend(disk.unknown_files(recorded_paths, recorded_identities))
     return entries
 

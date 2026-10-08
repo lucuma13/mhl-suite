@@ -59,7 +59,6 @@ from mhl_suite.verify import (
     Status,
     VerifyEntry,
     VerifyReport,
-    unscannable_directory_entry,
     unusable_hash_entry,
 )
 from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
@@ -673,16 +672,7 @@ class _DiskScan(DiskIndex):
 
     def __init__(self, root: Path, ignore: IgnoreMatcher) -> None:
         super().__init__()
-        self.unreadable: list[VerifyEntry] = []
-        self.skipped: list[tuple[str, str]] = []  # (rel, reason), walk order
-
-        def on_skip(rel: str, reason: str, is_warning: bool) -> None:
-            if is_warning:
-                self.unreadable.append(unscannable_directory_entry(rel, reason))
-            else:
-                self.skipped.append((rel, reason))
-
-        self.tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=on_skip)
+        self.tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=self.on_skip)
         for abs_path, rel, stat_result in self.tree.ordered_files():
             self.add(rel, abs_path, stat_result.st_size)
 

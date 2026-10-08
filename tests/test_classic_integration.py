@@ -195,12 +195,11 @@ class TestWalkEdgeCases:
         getattr(os, "getuid", lambda: 1)() == 0,
         reason="root bypasses permission checks",
     )
-    def test_unreadable_subdir_is_skipped_with_warning(self, mhl, tmp_path):
+    def test_unreadable_subdir_is_an_error_not_silence(self, mhl, tmp_path):
         """
-        A subdirectory that cannot be scanned (mode 000) is skipped, but the
-        seal must surface a WARNING (always, not just under -v) - a dropped
-        directory means its files are absent from the manifest. The seal still
-        succeeds and includes the files that ARE accessible.
+        A subdirectory that cannot be scanned (mode 000) is left out of the
+        manifest, which is still written with the files that ARE accessible -
+        but the run reports it as an IO error and exits 11.
         """
         make_tree(
             tmp_path,
@@ -213,14 +212,13 @@ class TestWalkEdgeCases:
         locked.chmod(0o000)
         try:
             rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
-            assert rc == 0
+            assert rc == 11
             mhl_file = next(tmp_path.glob("*.mhl"))
             text = mhl_file.read_text()
             assert "accessible.bin" in text
             assert "secret.bin" not in text
             # Surfaced even without -v.
-            assert "WARNING" in err
-            assert "locked" in err
+            assert "[ERROR] cannot verify locked: cannot scan directory: Permission denied" in err
         finally:
             locked.chmod(0o755)  # restore so tmp_path cleanup can proceed
 

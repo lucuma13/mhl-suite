@@ -651,8 +651,9 @@ def generate_classic(
             )
     except MhlError as e:
         sys.exit(fail(e))
-    for line in result.warnings():
+    for line in result.findings():
         sys.stderr.write(to_terminal_sep(line) + "\n")
+    sys.exit(int(result.code))
 
 
 def generate_asc(

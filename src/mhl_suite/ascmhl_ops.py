@@ -96,10 +96,10 @@ def diff_ascmhl(
     Diff (spec 5.6.3) the media directory rooted at `root_path` against its
     History - or, with `manifest`, against that standalone ASC MHL Manifest:
     unknown files (on disk, neither recorded nor ignored), missing files
-    (recorded, absent) and recorded sizes that differ from the disk. Codes:
-    missing 10 beats size mismatch 13, which beats unknown files 21;
-    history-integrity failures surface as their pinned 3x codes, exactly like
-    verify_ascmhl.
+    (recorded, absent), recorded sizes that differ from the disk, and
+    directories the walk could not scan. Codes: missing 10 beats size mismatch
+    or failure 13, which beats unknown files 21; history-integrity failures
+    surface as their pinned 3x codes, exactly like verify_ascmhl.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     try:
@@ -114,17 +114,9 @@ def diff_ascmhl(
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
-    notices: list[str] = []
-    skipped: list[tuple[str, str]] = []
-
-    def on_skip(rel: str, reason: str, is_warning: bool) -> None:
-        if is_warning:  # nothing beneath an unscannable directory can be diffed
-            notices.append(f"[WARNING] cannot scan directory: {rel} ({reason})")
-        else:
-            skipped.append((rel, reason))
 
     disk = DiskIndex()
-    for rel, abs_path, stat_result in scan_disk_files(root, ignore, on_skip):
+    for rel, abs_path, stat_result in scan_disk_files(root, ignore, disk.on_skip):
         disk.add(rel, abs_path, stat_result.st_size)
 
     files = [FileRecord(path=r.path, recorded_size=r.size) for r in recorded if not r.is_directory]
@@ -147,7 +139,7 @@ def diff_ascmhl(
         is None
     )
     entries.sort(key=lambda e: sort_key(e.path))
-    return VerifyReport(entries=entries, code=diff_exit_code(entries), notices=notices, skipped=skipped)
+    return VerifyReport(entries=entries, code=diff_exit_code(entries), skipped=disk.skipped)
 
 
 # -----------------------------------------------------------------------------

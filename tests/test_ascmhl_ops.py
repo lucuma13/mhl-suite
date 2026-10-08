@@ -92,9 +92,7 @@ class TestDiff:
         assert statuses(report) == {"extra.txt": Status.NEW, "Clips/b.mov": Status.MISSING}
 
     @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")
-    def test_unreadable_directory_is_a_notice_not_silence(self, tmp_path):
-        # Whatever is inside it can be neither unknown nor present: diff has
-        # no hashing failure to raise, so it warns regardless of verbosity.
+    def test_unreadable_directory_is_an_error_not_silence(self, tmp_path):
         root = generated_tree(tmp_path, {"a.txt": b"x"})
         locked = root / "locked"
         locked.mkdir()
@@ -103,8 +101,10 @@ class TestDiff:
             report = diff_ascmhl(root)
         finally:
             locked.chmod(0o755)
-        assert (report.code, report.entries) == (0, [])
-        assert report.notices == ["[WARNING] cannot scan directory: locked (Permission denied)"]
+        assert (report.code, report.notices) == (13, [])
+        (entry,) = report.entries
+        assert (entry.path, entry.status, entry.error) == ("locked", Status.ERROR, ErrorKind.IO)
+        assert entry.detail == "cannot scan directory: Permission denied"
 
     def test_history_integrity_failures_surface_like_verify(self, tmp_path):
         root = generated_tree(tmp_path, {"a.txt": b"x"})

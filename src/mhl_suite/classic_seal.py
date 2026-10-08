@@ -19,7 +19,7 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, BinaryIO
+from typing import BinaryIO
 
 import pathspec
 from lxml import etree
@@ -44,10 +44,8 @@ from mhl_suite.osutils import (
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
+from mhl_suite.verify import OnLine, VerifyEntry, status_line, unscannable_directory_entry, verify_exit_code
 from mhl_suite.xmlutil import serialize
-
-if TYPE_CHECKING:
-    from mhl_suite.verify import OnLine
 
 # The algorithm a seal records when none is asked for.
 DEFAULT_ALGORITHM = "xxh64"
@@ -64,17 +62,24 @@ class SealError(MhlError):
 class SealResult:
     """
     The outcome of one seal: the manifest written, the records it holds and what
-    the walk passed over.
+    the walk passed over. `unreadable` holds one IO error entry per directory
+    the walk could not scan: the manifest is written without whatever the
+    directory holds, so the seal must say so and fail.
     """
 
     manifest_path: str
     records: "list[MediaRecord]" = field(default_factory=list)
     skipped: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, reason), sorted
-    unreadable: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, os error), sorted
+    unreadable: "list[VerifyEntry]" = field(default_factory=list)  # sorted
 
-    def warnings(self) -> list[str]:
+    @property
+    def code(self) -> ExitCode:
+        """The seal's exit code: 11 with an unscannable directory, else 0 (verify_exit_code)."""
+        return verify_exit_code(self.unreadable)
+
+    def findings(self) -> list[str]:
         """The stderr lines shown regardless of verbosity: one per directory the walk could not scan."""
-        return [f"[WARNING] skipped: {rel} ({reason})" for rel, reason in self.unreadable]
+        return [status_line(entry) for entry in self.unreadable]
 
 
 # -----------------------------------------------------------------------------
@@ -156,16 +161,14 @@ def _iter_files_for_seal(
     (absolute_path, stat_result) for every file sealable_files selects.
 
     `on_skip`, if given, is called as on_skip(path, reason, is_warning) with the
-    absolute path. is_warning is True for an unreadable directory - a
-    silently-dropped directory means media missing from the manifest, so the
-    caller surfaces it regardless of verbosity.
+    absolute path. is_warning is True for an unreadable directory, the reason
+    being the OS error - a silently-dropped directory means media missing from
+    the manifest, so the caller surfaces it regardless of verbosity.
     """
 
     def _report_rel(rel: str, reason: str, is_warning: bool) -> None:
         if on_skip is not None:
-            on_skip(
-                os.path.normpath(os.path.join(root, rel)), f"unreadable: {reason}" if is_warning else reason, is_warning
-            )
+            on_skip(os.path.normpath(os.path.join(root, rel)), reason, is_warning)
 
     for abs_path, _rel, stat_result in sealable_files(root, mhl_path, _report_rel, exclude_patterns):
         yield abs_path, stat_result
@@ -504,16 +507,20 @@ def seal_classic(
     # filesystem order, so streaming these would report the same tree in a
     # different order on every volume. Sorted once, below.
     skipped: list[tuple[str, str]] = []
-    unreadable: list[tuple[str, str]] = []
+    unreadable: list[VerifyEntry] = []
 
     def _on_skip(path: str, reason: str, is_warning: bool) -> None:
-        (unreadable if is_warning else skipped).append((relative_posix(path, root), reason))
+        rel = relative_posix(path, root)
+        if is_warning:
+            unreadable.append(unscannable_directory_entry(rel, reason))
+        else:
+            skipped.append((rel, reason))
 
     # Walk the tree first, then hash. Materialising the entry list lets files
     # hash concurrently while the manifest is still emitted in sorted order.
     entries = list(_iter_files_for_seal(root, mhl_path, on_skip=_on_skip, exclude_patterns=patterns))
     skipped.sort(key=lambda s: sort_key(s[0]))
-    unreadable.sort(key=lambda s: sort_key(s[0]))
+    unreadable.sort(key=lambda e: sort_key(e.path))
     if on_line is not None:
         for rel, reason in skipped:
             on_line(f"[SKIP] {rel} ({reason})")
