@@ -295,7 +295,10 @@ def _select_checks(
 
 
 def _null_entry(record: FileRecord, actual_size: "int | None") -> VerifyEntry:
-    """The OK entry for a hash-less record: size-only when a size was recorded, existence-only otherwise."""
+    """
+    The OK entry of a record settled without hashing: size-only when a size was
+    recorded, existence-only otherwise.
+    """
     if record.recorded_size is not None:
         return VerifyEntry(
             path=record.path,
@@ -456,15 +459,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
 
         # --- Size-only mode ---------------------------------------------------
         if size_only:
-            results.append(
-                VerifyEntry(
-                    path=record.path,
-                    status=Status.OK,
-                    size_only=True,
-                    recorded_size=record.recorded_size,
-                    actual_size=actual_size if record.recorded_size is not None else None,
-                )
-            )
+            results.append(_null_entry(record, actual_size))
             continue
 
         # --- Hash selection ---------------------------------------------------
@@ -679,11 +674,8 @@ def _ok_line(entry: VerifyEntry, size_only_mode: bool) -> str:
     if entry.existence_only:
         return f"[OK] {entry.path}  (existence-only check - no hash or size stored)"
     if entry.size_only:
-        # actual_size is None when the record stored no size to compare (ASC MHL's
-        # size attribute is optional): the file's existence was the whole check.
-        size = str(entry.actual_size) if entry.actual_size is not None else "not recorded"
         suffix = "" if size_only_mode else " (size-only check - no hash stored)"
-        return f"[OK] {entry.path}  size: {size}{suffix}"
+        return f"[OK] {entry.path}  size: {entry.actual_size}{suffix}"
     shown = "  ".join(f"{c.tag}: {c.computed}" for c in entry.hashes)
     return f"[OK] {entry.display_path}  {shown}"
 

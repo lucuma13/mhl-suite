@@ -15,7 +15,7 @@ from lxml import etree
 
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import classic_verify, hashing
-from mhl_suite.verify import ErrorKind
+from mhl_suite.verify import ErrorKind, verify_records
 from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree, seal_helper
 
 
@@ -564,6 +564,10 @@ class TestVerifyManifestOutcomes:
         assert e.detail == "sha1"
 
     def test_null_entries_set_size_only_and_existence_only(self, tmp_path):
+        """
+        A record settled without hashing is size-only when a size was recorded
+        and existence-only otherwise.
+        """
         (tmp_path / "s.bin").write_bytes(b"abcd")
         (tmp_path / "e.bin").write_bytes(b"z")
         manifest = self._write(tmp_path, [("s.bin", {"size": "4", "null": ""}), ("e.bin", {"null": ""})])
@@ -573,6 +577,11 @@ class TestVerifyManifestOutcomes:
         assert by_path["s.bin"].size_only is True
         assert by_path["e.bin"].existence_only is True
         assert report.notices  # the "Verified with … checks" notice fired
+
+        records = classic_verify.parse_classic_manifest(str(manifest)).records
+        by_path = {e.path: e for e in verify_records(str(tmp_path), records, size_only=True)}
+        assert (by_path["s.bin"].size_only, by_path["s.bin"].actual_size) == (True, 4)
+        assert (by_path["e.bin"].existence_only, by_path["e.bin"].size_only) == (True, False)
 
     def test_malformed_xml_is_raised_not_reported(self, tmp_path):
         """Unparsable XML is the file's problem: the parser's reason travels up."""
