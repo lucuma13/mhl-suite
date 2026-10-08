@@ -1,8 +1,8 @@
 """
-One IntEnum that the verify engines, the discovery dispatch tables, and the
-CLIs share - kept as its own module so the whole exit-code vocabulary is
-readable in one place, and because it belongs to the suite as a whole (seal's
-usage errors exit in the same numbering space), not to verify alone.
+The exit codes the verify engines, the discovery dispatch tables, and the CLIs
+share - kept as its own module so the whole exit-code vocabulary is readable in
+one place, and because it belongs to the suite as a whole (seal's usage errors
+exit in the same numbering space), not to verify alone.
 
 IntEnum (not Enum) so a member IS its int: `sys.exit(ExitCode.HASH_MISMATCH)`
 and `report.code == ExitCode.MISSING` both work without `.value`.
@@ -43,3 +43,12 @@ class ExitCode(IntEnum):
 
 # The codes that only warn
 WARNINGS = frozenset({ExitCode.DIRECTORY_HASH_MISMATCH, ExitCode.NEW_FILES})
+
+
+class SignalExit(IntEnum):
+    """
+    The shell's 128+n convention: the status of a process ended by signal n.
+    """
+
+    SIGINT = 130  # Ctrl+C
+    SIGTERM = 143  # kill, a timeout

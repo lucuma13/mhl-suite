@@ -1,15 +1,18 @@
 """
 Tests for the adaptive hashing controller (mhl_suite.hashing).
 
-These pin the *decisions* (sequential vs parallel-N vs demotion) and the output
-invariant of run_hash_jobs / _probe_read_bw / _hash_batch, never the throughput
-numbers (which are hardware-bound). The controller is driven here through
-classic_seal's _hash_files wrapper (the digests+hashdate job shape seal uses);
-the verify engine's integration is covered in the verify tests.
+These pin the *decisions* (sequential vs parallel-N vs demotion), the output
+invariant of run_hash_jobs / _probe_read_bw / _hash_batch and the interruption
+contract, never the throughput numbers (which are hardware-bound). The
+controller is driven here through classic_seal's _hash_files wrapper (the
+digests+hashdate job shape seal uses); the verify engine's integration is
+covered in the verify tests.
 """
 
 import hashlib
+import threading
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
@@ -213,8 +216,8 @@ class TestAdaptiveHashing:
             return [(lambda mon, p=p: get_hash(p, "md5", on_progress=mon)) for p in paths]
 
         sink = core_hashing._Progress()
-        assert core_hashing._hash_batch(jobs(), 4, sink.add) == ref
-        assert core_hashing._hash_batch(jobs(), 1, sink.add) == ref
+        assert core_hashing._hash_batch(jobs(), 4, sink) == ref
+        assert core_hashing._hash_batch(jobs(), 1, sink) == ref
         assert sink.bytes == 2 * sum(sizes)  # every chunk reported, both passes
 
     def test_hash_batch_runs_jobs_concurrently_in_order(self, tmp_path):
@@ -224,7 +227,7 @@ class TestAdaptiveHashing:
         """
         paths, _, _ = self._make_files(tmp_path, 6)
         jobs: list[Callable[[Callable[[int], None]], str]] = [(lambda mon, p=p: f"STUB:{p}") for p in paths]
-        assert core_hashing._hash_batch(jobs, 3, lambda n: None) == [f"STUB:{p}" for p in paths]
+        assert core_hashing._hash_batch(jobs, 3, core_hashing._Progress()) == [f"STUB:{p}" for p in paths]
 
     def test_probe_read_bw_skips_unreadable(self, tmp_path, monkeypatch):
         good = tmp_path / "g.bin"
@@ -285,6 +288,85 @@ class TestAdaptiveHashing:
         good.write_bytes(b"x" * (2 * 1024 * 1024))
         bw = core_hashing._probe_read_bw_multi([(str(tmp_path / "missing.bin"), 0), (str(good), 0)], 2)
         assert bw >= 0
+
+    # --- interruption ----------------------------------------------------------
+    #
+    # Ctrl+C and a job's own exception both surface in the main thread's wait
+    # on a future. Neither may wait for in-flight files to finish, nor leave a
+    # worker reading once the caller has the exception.
+
+    class _StubJobs:
+        """
+        Stand-ins for big files: a chunk every 10 ms for 5 s, recording start,
+        thread and outcome (`done`, or `cancelled` when the progress callback
+        raised). The job in `raise_after=(job, n)` instead raises
+        KeyboardInterrupt once n jobs are under way - the signal arriving.
+        """
+
+        def __init__(self, count: int, raise_after: "tuple[int, int] | None" = None):
+            self.started: list[int] = []
+            self.outcomes: dict[int, str] = {}
+            self.threads: dict[int, threading.Thread] = {}
+            raiser, after = raise_after or (None, 0)
+
+            def make(i: int):
+                def job(mon):
+                    self.started.append(i)
+                    self.threads[i] = threading.current_thread()
+                    if i == raiser:
+                        deadline = time.monotonic() + 5
+                        while len(self.started) <= after and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        self.outcomes[i] = "raised"
+                        raise KeyboardInterrupt
+                    try:
+                        for _ in range(500):
+                            mon(1)
+                            time.sleep(0.01)
+                    except core_hashing._Cancelled:
+                        self.outcomes[i] = "cancelled"
+                        raise
+                    self.outcomes[i] = "done"
+                    return i
+
+                return job
+
+            self.jobs = [make(i) for i in range(count)]
+            self.paths = [f"/fake/{i}" for i in range(count)]
+            self.sizes = [1] * count
+
+    def test_interrupt_stops_in_flight_jobs_within_a_chunk(self, monkeypatch):
+        """
+        Parallel branch, 4 workers: job 0 on the warm-up thread, 2-4 on the
+        pool, 5-7 queued when job 1 raises. Every started job is cancelled at
+        its next chunk (none runs to its end) and every thread is joined
+        before the exception reaches the caller.
+        """
+        self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
+        stub = self._StubJobs(8, raise_after=(1, 4))
+        with pytest.raises(KeyboardInterrupt):
+            list(core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0))
+        assert stub.outcomes[1] == "raised"
+        assert {0, 2, 3, 4} <= set(stub.started)
+        assert all(stub.outcomes[i] == "cancelled" for i in stub.started if i != 1)
+        assert not any(t.is_alive() for t in stub.threads.values())
+
+    def test_abandoned_run_leaves_no_worker_hashing(self, monkeypatch):
+        """
+        Sequential path: job 1 is mid-file on the warm-up thread when the
+        consumer takes job 0's result and drops the iterator (GeneratorExit).
+        """
+        self._force(monkeypatch, seq_bw=1000, hash_bw=1000, read_bw_multi=100)  # collapse → sequential
+        monkeypatch.setattr(core_hashing, "_AUTO_PROBE_MIN_BYTES", 2)  # job 0's byte plus one of job 1's
+        stub = self._StubJobs(3)
+        stub.jobs[0] = lambda mon: mon(1) or 0  # instant, so job 1 is submitted inside the window
+        results = core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0)
+        assert isinstance(results, Generator)
+        assert next(results) == 0
+        results.close()
+        assert stub.outcomes == {1: "cancelled"}
+        assert stub.started == [1]
+        assert not stub.threads[1].is_alive()
 
     # --- probe stability early exit -------------------------------------------
     #

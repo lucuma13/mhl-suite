@@ -3,11 +3,13 @@ How `mhl` is invoked, whatever the verb: the top-level parser, the
 bare-invocation rule, the dialect default and the -h/-a slip hint.
 """
 
+import signal
 from importlib.metadata import metadata
 
 import pytest
 
 from mhl_suite import __version__
+from mhl_suite import hashing as core_hashing
 
 from .helpers import make_tree, seal_helper
 
@@ -147,3 +149,41 @@ class TestAlgorithmHelpHint:
         rc, _, err = mhl(["xsd", "-h", "md5"])
         assert rc == 2
         assert "did you mean" not in err
+
+
+class TestInterrupt:
+    """
+    A signal mid-run, whatever the verb was doing: one line on stderr naming it,
+    the shell's 128+n status and the tree left as it was.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _default_disposition(self):
+        # A runner may inherit an ignored SIGTERM, which `mhl` respects: start
+        # from the terminal's default, restore afterwards.
+        before = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        yield
+        signal.signal(signal.SIGTERM, before)
+
+    @pytest.mark.parametrize(
+        ("signum", "code", "word"), [(signal.SIGINT, 130, "interrupted"), (signal.SIGTERM, 143, "terminated")]
+    )
+    @pytest.mark.parametrize("verb", [["generate"], ["generate", "classic"], ["verify"]])
+    def test_signal_mid_hash(self, mhl, mhl_tty, tmp_path, monkeypatch, verb, signum, code, word):
+        card = make_card(tmp_path)
+        if verb == ["verify"]:
+            seal_helper(mhl, card)
+        before = sorted(card.rglob("*"))
+
+        def signal_lands(*args, **kwargs):
+            signal.raise_signal(signum)  # delivered to this thread, as a real one would be
+            raise AssertionError("the handler did not unwind")
+
+        # The sequential path hashes on the main thread, where the signal lands
+        # in the read loop itself.
+        monkeypatch.setattr(core_hashing, "get_hashes", signal_lands)
+        rc, out, err = mhl_tty([*verb, card])  # under the live bar
+        assert (rc, err) == (code, f"{word}\n")
+        assert "Traceback" not in out
+        assert sorted(card.rglob("*")) == before

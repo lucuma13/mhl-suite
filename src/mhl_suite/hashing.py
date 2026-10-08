@@ -239,6 +239,15 @@ _AUTO_MAX_WORKERS = 16
 _AUTO_CALIBRATION_SECONDS = 0.05
 
 
+class _Cancelled(BaseException):
+    """
+    Raised by a cancelled run's progress callback: the job unwinds at its next
+    chunk. A BaseException so a job's per-file `except OSError` can't swallow
+    it. Never reaches a caller - the controller cancels only while unwinding
+    on an exception of its own.
+    """
+
+
 class _Progress:
     """
     Thread-safe byte counter every job feeds per chunk (via its progress
@@ -247,17 +256,28 @@ class _Progress:
     The controller reads deltas off it to time the sequential warm-up and each
     parallel window - measurement rides on the real hashing work instead of
     separate throwaway reads.
+
+    Also the run's stop signal: after cancel(), add() raises _Cancelled, so
+    every in-flight job stops within one chunk without knowing about
+    cancellation.
     """
 
-    __slots__ = ("_lock", "bytes")
+    __slots__ = ("_cancelled", "_lock", "bytes")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cancelled = False
         self.bytes = 0
 
     def add(self, n: int) -> None:
+        if self._cancelled:
+            raise _Cancelled
         with self._lock:
             self.bytes += n
+
+    def cancel(self) -> None:
+        """Make every further add() raise _Cancelled."""
+        self._cancelled = True
 
 
 # A job takes the controller's per-chunk progress callback (chained after the
@@ -296,18 +316,26 @@ def _warmup_seq_bw(nbytes: int, elapsed: float) -> float:
     return nbytes / elapsed if elapsed > 0 else float("inf")
 
 
-def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, on_progress: "Callable[[int], None]") -> "list[_T]":
+def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) -> "list[_T]":
     """
     Run `jobs` and return their results in input order, up to `workers` at once.
 
     ThreadPoolExecutor.map preserves order, so the manifest / report stays
-    deterministic regardless of which finishes first. `on_progress` (the
-    controller's byte counter) is handed to every job.
+    deterministic regardless of which finishes first. `progress` (the
+    controller's byte counter) is handed to every job. An interrupt cancels the
+    run before the pool is joined, so it surfaces within a chunk rather than
+    after every running file has been hashed to its end.
     """
     if workers <= 1 or len(jobs) <= 1:
-        return [job(on_progress) for job in jobs]
+        return [job(progress.add) for job in jobs]
     with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as ex:
-        return list(ex.map(lambda job: job(on_progress), jobs))
+        try:
+            return list(ex.map(lambda job: job(progress.add), jobs))
+        except BaseException:
+            # In-flight jobs stop at their next chunk, queued ones never start.
+            progress.cancel()
+            ex.shutdown(cancel_futures=True)
+            raise
 
 
 def calibrate_hash_bandwidth(factories: "list[Callable[[], Hasher]]") -> float:
@@ -483,15 +511,17 @@ def _probe_read_bw_multi(slots: "list[tuple[str, int]]", stream_count: int) -> f
         # stop. A ramping or noisy aggregate never reports one and reads on to
         # the floors/deadline exactly as before.
         watch = _StabilityWatch()
-        while not all(fut.done() for fut in futs):
-            time.sleep(0.01)
-            now = time.perf_counter()
-            nbytes = progress.bytes
-            if now >= deadline or nbytes < _AUTO_PROBE_MIN_BYTES:
-                continue  # streams enforce the deadline themselves
-            if watch.stable(now, nbytes):
-                stop.set()
-                break
+        try:
+            while not all(fut.done() for fut in futs):
+                time.sleep(0.01)
+                now = time.perf_counter()
+                nbytes = progress.bytes
+                if now >= deadline or nbytes < _AUTO_PROBE_MIN_BYTES:
+                    continue  # streams enforce the deadline themselves
+                if watch.stable(now, nbytes):
+                    break
+        finally:
+            stop.set()  # plateau, streams done or Ctrl+C: the join below is prompt either way
     # Leaving the with-block joins the streams; each exits within one chunk of
     # the stop signal, and those bytes are counted, so the rate stays honest.
     elapsed = time.perf_counter() - start
@@ -528,8 +558,8 @@ def run_hash_jobs(
     paths: list[str], sizes: list[int], jobs: "list[HashJob[_T]]", calibrate: "Callable[[], float]"
 ) -> "Iterator[_T]":
     """
-    The adaptive controller itself, public API: yield each job's result in
-    input order, auto-tuning concurrency to the storage (see section comment).
+    The adaptive controller itself, public API: yield each job's result in input
+    order, auto-tuning concurrency to the storage (see section comment).
 
     `paths[i]`/`sizes[i]` describe the file job `i` will read - they drive the
     aggregate probe and carve the recheck windows - and `jobs[i]` does the
@@ -608,7 +638,7 @@ def run_hash_jobs(
                 stop += 1
             mark = progress.bytes
             t0 = time.perf_counter()
-            results = _hash_batch(jobs[pos:stop], workers, progress.add)
+            results = _hash_batch(jobs[pos:stop], workers, progress)
             elapsed = time.perf_counter() - t0
             if warm_futs:
                 # First window: the warm-up job ran alongside it; collect (in
@@ -630,6 +660,12 @@ def run_hash_jobs(
         # produced.
         for fut in warm_futs:
             yield fut.result()
+    except BaseException:
+        # Ctrl+C, a job raising, or GeneratorExit from the consumer: stop the
+        # warm-up job at its next chunk and join it.
+        progress.cancel()
+        warm_ex.shutdown(cancel_futures=True)
+        raise
     finally:
         # Never blocks: any in-flight warm-up job finishes on its own thread and
         # its future is drained above.

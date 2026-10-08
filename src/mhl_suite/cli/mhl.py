@@ -26,6 +26,7 @@ code is the first non-zero one across the manifests verified; diff's likewise.
 import argparse
 import contextlib
 import os
+import signal
 import sys
 from datetime import datetime
 from functools import partial
@@ -41,7 +42,7 @@ from rich.progress import BarColumn, Progress, TextColumn
 from rich.text import Text
 
 from mhl_suite import __version__
-from mhl_suite._exit_codes import WARNINGS, ExitCode
+from mhl_suite._exit_codes import WARNINGS, ExitCode, SignalExit
 from mhl_suite.algorithms import (
     ASC_NAMES,
     CLASSIC_NAMES,
@@ -211,6 +212,45 @@ def fail(error: "Exception | str", code: ExitCode = ExitCode.USAGE) -> int:
     """
     sys.stderr.write(f"Error: {error}\n")
     return int(error.code) if isinstance(error, MhlError) else int(code)
+
+
+class Signalled(KeyboardInterrupt):
+    """
+    SIGTERM, raised in the main thread by the handler install_signal_handlers()
+    sets. A KeyboardInterrupt, so the one `except` for Ctrl+C unwinds both the
+    same way; `code` is the SignalExit to end with.
+    """
+
+    def __init__(self, code: SignalExit) -> None:
+        super().__init__(code.name)
+        self.code = code
+
+
+_SIGNAL_WORDS = {SignalExit.SIGINT: "interrupted", SignalExit.SIGTERM: "terminated"}
+
+
+def install_signal_handlers() -> None:
+    """
+    Make SIGTERM unwind like Ctrl+C (Signalled). A signal the parent ignores
+    stays ignored.
+    """
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        signal.signal(signal.SIGTERM, _raise_signalled)
+
+
+def _raise_signalled(*_: object) -> None:
+    raise Signalled(SignalExit.SIGTERM)
+
+
+def interrupted(exc: BaseException, note: str = "", console: "_ConsoleLike | None" = None) -> int:
+    """
+    Present the signal `exc` stands for and return the exit code to end with.
+    The caller exits with it.
+    """
+    code = exc.code if isinstance(exc, Signalled) else SignalExit.SIGINT
+    word = _SIGNAL_WORDS[code]
+    log_error(f"{word}: {note}" if note else word, console=console)
+    return int(code)
 
 
 def print_lines(lines: "Iterable[str]") -> None:
@@ -1555,7 +1595,11 @@ def _main() -> None:
             "verify": (takes_algorithm["verify"], lambda name: name == VERIFY_ALL or _verify_name(name) is not None),
         }
     )
-    parse_and_run(parser)
+    install_signal_handlers()
+    try:
+        parse_and_run(parser)
+    except KeyboardInterrupt as e:
+        sys.exit(interrupted(e))
 
 
 if __name__ == "__main__":  # pragma: no cover
