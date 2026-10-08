@@ -193,7 +193,7 @@ class HashCheck:
         return self.algorithm.rank
 
 
-def _ci_hex_matcher(expected: str) -> "Callable[[str], bool]":
+def _hex_matcher(expected: str) -> "Callable[[str], bool]":
     """Case-insensitive exact compare for hex-encoded digests."""
     lowered = expected.lower()
     return lambda calc: calc.lower() == lowered
@@ -276,21 +276,9 @@ def classic_seal_algorithm(key: str) -> Algorithm:
     return _CLASSIC_TAG_ALGORITHM[_CLASSIC_TAG_ALIASES[key]]
 
 
-def _swap64(value: int) -> int:
-    """Return a 64-bit value with its byte order reversed."""
-    return int.from_bytes(value.to_bytes(8, "big"), "little")
-
-
-def _matches_be(expected: str) -> "Callable[[str], bool]":
-    """Strict big-endian hex compare against the computed BE hexdigest."""
-
-    def match(calc: str) -> bool:
-        try:
-            return int(expected, 16) == int(calc, 16)
-        except ValueError:
-            return False
-
-    return match
+def _swapped_hex(digest: str) -> str:
+    """The hex digest with its byte order reversed (the opposite-endian spelling)."""
+    return bytes.fromhex(digest)[::-1].hex()
 
 
 def _matches_be_or_le(expected: str) -> "Callable[[str], bool]":
@@ -301,20 +289,20 @@ def _matches_be_or_le(expected: str) -> "Callable[[str], bool]":
     rescues an intact file recorded in the opposite endianness - it never lets
     a differing file pass.
     """
+    lowered = expected.lower()
 
     def match(calc: str) -> bool:
-        try:
-            stored = int(expected, 16)
-            computed = int(calc, 16)
-        except ValueError:
-            return False
-        return stored == computed or stored == _swap64(computed)
+        calc = calc.lower()
+        return lowered in (calc, _swapped_hex(calc))
 
     return match
 
 
 def _matches_decimal(expected: str) -> "Callable[[str], bool]":
-    """Accept a legacy decimal-integer stored value against the computed hex digest."""
+    """
+    Accept a legacy decimal-integer stored value against the computed hex
+    digest.
+    """
 
     def match(calc: str) -> bool:
         return int(expected) == int(calc, 16)
@@ -335,7 +323,7 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
     name = localname.lower()
     expected = expected.strip()
     if name == "xxhash64be":
-        return HashCheck(localname, "xxhash64be", ALGORITHMS["xxh64"], expected, _matches_be(expected))
+        return HashCheck(localname, "xxhash64be", ALGORITHMS["xxh64"], expected, _hex_matcher(expected))
     if name in ("xxhash64", "xxh64"):
         return HashCheck(localname, "xxhash64be", ALGORITHMS["xxh64"], expected, _matches_be_or_le(expected))
     if name == "xxhash":
@@ -343,7 +331,7 @@ def classic_check(localname: str, expected: str) -> "HashCheck | None":
             return HashCheck(localname, "xxhash64be", ALGORITHMS["xxh32"], expected, _matches_decimal(expected))
         return HashCheck(localname, "xxhash64be", ALGORITHMS["xxh64"], expected, _matches_be_or_le(expected))
     if name in ("md5", "sha1"):
-        return HashCheck(localname, name, ALGORITHMS[name], expected, _ci_hex_matcher(expected))
+        return HashCheck(localname, name, ALGORITHMS[name], expected, _hex_matcher(expected))
     return None
 
 
@@ -397,5 +385,5 @@ def asc_check(hash_format: str, expected: str) -> HashCheck:
     """
     algo = ASC_FORMATS[hash_format]
     expected = expected.strip()
-    matcher = _ci_hex_matcher(expected) if algo.hex_encoded else _exact_matcher(expected)
+    matcher = _hex_matcher(expected) if algo.hex_encoded else _exact_matcher(expected)
     return HashCheck(hash_format, hash_format, algo, expected, matcher)

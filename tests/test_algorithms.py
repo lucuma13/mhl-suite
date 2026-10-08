@@ -77,20 +77,30 @@ class TestClassicXxhashEndianness:
     content = b"endianness unit"
     be = xxhash.xxh64(content).hexdigest()
     le = _le_hex(xxhash.xxh64(content).intdigest(), 8)
+    numeric_only = ("0" + be, "0x" + be, be[:8] + "_" + be[8:], "+" + be)
+
+    @staticmethod
+    def _check(tag: str, stored: str) -> algorithms.HashCheck:
+        check = algorithms.classic_check(tag, stored)
+        assert check is not None
+        return check
 
     def test_xxhash64be_is_strict_big_endian(self):
-        check = algorithms.classic_check("xxhash64be", self.be)
-        assert check is not None
+        check = self._check("xxhash64be", self.be)
         assert check.matches(self.be) is True
+        assert check.matches(self.be.upper()) is True
         assert check.matches(self.le) is False
+        for stored in self.numeric_only:
+            assert self._check("xxhash64be", stored).matches(self.be) is False, stored
 
     def test_xxhash64_accepts_either_order(self):
-        either = algorithms.classic_check("xxhash64", self.be)
-        swapped = algorithms.classic_check("xxhash64", self.le)
-        assert either is not None
-        assert swapped is not None
+        either = self._check("xxhash64", self.be)
+        swapped = self._check("xxhash64", self.le)
         assert either.matches(self.be) is True
+        assert either.matches(self.be.upper()) is True
         assert swapped.matches(self.be) is True
+        for stored in self.numeric_only:
+            assert self._check("xxhash64", stored).matches(self.be) is False, stored
 
 
 class TestMatchesDecimal:
