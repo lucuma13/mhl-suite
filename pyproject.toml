@@ -100,6 +100,7 @@ lint.select = [
   "S",    # flake8-bandit (security)
   "SIM",  # flake8-simplify
   "TC",   # flake8-type-checking
+  "TID",  # flake8-tidy-imports
   "UP",   # pyupgrade
   "W",    # pycodestyle warnings
 ]
@@ -119,6 +120,7 @@ lint.per-file-ignores."tests/*.py" = [
   "S311",    # random is for fuzz-data generation, not cryptography
   "S324",    # md5 is a valid MHL algorithm the tests exercise, not a security boundary
 ]
+lint.flake8-tidy-imports.ban-relative-imports = "all"  # absolute imports everywhere
 lint.mccabe.max-complexity = 15  # Cyclomatic-complexity ceiling
 
 [tool.typos]

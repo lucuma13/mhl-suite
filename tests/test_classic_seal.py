@@ -20,10 +20,7 @@ from mhl_suite import __version__
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import hashing as core_hashing
 from mhl_suite.classic_seal import SealError
-
-from .helpers import (
-    make_tree,
-)
+from tests.helpers import make_tree
 
 
 class TestSeal:

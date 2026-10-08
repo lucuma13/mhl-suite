@@ -4,7 +4,7 @@
 
 import pytest
 
-from .helpers import make_tree
+from tests.helpers import make_tree
 
 
 def generation_count(root):

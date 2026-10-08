@@ -17,8 +17,7 @@ from mhl_suite import discovery
 from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.discovery import AscmhlHistory, ClassicManifest, StandaloneManifest
 from mhl_suite.verify import RenderedLine, VerifyReport
-
-from .helpers import make_mhl_with_size, make_package, make_tree
+from tests.helpers import make_mhl_with_size, make_package, make_tree
 
 # Minimal ASC MHL v2 manifest body - enough for is_ascmhl_v2()'s header check
 # (namespace + version) to classify a file as ASC MHL during selection. Dedup

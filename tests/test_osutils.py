@@ -17,8 +17,7 @@ import pytest
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import osutils
 from mhl_suite.sorting import sort_key
-
-from .helpers import _sensitive_fs
+from tests.helpers import _sensitive_fs
 
 
 class TestFriendlyHostname:

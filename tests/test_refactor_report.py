@@ -28,8 +28,7 @@ from mhl_suite.refactor_report import (
     parse_report,
     resolve_root,
 )
-
-from .helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
+from tests.helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

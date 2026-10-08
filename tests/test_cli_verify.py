@@ -31,8 +31,7 @@ from mhl_suite.algorithms import get_hash
 from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.cli import mhl as mhl_tool
 from mhl_suite.verify import VERIFY_ALL, HashComparison, RenderedLine, Status, VerifyEntry, VerifyReport
-
-from .helpers import _sensitive_fs, make_multi_hash_mhl, make_package, make_tree, seal_helper
+from tests.helpers import _sensitive_fs, make_multi_hash_mhl, make_package, make_tree, seal_helper
 
 # -----------------------------------------------------------------------------
 # Module-level helpers

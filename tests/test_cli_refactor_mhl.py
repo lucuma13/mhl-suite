@@ -16,8 +16,7 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import hashing
-
-from .helpers import make_tree
+from tests.helpers import make_tree
 
 NS = "{urn:ASC:MHL:v2.0}"
 FILES = {"Clips/a.mov": b"data of a", "b.txt": b"data of b"}

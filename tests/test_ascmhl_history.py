@@ -34,8 +34,7 @@ from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
 from mhl_suite.hashing import get_hashes
 from mhl_suite.record import HashEntry
 from mhl_suite.verify import VERIFY_ALL, ErrorKind, Status
-
-from .helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
+from tests.helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
 
 
 def _write(path, content):

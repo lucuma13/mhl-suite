@@ -16,8 +16,7 @@ from lxml import etree
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import classic_verify, hashing
 from mhl_suite.verify import ErrorKind
-
-from .helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree, seal_helper
+from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree, seal_helper
 
 
 class TestVerify:

@@ -10,8 +10,7 @@ import pytest
 from mhl_suite import classic_seal
 from mhl_suite.algorithms import classic_seal_tag
 from mhl_suite.cli import mhl as mhl_tool
-
-from .helpers import _sensitive_fs, make_tree
+from tests.helpers import _sensitive_fs, make_tree
 
 
 class TestGenerateClassicMixedDialects:

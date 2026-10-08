@@ -16,8 +16,7 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import hashing
-
-from .helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
+from tests.helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
 
 # (tool, report suffix) pairs `report_job` can render; the ShotPut ones take
 # several destinations, an OffShoot log describes exactly one. "shotput-files"

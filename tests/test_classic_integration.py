@@ -13,12 +13,7 @@ import pytest
 from lxml import etree
 
 from mhl_suite import hashing as core_hashing
-
-from .helpers import (
-    make_mhl,
-    make_mhl_with_size,
-    make_tree,
-)
+from tests.helpers import make_mhl, make_mhl_with_size, make_tree
 
 
 class TestRoundTrip:

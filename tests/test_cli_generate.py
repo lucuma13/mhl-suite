@@ -9,8 +9,7 @@ import pytest
 
 from mhl_suite.ascmhl_history import load_history
 from mhl_suite.cli import mhl as mhl_tool
-
-from .helpers import make_tree
+from tests.helpers import make_tree
 
 
 def generation_count(root):

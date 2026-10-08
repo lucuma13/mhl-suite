@@ -19,8 +19,7 @@ from mhl_suite.record import iso_timestamp
 from mhl_suite.rename import rename
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import classic_schema_report
-
-from .helpers import make_tree, statuses
+from tests.helpers import make_tree, statuses
 
 FIXTURES = Path(__file__).parent / "fixtures"
 NOTE = f"some files renamed by mhl-suite {__version__}"

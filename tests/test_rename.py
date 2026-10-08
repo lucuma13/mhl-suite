@@ -15,8 +15,7 @@ from mhl_suite.classic_seal import seal_classic
 from mhl_suite.classic_verify import verify_classic
 from mhl_suite.errors import MhlError
 from mhl_suite.rename import rename
-
-from .helpers import make_package, make_tree
+from tests.helpers import make_package, make_tree
 
 FILES = {"Clips/a.mov": b"aaaa", "Clips/b.mov": b"bbbb"}
 

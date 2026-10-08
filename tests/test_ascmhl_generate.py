@@ -33,8 +33,7 @@ from mhl_suite.ascmhl_history import Generation, History
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
-
-from .helpers import asc_hash_record, make_asc_package, make_tree
+from tests.helpers import asc_hash_record, make_asc_package, make_tree
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):

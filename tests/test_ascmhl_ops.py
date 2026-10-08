@@ -26,8 +26,7 @@ from mhl_suite.errors import MhlError
 from mhl_suite.rename import rename
 from mhl_suite.verify import ErrorKind, Status
 from mhl_suite.xsd_check import ascmhl_schema_report
-
-from .helpers import asc_hash_record, make_asc_package, make_tree, statuses
+from tests.helpers import asc_hash_record, make_asc_package, make_tree, statuses
 
 XXH64_X = "5c80c09683041123"  # xxh64 of b"x"
 

@@ -9,8 +9,7 @@ import pytest
 
 from mhl_suite import xsd_check
 from mhl_suite.ascmhl_ops import flatten_ascmhl
-
-from .helpers import make_package, make_tree, seal_helper
+from tests.helpers import make_package, make_tree, seal_helper
 
 
 class TestSchemaCheck:

@@ -10,8 +10,7 @@ import pytest
 
 from mhl_suite import __version__
 from mhl_suite import hashing as core_hashing
-
-from .helpers import make_tree, seal_helper
+from tests.helpers import make_tree, seal_helper
 
 
 def make_card(tmp_path):

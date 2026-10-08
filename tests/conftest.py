@@ -12,8 +12,7 @@ import sys
 import pytest
 
 from mhl_suite.cli import mhl as mhl_tool
-
-from .helpers import make_package
+from tests.helpers import make_package
 
 
 @pytest.fixture(autouse=True)
