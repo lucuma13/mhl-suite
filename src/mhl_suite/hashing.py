@@ -17,11 +17,15 @@ Cross-module callers reach these functions through the module object (e.g.
 
 import math
 import os
+import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
+
+if TYPE_CHECKING:
+    import io
 
 # Generic result type for the shared hashing controller (str digest lists for
 # seal and hash_files, richer per-entry results for the verify engine).
@@ -60,6 +64,41 @@ class Hasher(Protocol):
 # loop, sets the pace.
 HASH_CHUNK_SIZE = 1024 * 1024
 
+# How many chunks the reader thread may hold in flight ahead of the hasher
+# (see get_hashes). The ring only pays off when the hash is the slow side -
+# md5/sha1 on storage near or above ~900 MB/s - and how deep it must be depends
+# on the storage's stall pattern:
+#   * an SSD never stalls: 4 chunks already recover the whole read/hash overlap
+#     (+4-8% md5 on a ~1 GB/s SSD; nothing on a 3 GB/s one, where the stock
+#     loop is CPU-bound already), 2026-09-26 / 2026-10-09;
+#   * a RAID or an SMB share hiccups for a few ms at a time; a 4 MiB ring
+#     drains in that gap and the hasher waits anyway. With 64 MiB queued the
+#     ring rides through, and md5 reaches the read ceiling: +23-30% on a 12-bay
+#     Areca over Thunderbolt, +35-49% on the same array over SMB, sequential;
+#     and +13-17% per worker when hashing 4 files at once over SMB. 256 bought
+#     nothing over 64 anywhere (2026-10-08/09).
+# So 64 on the sequential path (one file, 64 MiB) and, in parallel, as deep as
+# a shared budget allows: READ_AHEAD_BUDGET split across the pool's workers,
+# clamped to [4, 64] - 4 or 8 workers still get 64 each, 16 get 32, never more
+# than 512 MiB in flight. The policy lives in a thread-local so callers' jobs
+# need not know which path the controller took: _hash_batch sets it on its
+# pool threads, everything else (the main thread, the sequential warm-up
+# thread) is deep.
+READ_AHEAD_DEEP = 64
+READ_AHEAD_SHALLOW = 4
+READ_AHEAD_BUDGET = 512
+_read_ahead = threading.local()
+
+
+def _worker_read_ahead(workers: int) -> int:
+    """Ring depth for each of `workers` concurrent hashers under the shared budget."""
+    return max(READ_AHEAD_SHALLOW, min(READ_AHEAD_DEEP, READ_AHEAD_BUDGET // max(1, workers)))
+
+
+def _current_read_ahead() -> int:
+    return getattr(_read_ahead, "depth", READ_AHEAD_DEEP)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Hashing
 # ---------------------------------------------------------------------------------------------------------------------
@@ -69,6 +108,7 @@ def get_hashes(
     filepath: str,
     factories: "list[Callable[[], Hasher]]",
     on_progress: "Callable[[int], None] | None" = None,
+    read_ahead: "int | None" = None,
 ) -> list[str]:
     """
     Compute several digests of `filepath` in a single read pass.
@@ -85,6 +125,15 @@ def get_hashes(
     may be invoked from a worker thread when the adaptive controller hashes
     files concurrently, so the callback must be thread-safe.
 
+    Reads run on a reader thread that keeps up to `read_ahead` chunks queued
+    for the hashers (default: the per-thread policy, see READ_AHEAD_DEEP), so
+    the disk and the hash overlap instead of alternating - hashlib and xxhash
+    release the GIL inside update(), so the two threads really run in
+    parallel. Buffers are allocated as the reader needs them, so a small file
+    costs a small ring; a file of at most one chunk is read inline with no
+    thread. A read error on the reader thread is re-raised here, and the file
+    is closed only after the reader has stopped.
+
     We deliberately do NOT use hashlib.file_digest(): bench measurements showed
     it is 5-15% slower than this manual loop on typical media files; the wrapper
     overhead exceeds any internal optimisation it might apply. The manual loop
@@ -92,23 +141,86 @@ def get_hashes(
     anyway.
     """
     hashers: list[Hasher] = [factory() for factory in factories]
-    # readinto() reuses one buffer for the whole file instead of allocating a
-    # fresh bytes object per chunk, removing per-chunk allocation/GC churn -
-    # measured a few percent faster than read() in a loop on the warm-cache path
-    # (it's in the noise once the read is disk-bound, but never slower).
-    buf = bytearray(HASH_CHUNK_SIZE)
-    view = memoryview(buf)
+    depth = _current_read_ahead() if read_ahead is None else max(1, read_ahead)
     with open(filepath, "rb") as f:
+        if os.fstat(f.fileno()).st_size <= HASH_CHUNK_SIZE:
+            _hash_inline(f, hashers, on_progress)
+        else:
+            _hash_through_reader(f, hashers, on_progress, depth)
+    return [hasher.hexdigest() for hasher in hashers]
+
+
+def _hash_inline(f: "io.BufferedReader", hashers: "list[Hasher]", on_progress: "Callable[[int], None] | None") -> None:
+    """One chunk at most: read it on this thread, no ring."""
+    # readinto() reuses one buffer instead of allocating a fresh bytes object
+    # per chunk (measured a few percent faster than read()).
+    buf = bytearray(HASH_CHUNK_SIZE)
+    n = f.readinto(buf)
+    if n:
+        chunk = memoryview(buf)[:n]
+        for hasher in hashers:
+            hasher.update(chunk)
+        if on_progress is not None:
+            on_progress(n)
+
+
+def _hash_through_reader(
+    f: "io.BufferedReader", hashers: "list[Hasher]", on_progress: "Callable[[int], None] | None", depth: int
+) -> None:
+    """
+    Hash `f` from a ring of chunk buffers a reader thread keeps filled.
+
+    `free` holds buffers the hashers are done with, `full` the ones the reader
+    has filled (with their byte count). The reader allocates a new buffer only
+    while the ring is below `depth` and `free` is empty, so it never outruns the
+    hashers by more than `depth` chunks and a short file never allocates the
+    full ring. Returns only after the reader thread has stopped, so the caller
+    may close `f`.
+    """
+    free: queue.Queue = queue.Queue()
+    full: queue.Queue = queue.Queue()
+
+    def reader() -> None:
+        allocated = 0
+        try:
+            while True:
+                try:
+                    buf = free.get_nowait()
+                except queue.Empty:
+                    if allocated < depth:
+                        buf = bytearray(HASH_CHUNK_SIZE)
+                        allocated += 1
+                    else:
+                        buf = free.get()
+                if buf is None:  # the consumer bailed out
+                    return
+                n = f.readinto(buf)
+                full.put((buf, n))
+                if not n:
+                    return
+        except BaseException as e:  # noqa: BLE001 - whatever the read raised belongs to the consumer
+            full.put((e, 0))
+
+    t = threading.Thread(target=reader, name="get_hashes-reader", daemon=True)
+    t.start()
+    try:
         while True:
-            n = f.readinto(buf)
+            buf, n = full.get()
+            if isinstance(buf, BaseException):
+                raise buf
             if not n:
                 break
-            chunk = view[:n]
+            chunk = memoryview(buf)[:n]
             for hasher in hashers:
                 hasher.update(chunk)
             if on_progress is not None:
                 on_progress(n)
-    return [hasher.hexdigest() for hasher in hashers]
+            free.put(buf)
+    finally:
+        # Wake a reader blocked on an empty `free` and wait for it: the file
+        # must not be closed under an in-flight readinto.
+        free.put(None)
+        t.join()
 
 
 # -----------------------------------------------------------------------------
@@ -328,9 +440,17 @@ def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) ->
     """
     if workers <= 1 or len(jobs) <= 1:
         return [job(progress.add) for job in jobs]
-    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as ex:
+
+    pool = min(workers, len(jobs))
+    depth = _worker_read_ahead(pool)
+
+    def run(job: "HashJob[_T]") -> _T:
+        _read_ahead.depth = depth  # the pool's share of READ_AHEAD_BUDGET
+        return job(progress.add)
+
+    with ThreadPoolExecutor(max_workers=pool) as ex:
         try:
-            return list(ex.map(lambda job: job(progress.add), jobs))
+            return list(ex.map(run, jobs))
         except BaseException:
             # In-flight jobs stop at their next chunk, queued ones never start.
             progress.cancel()

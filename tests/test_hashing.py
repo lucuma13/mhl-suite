@@ -10,6 +10,7 @@ covered in the verify tests.
 """
 
 import hashlib
+import os
 import threading
 import time
 from collections.abc import Generator
@@ -624,7 +625,7 @@ class TestAdaptiveHashing:
 
 
 class TestGetHashes:
-    """The read-once multi-hash loop and its single-format wrapper."""
+    """The read-once multi-hash loop (reader thread + ring) and its contract."""
 
     def test_on_progress_reports_each_chunk(self, tmp_path, monkeypatch):
         """
@@ -638,6 +639,117 @@ class TestGetHashes:
         core_hashing.get_hashes(str(f), [ALGORITHMS["md5"].factory], on_progress=chunks.append)
         assert sum(chunks) == 4096
         assert len(chunks) == 4  # 4096 / 1024
+
+    @pytest.mark.parametrize("size", [0, 1, 1023, 1024, 1025, 2048, 10 * 1024 + 7])
+    @pytest.mark.parametrize("read_ahead", [None, 1, 2, 64])
+    def test_digests_match_hashlib_at_every_boundary(self, tmp_path, monkeypatch, size, read_ahead):
+        """
+        Whatever the ring depth, the inline path (<= one chunk) and the
+        threaded path (more) produce exactly hashlib's digests - including the
+        empty file, a chunk-boundary file and a ragged last chunk - and the
+        progress feed totals the file size.
+        """
+        monkeypatch.setattr(core_hashing, "HASH_CHUNK_SIZE", 1024)
+        data = os.urandom(size)
+        f = tmp_path / "f.bin"
+        f.write_bytes(data)
+        seen: list[int] = []
+        got = core_hashing.get_hashes(
+            str(f), [hashlib.md5, hashlib.sha1], on_progress=seen.append, read_ahead=read_ahead
+        )
+        assert got == [hashlib.md5(data).hexdigest(), hashlib.sha1(data).hexdigest()]
+        assert sum(seen) == size
+
+    def test_reader_errors_surface_and_thread_never_outlives_the_call(self, tmp_path, monkeypatch):
+        """
+        A read failure on the reader thread is raised to the caller; whether the
+        reader fails, the consumer bails out mid-file, or the file completes,
+        the file handle is closed by the time get_hashes returns and no reader
+        thread is left behind.
+        """
+        monkeypatch.setattr(core_hashing, "HASH_CHUNK_SIZE", 1024)
+        f = tmp_path / "f.bin"
+        f.write_bytes(b"z" * (64 * 1024))
+
+        class Boom(OSError):
+            pass
+
+        handles = []
+        fail_at = {"n": 0}  # 0 = never
+        real_open = open
+
+        def spy_open(path, mode="r", *a, **k):
+            fh = real_open(path, mode, *a, **k)
+            handles.append(fh)
+            reads = {"n": 0}
+            orig = fh.readinto
+
+            def readinto(buf):
+                reads["n"] += 1
+                if reads["n"] == fail_at["n"]:
+                    raise Boom("disk gone")
+                return orig(buf)
+
+            fh.readinto = readinto
+            return fh
+
+        monkeypatch.setattr("builtins.open", spy_open)
+
+        fail_at["n"] = 3
+        with pytest.raises(Boom):
+            core_hashing.get_hashes(str(f), [hashlib.md5])
+
+        # Consumer bails out (e.g. the controller's cancel raising from the
+        # progress callback) while the reader is ahead of it.
+        fail_at["n"] = 0
+
+        def bail(_n):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            core_hashing.get_hashes(str(f), [hashlib.md5], on_progress=bail, read_ahead=8)
+
+        assert core_hashing.get_hashes(str(f), [hashlib.md5]) == [hashlib.md5(b"z" * (64 * 1024)).hexdigest()]
+
+        assert len(handles) == 3
+        assert all(fh.closed for fh in handles)
+        assert not [t for t in threading.enumerate() if t.name == "get_hashes-reader"]
+
+    @pytest.mark.parametrize(("workers", "depth"), [(1, 64), (2, 64), (4, 64), (8, 64), (12, 42), (16, 32), (128, 4)])
+    def test_worker_read_ahead_splits_the_budget(self, workers, depth):
+        """Per-worker depth is the 512-chunk budget split across the pool, clamped to [4, 64]."""
+        assert core_hashing._worker_read_ahead(workers) == depth
+
+    def test_read_ahead_deep_sequential_budgeted_in_parallel_workers(self, tmp_path, monkeypatch):
+        """
+        The ring is deep on the sequential path (main thread, warm-up thread)
+        and the pool's share of the budget on _hash_batch's threads; an
+        explicit read_ahead wins over the policy.
+        """
+        seen: list[int] = []
+        real = core_hashing.get_hashes
+
+        def spy(path, factories, on_progress=None, read_ahead=None):
+            seen.append(core_hashing._current_read_ahead() if read_ahead is None else read_ahead)
+            return real(path, factories, on_progress, read_ahead)
+
+        monkeypatch.setattr(core_hashing, "get_hashes", spy)
+        f = tmp_path / "f.bin"
+        f.write_bytes(b"q" * 4096)
+        core_hashing.get_hashes(str(f), [hashlib.md5])
+        core_hashing.get_hashes(str(f), [hashlib.md5], read_ahead=3)
+        assert seen == [core_hashing.READ_AHEAD_DEEP, 3]
+
+        seen.clear()
+        progress = core_hashing._Progress()
+        jobs: list[core_hashing.HashJob[list[str]]] = [
+            (lambda mon, p=str(f): core_hashing.get_hashes(p, [hashlib.md5], on_progress=mon)) for _ in range(4)
+        ]
+        monkeypatch.setattr(core_hashing, "READ_AHEAD_BUDGET", 16)
+        core_hashing._hash_batch(jobs, 2, progress)
+        assert seen == [8] * 4  # 16 // 2 workers
+        # Back on this thread the policy is still deep.
+        assert core_hashing._current_read_ahead() == core_hashing.READ_AHEAD_DEEP
 
 
 class _ByteSum:
