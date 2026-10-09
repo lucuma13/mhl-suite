@@ -3,7 +3,6 @@
 import argparse
 import os
 import unicodedata
-from pathlib import Path
 
 import pytest
 
@@ -69,13 +68,13 @@ class TestGenerateClassicUnicodeForms:
 
     def _seal_walking(self, mhl, tmp_path, monkeypatch, on_disk, form):
         (tmp_path / on_disk).write_bytes(b"data")
-        real_iter = classic_seal._iter_files_for_seal
+        real_walk = classic_seal.sealable_files
 
-        def forced_iter(root, mhl_path, **kwargs):
-            for p, stat_result in real_iter(root, mhl_path, **kwargs):
-                yield Path(unicodedata.normalize(form, str(p))), stat_result
+        def forced_walk(*args, **kwargs):
+            for p, rel, stat_result in real_walk(*args, **kwargs):
+                yield unicodedata.normalize(form, p), unicodedata.normalize(form, rel), stat_result
 
-        monkeypatch.setattr(classic_seal, "_iter_files_for_seal", forced_iter)
+        monkeypatch.setattr(classic_seal, "sealable_files", forced_walk)
         assert mhl(["generate", "classic", tmp_path, "-a", "md5"])[0] == 0
         return next(tmp_path.glob("*.mhl")).read_bytes()
 

@@ -6,10 +6,10 @@ import hashlib
 import os
 import re
 import shlex
+import sys
 import time
 import unicodedata
 from datetime import UTC, datetime
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -387,6 +387,30 @@ class TestSealVerbose:
         assert ".mhl" in out
 
 
+class TestSealableFiles:
+    """sealable_files: the walk a classic seal records and diff judges unknown files by."""
+
+    def test_sealable_files_without_on_skip_skips_os_junk(self, tmp_path):
+        """
+        sealable_files' on_skip callback is optional. With on_skip=None an
+        OS-junk entry must still be skipped silently (no callback invoked, no
+        crash) and excluded, while a hidden user file IS yielded.
+        """
+        make_tree(tmp_path, {"visible.bin": b"x", ".hidden.bin": b"y", ".DS_Store": b"junk"})
+        mhl_path = str(tmp_path / "out.mhl")
+        yielded = sorted(rel for _, rel, _ in core_seal.sealable_files(str(tmp_path), mhl_path))
+        assert yielded == [".hidden.bin", "visible.bin"]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="os.mkfifo is POSIX-only")
+    def test_sealable_files_without_on_skip_skips_non_regular(self, tmp_path):
+        """A non-regular file (FIFO) must be skipped silently when on_skip=None."""
+        make_tree(tmp_path, {"visible.bin": b"x"})
+        os.mkfifo(tmp_path / "pipe")
+        mhl_path = str(tmp_path / "out.mhl")
+        yielded = [rel for _, rel, _ in core_seal.sealable_files(str(tmp_path), mhl_path)]
+        assert yielded == ["visible.bin"]
+
+
 class TestSealProgress:
     """seal_classic's on_total/on_progress hooks: what a progress bar paces against."""
 
@@ -736,19 +760,17 @@ class TestSealUnicodeCollisionGuard:
         (tmp_path / self._NFD).write_bytes(b"data")
         (tmp_path / "plain.txt").write_bytes(b"control")
 
-        real_iter = core_seal._iter_files_for_seal
+        real_walk = core_seal.sealable_files
 
-        def twin_iter(root, mhl_path, **kwargs):
-            for p, st in real_iter(root, mhl_path, **kwargs):
-                name = os.path.basename(str(p))
-                if unicodedata.normalize("NFC", name) == self._NFC:
-                    parent = os.path.dirname(str(p))
-                    yield Path(os.path.join(parent, self._NFD)), st
-                    yield Path(os.path.join(parent, self._NFC)), st
+        def twin_walk(*args, **kwargs):
+            for p, rel, st in real_walk(*args, **kwargs):
+                if unicodedata.normalize("NFC", rel) == self._NFC:
+                    for name in (self._NFD, self._NFC):
+                        yield os.path.join(os.path.dirname(p), name), name, st
                 else:
-                    yield p, st
+                    yield p, rel, st
 
-        monkeypatch.setattr(core_seal, "_iter_files_for_seal", twin_iter)
+        monkeypatch.setattr(core_seal, "sealable_files", twin_walk)
 
         rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 2

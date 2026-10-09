@@ -189,7 +189,7 @@ class TestStressAndEdgeCases:
     reason="chmod-based permission tests are not applicable on Windows",
 )
 class TestWalkEdgeCases:
-    """Exercises the two OSError-swallowing branches in _iter_files_for_seal."""
+    """A seal's walk meeting a directory it cannot scan (osutils.scan_directory)."""
 
     @pytest.mark.skipif(
         getattr(os, "getuid", lambda: 1)() == 0,

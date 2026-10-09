@@ -151,29 +151,6 @@ def exclusion_note(patterns: "Sequence[str]") -> str:
     return f"excluded: {', '.join(patterns)}" if patterns else ""
 
 
-def _iter_files_for_seal(
-    root: str,
-    mhl_path: str,
-    on_skip: "Callable[[str, str, bool], None] | None" = None,
-    exclude_patterns: "Sequence[str]" = (),
-) -> Iterator[tuple[str, os.stat_result]]:
-    """
-    (absolute_path, stat_result) for every file sealable_files selects.
-
-    `on_skip`, if given, is called as on_skip(path, reason, is_warning) with the
-    absolute path. is_warning is True for an unreadable directory, the reason
-    being the OS error - a silently-dropped directory means media missing from
-    the manifest, so the caller surfaces it regardless of verbosity.
-    """
-
-    def _report_rel(rel: str, reason: str, is_warning: bool) -> None:
-        if on_skip is not None:
-            on_skip(os.path.normpath(os.path.join(root, rel)), reason, is_warning)
-
-    for abs_path, _rel, stat_result in sealable_files(root, mhl_path, _report_rel, exclude_patterns):
-        yield abs_path, stat_result
-
-
 # -----------------------------------------------------------------------------
 # Argument resolution
 # -----------------------------------------------------------------------------
@@ -509,8 +486,7 @@ def seal_classic(
     skipped: list[tuple[str, str]] = []
     unreadable: list[VerifyEntry] = []
 
-    def _on_skip(path: str, reason: str, is_warning: bool) -> None:
-        rel = relative_posix(path, root)
+    def _on_skip(rel: str, reason: str, is_warning: bool) -> None:
         if is_warning:
             unreadable.append(unscannable_directory_entry(rel, reason))
         else:
@@ -518,7 +494,7 @@ def seal_classic(
 
     # Walk the tree first, then hash. Materialising the entry list lets files
     # hash concurrently while the manifest is still emitted in sorted order.
-    entries = list(_iter_files_for_seal(root, mhl_path, on_skip=_on_skip, exclude_patterns=patterns))
+    entries = list(sealable_files(root, mhl_path, on_skip=_on_skip, exclude_patterns=patterns))
     skipped.sort(key=lambda s: sort_key(s[0]))
     unreadable.sort(key=lambda e: sort_key(e.path))
     if on_line is not None:
@@ -528,23 +504,23 @@ def seal_classic(
     # The single sort of the run: it fixes hashing order and manifest order
     # alike, and it precedes the empty-file check so that abort lists its files
     # in the same order too.
-    entries.sort(key=lambda e: sort_key(relative_posix(e[0], root)))
+    entries.sort(key=lambda e: sort_key(e[1]))
 
     # Refuse ambiguous names, then zero-byte files, before any hashing; on abort
     # this releases the O_EXCL manifest fd claimed above.
-    _reject_unsealable([(relative_posix(fp, root), st.st_size) for fp, st in entries], fd, mhl_path)
+    _reject_unsealable([(rel, st.st_size) for _, rel, st in entries], fd, mhl_path)
 
     # `null` records no digest, so a null seal reads no bytes - each record
     # just gets an empty <null> and the run timestamp.
     null_seal = algorithms == [NULL_TAG]
-    sizes = [st.st_size for _, st in entries]
+    sizes = [st.st_size for _, _, st in entries]
     if on_total is not None:
         on_total(0 if null_seal else sum(sizes))
     if null_seal:
         hashed: Iterator[list[HashEntry]] = ([HashEntry(NULL_TAG, "", hashdate=start_date)] for _ in entries)
     else:
         formats = [classic_seal_algorithm(a).name for a in algorithms]
-        hashed = compute_entries([fp for fp, _ in entries], sizes, [formats] * len(entries), on_progress=on_progress)
+        hashed = compute_entries([fp for fp, _, _ in entries], sizes, [formats] * len(entries), on_progress=on_progress)
 
     # Paths are relative to the manifest's own directory (output_dir) so
     # verify resolves them correctly; forward slashes per the MHL spec.
@@ -560,7 +536,7 @@ def seal_classic(
             last_modification_date=file_dates(stat_result)[1],
             entries=file_entries,
         )
-        for (filepath, stat_result), file_entries in zip(entries, hashed, strict=True)
+        for (filepath, _rel, stat_result), file_entries in zip(entries, hashed, strict=True)
     )
     written = _write_manifest(fd, mhl_path, start_date, _context_log(root, exclusion_note(patterns)), records, on_line)
     if on_line is not None:

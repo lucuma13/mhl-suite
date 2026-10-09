@@ -6,14 +6,12 @@ result model and renderer in test_verify.
 
 import hashlib
 import os
-import sys
 from pathlib import Path
 
 import pytest
 import xxhash
 from lxml import etree
 
-from mhl_suite import classic_seal as core_seal
 from mhl_suite import classic_verify, hashing
 from mhl_suite.verify import ErrorKind, verify_records
 from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree, seal_helper
@@ -114,26 +112,6 @@ class TestVerify:
         assert "hash mismatch: a.bin" in err
         assert "calc" in err
         assert "stored" in err
-
-    def test_iter_files_without_on_skip_skips_os_junk(self, tmp_path):
-        """
-        _iter_files_for_seal's on_skip callback is optional. With on_skip=None
-        an OS-junk entry must still be skipped silently (no callback invoked, no
-        crash) and excluded, while a hidden user file IS yielded.
-        """
-        make_tree(tmp_path, {"visible.bin": b"x", ".hidden.bin": b"y", ".DS_Store": b"junk"})
-        mhl_path = str(tmp_path / "out.mhl")
-        yielded = sorted(os.path.basename(p) for p, _ in core_seal._iter_files_for_seal(str(tmp_path), mhl_path))
-        assert yielded == [".hidden.bin", "visible.bin"]
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="os.mkfifo is POSIX-only")
-    def test_iter_files_without_on_skip_skips_non_regular(self, tmp_path):
-        """A non-regular file (FIFO) must be skipped silently when on_skip=None."""
-        make_tree(tmp_path, {"visible.bin": b"x"})
-        os.mkfifo(tmp_path / "pipe")
-        mhl_path = str(tmp_path / "out.mhl")
-        yielded = [os.path.basename(p) for p, _ in core_seal._iter_files_for_seal(str(tmp_path), mhl_path)]
-        assert yielded == ["visible.bin"]
 
     def test_verify_standalone_ascmhl_manifest_is_refused(self, mhl):
         """
