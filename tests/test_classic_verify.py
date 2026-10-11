@@ -610,7 +610,7 @@ class TestVerifyManifestOutcomes:
             classic_verify.parse_classic_manifest(str(manifest))
 
     def test_empty_hashlist_is_a_valid_manifest(self, tmp_path):
-        """A sealed empty directory: right root, no records, exit 0."""
+        """Another tool's seal of an empty directory (ours refuses to write one): right root, no records, exit 0."""
         manifest = tmp_path / "empty.mhl"
         manifest.write_text('<?xml version="1.0"?><hashlist version="1.1"></hashlist>')
         report = classic_verify.verify_classic(str(manifest))

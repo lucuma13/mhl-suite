@@ -588,6 +588,114 @@ class IgnoreMatcher:
         return False
 
 
+def rebase_ignore_patterns(patterns: "Iterable[str]", prefix: str) -> list[str]:
+    """
+    A history's ignore patterns re-expressed for the nested history: what
+    propagating an ignore update into a nested history must record there, so
+    that the nested history standing alone excludes beneath its root exactly
+    what the outer one does.
+
+    Order is preserved (a `!` negation applies to the patterns before it);
+    duplicates collapse. Component matching is the dialect's own, so globs,
+    classes and escapes behave exactly as the matcher reads them.
+    """
+    parts = prefix.split("/") if prefix else []
+    if not parts:
+        return list(dict.fromkeys(patterns))
+    return list(dict.fromkeys(rebased for pattern in patterns for rebased in _rebase_pattern(pattern, parts)))
+
+
+def _pattern_anatomy(pattern: str) -> "tuple[bool, bool, bool, list[str]]":
+    """
+    (negated, dir_only, anchored, components) of a gitignore pattern - anchored
+    when a slash leads it or sits between components (Appendix C), in which case
+    `components` are its path components; an unanchored pattern's components
+    are its single name.
+    """
+    negated = pattern.startswith("!")
+    body = pattern[1:] if negated else pattern
+    dir_only = body.endswith("/")
+    if dir_only:
+        body = body[:-1]
+    leading = body.startswith("/")
+    if leading:
+        body = body[1:]
+    return negated, dir_only, leading or "/" in body, body.split("/")
+
+
+_GLOB_CHARS = frozenset("*?[\\")
+
+
+def anchored_within(pattern: str, prefix: str) -> bool:
+    """
+    Whether every path `pattern` can match lies under the nested history at
+    `prefix`: it is anchored, its leading components spell `prefix` literally
+    (no glob, no `**`) and more follows. Such a pattern has no business at the
+    outer level - its matches are all in the nested history's scope - so a
+    generate records it there alone. A pattern naming the nested root itself is
+    the outer level's wholesale exclusion of it and stays there; a glob or `**`
+    in the lead (`A0*/x`) is rebased into the nested histories it reaches.
+    """
+    _negated, _dir_only, anchored, components = _pattern_anatomy(pattern)
+    parts = prefix.split("/") if prefix else []
+    if not anchored or not parts or len(components) <= len(parts):
+        return False
+    lead = components[: len(parts)]
+    return lead == parts and not any(set(c) & _GLOB_CHARS or c == "**" for c in lead)
+
+
+def normalize_ignore_pattern(pattern: str) -> str:
+    """
+    The pattern with its anchoring spelled out: one anchored only by a slash
+    between components gains the leading slash for readability - `A001/x` is
+    recorded as `/A001/x`, `**/x` as `/**/x`. Unanchored patterns, and ones
+    already leading with a slash, are returned as written; a `!` negation stays
+    in front.
+    """
+    negated, _dir_only, anchored, _components = _pattern_anatomy(pattern)
+    body = pattern[1:] if negated else pattern
+    if not anchored or body.startswith("/"):
+        return pattern
+    return f"!/{body}" if negated else f"/{body}"
+
+
+def _rebase_pattern(pattern: str, parts: "list[str]") -> list[str]:
+    negated, dir_only, anchored, components = _pattern_anatomy(pattern)
+    if not anchored:
+        return [pattern]
+    remainders: list[list[str]] = []
+    states = [(0, 0)]
+    seen: set[tuple[int, int]] = set()
+    while states:
+        state = states.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        i, j = state
+        if j == len(parts):
+            remainders.append(components[i:])
+        elif i < len(components):
+            if components[i] == "**":
+                states.extend([(i, j + 1), (i + 1, j)])  # LIFO: the zero-component branch first
+            elif _component_matches(components[i], parts[j]):
+                states.append((i + 1, j + 1))
+        # else: the pattern matched an ancestor of the nested root (whole scope)
+    out = []
+    for remainder in remainders:
+        if not remainder:  # the pattern named the nested root itself (whole scope)
+            continue
+        rebased = "/" + "/".join(remainder) + ("/" if dir_only else "")
+        out.append(f"!{rebased}" if negated else rebased)
+    return out
+
+
+def _component_matches(component: str, name: str) -> bool:
+    """Whether one slash-free pattern component matches a directory name, in the dialect's own matching."""
+    if not component:
+        return False
+    return pathspec.PathSpec.from_lines(GitIgnoreSpecPattern, ["/" + component]).match_file(name)
+
+
 def collect_recorded(history: History, ignore: IgnoreMatcher) -> list[ResolvedFile]:
     """
     Every recorded path across the history and its nested children, resolved
@@ -727,16 +835,17 @@ def _completeness_entries(
 
 def ascmhl_exit_code(entries: "list[VerifyEntry]") -> ExitCode:
     """
-    The ASC MHL verification exit code for a set of per-file entries:
-    nothing-verifiable 20 beats missing files 10, which beats a hash mismatch
-    11; then the warnings, a directory hash mismatch 12 before unknown files 21.
+    The ASC MHL verification exit code for a set of per-file entries: every
+    recorded file missing 20 beats missing files 10, which beats a hash
+    mismatch 11; then the warnings, a directory hash mismatch 12 before unknown
+    files 21.
     """
     files = [
         e
         for e in entries
         if e.status != Status.NEW and not (e.is_directory and e.status in (Status.OK, Status.MISMATCH))
     ]
-    if all(e.status == Status.MISSING for e in files):
+    if files and all(e.status == Status.MISSING for e in files):
         return ExitCode.SINGLE_FILE_NOT_FOUND
     if any(e.status == Status.MISSING for e in entries):
         return ExitCode.MISSING

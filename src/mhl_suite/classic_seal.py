@@ -232,19 +232,26 @@ def _literal_pattern(rel: str) -> str:
     return "/" + escaped
 
 
-def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str, *, removable: bool = True) -> None:
+def _reject_unsealable(
+    entries: "list[tuple[str, int]]", fd: int, mhl_path: str, root: str, *, removable: bool = True
+) -> None:
     """
     Abort the seal (SealError) before any hashing when the walked entries cannot
-    be sealed: names that are Unicode- equivalent or byte-identical, then zero-
-    byte files. Pure in-memory passes over the stat info the walk already
-    collected; on abort the O_EXCL manifest the caller claimed is closed and
-    unlinked. `removable` offers removing the empty files as a remedy - not when
-    the entries come from a list the manifest answers to, which would then read
-    them as missing.
+    be sealed: nothing at all to record, names that are Unicode- equivalent or
+    byte-identical, then zero-byte files. Pure in-memory passes over the stat
+    info the walk already collected; on abort the O_EXCL manifest the caller
+    claimed is closed and unlinked. `removable` offers removing the empty files
+    as a remedy - not when the entries come from a list the manifest answers to,
+    which would then read them as missing.
     """
     lines: list[str] = []
     hint = ""
-    if groups := colliding_identity_groups([rel for rel, _ in entries]):
+    subject = None
+    if not entries:
+        lines.append("nothing to record")
+        subject = root
+        hint = "No file in scope: the directory is empty, or the exclude patterns leave nothing to seal."
+    elif groups := colliding_identity_groups([rel for rel, _ in entries]):
         for group in groups:
             lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
             lines.extend(f"    {rel}  ({rel.encode('utf-8')!r})" for rel in group)
@@ -257,7 +264,7 @@ def _reject_unsealable(entries: "list[tuple[str, int]]", fd: int, mhl_path: str,
         return
     os.close(fd)
     os.unlink(mhl_path)
-    raise SealError("\n".join(lines), hint=hint)
+    raise SealError("\n".join(lines), subject=subject, hint=hint)
 
 
 # -----------------------------------------------------------------------------
@@ -508,7 +515,7 @@ def seal_classic(
 
     # Refuse ambiguous names, then zero-byte files, before any hashing; on abort
     # this releases the O_EXCL manifest fd claimed above.
-    _reject_unsealable([(rel, st.st_size) for _, rel, st in entries], fd, mhl_path)
+    _reject_unsealable([(rel, st.st_size) for _, rel, st in entries], fd, mhl_path, root)
 
     # `null` records no digest, so a null seal reads no bytes - each record
     # just gets an empty <null> and the run timestamp.
@@ -582,7 +589,7 @@ def seal_classic_records(
     fd, mhl_path = _claim_manifest(output_dir, os.path.basename(root), op_start)
 
     records = sorted(records, key=lambda r: sort_key(r.path))
-    _reject_unsealable([(r.path, r.size or 0) for r in records], fd, mhl_path, removable=False)
+    _reject_unsealable([(r.path, r.size or 0) for r in records], fd, mhl_path, root, removable=False)
 
     # The manifest's paths are relative to its own directory, which may be an
     # ancestor of `root`.

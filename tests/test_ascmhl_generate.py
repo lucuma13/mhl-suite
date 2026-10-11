@@ -33,7 +33,7 @@ from mhl_suite.ascmhl_history import Generation, History
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
-from tests.helpers import asc_hash_record, make_asc_package, make_tree
+from tests.helpers import asc_hash_record, make_asc_package, make_tree, statuses
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):
@@ -161,7 +161,7 @@ class TestSealInitiate:
         result = generate(root)
 
         assert result.generate_code == 0
-        assert result.report.code == 20  # verify semantics: nothing was recorded to find
+        assert result.report.code == 21  # verify semantics: every file is unknown to the history it initiates
         assert set(generate_statuses(result).values()) == {Status.NEW}
         manifest = manifest_of(result, root)
         assert re.fullmatch(r"0001_card_\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", manifest.name)
@@ -198,14 +198,37 @@ class TestSealInitiate:
         assert "<directoryhash>" in text  # the empty directory still gets hashes
         assert ascmhl_history.verify_ascmhl(root).code == 0
 
-    def test_empty_scope_seals_to_a_manifest_without_hashes(self, tmp_path):
-        root = tmp_path / "empty"
-        root.mkdir()
-        result = generate(root, directory_hashes=True)
+    def test_a_generation_needs_something_to_record(self, tmp_path):
+        """
+        Spec HashListType: a manifest carries hashes or references. An empty
+        scope is refused before anything is written, even with an exclude
+        pattern to record. Directory hashes of a subdirectory and a nested
+        history's reference do count.
+        """
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        refused = (
+            GenerateOptions(),
+            GenerateOptions(ignore_patterns=("*.tmp",)),
+            GenerateOptions(directory_hashes=True),
+        )
+        for options in refused:
+            with pytest.raises(AscmhlGenerateError, match="nothing to record"):
+                generate_ascmhl(empty, options)
+            assert not (empty / "ascmhl").exists()
+
+        (empty / "sub").mkdir()
+        with pytest.raises(AscmhlGenerateError, match="nothing to record"):
+            generate_ascmhl(empty, GenerateOptions())
+        result = generate(empty, directory_hashes=True)
         assert result.generate_code == 0
-        text = manifest_of(result, root).read_text()
-        assert "<hashes>" not in text
-        assert "<roothash>" in text  # the (empty) root still has a pair
+        assert "<directoryhash>" in manifest_of(result, empty).read_text()
+
+        wrapper = tmp_path / "day"
+        make_tree(wrapper, {"A001/c1.mov": b"c1"})
+        generate(wrapper / "A001")
+        result = generate(wrapper)
+        assert "<hashlistreference>" in manifest_of(result, wrapper).read_text()
 
     def test_rejects_a_root_that_is_not_a_directory(self, tmp_path):
         with pytest.raises(AscmhlGenerateError, match="not found"):
@@ -329,6 +352,37 @@ class TestSealAppend:
         assert result.generate_code == 10
         assert generate_statuses(result)["b.txt"] == Status.MISSING
         assert "b.txt" not in manifest_of(result, root).read_text()
+
+    def test_a_data_set_with_nothing_left_writes_no_generation(self, tmp_path):
+        """
+        Recorded files all gone: the missing files are the verdict, and no empty
+        generation is appended for it. Excluding them is the one ignore update a
+        record-less generation may carry; from then on a routine generate is a
+        clean verdict with nothing to append.
+        """
+        root = tmp_path / "card"
+        make_tree(root, {"a.mov": b"a", "b.mov": b"b"})
+        generate(root)
+        (root / "a.mov").unlink()
+        (root / "b.mov").unlink()
+
+        result = generate(root)
+        assert (result.generate_code, result.report.code) == (10, 20)
+        assert set(generate_statuses(result).values()) == {Status.MISSING}
+        assert result.manifests_written == []
+        assert any("nothing to record, no generation written" in n for n in result.report.notices)
+        assert len(ascmhl_history.load_history(root).generations) == 1
+
+        result = generate(root, ignore_patterns=("/a.mov", "/b.mov"))
+        assert (result.generate_code, result.report.entries) == (0, [])
+        assert len(result.manifests_written) == 1
+        assert {"/a.mov", "/b.mov"} <= set(ascmhl_history.load_history(root).latest_ignore_patterns())
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
+        result = generate(root)
+        assert (result.generate_code, result.report.entries, result.manifests_written) == (0, [], [])
+        assert any("nothing to record, no generation written" in n for n in result.report.notices)
+        assert len(ascmhl_history.load_history(root).generations) == 2
 
     def test_verification_format_is_computed_alongside_requested_ones(self, tmp_path):
         # gen 1 in xxh64; a md5 generate must verify via xxh64 (the recorded
@@ -503,15 +557,103 @@ class TestNestedHistories:
 
         assert ascmhl_history.verify_ascmhl(base).code == 0
 
-    def test_nested_updates_receive_cli_ignore_patterns(self, tmp_path):
-        # Spec 5.3.2: data-set-wide updates (ignore patterns included)
-        # propagate into nested histories.
+    def test_ignore_patterns_propagate_into_nested_histories_in_their_scope(self, tmp_path):
+        """
+        Spec 5.3.2: data-set-wide updates (ignore patterns included) propagate
+        into nested histories - re-expressed for the child's scope, so the child
+        standing alone excludes exactly what the root excludes beneath it. This
+        is also the route for a deliberate deletion: the file's record stays in
+        the earlier generations, and from here on its path is out of scope at
+        every level.
+        """
+        base = tmp_path / "day"
+        make_tree(
+            base,
+            {
+                "A001/c1.mov": b"c1",
+                "A001/c2.mov": b"c2",
+                "A001/sub/d.mov": b"d",
+                "A001/loose.txt": b"a-loose",
+                "loose.txt": b"loose",
+            },
+        )
+        generate(base / "A001")
+        generate(base)
+        (base / "A001" / "c2.mov").unlink()  # deliberate deletion
+        (base / "loose.txt").unlink()
+
+        result = generate(
+            base, ignore_patterns=("*.tmp", "A001/c2.mov", "A0*/sub/*.mov", "/loose.txt", "B002/x", "!A001/keep.mov")
+        )
+
+        assert result.generate_code == 0
+        assert generate_statuses(result) == {"A001/c1.mov": Status.OK, "A001/loose.txt": Status.OK}
+        root_patterns = ascmhl_history.load_history(base).latest_ignore_patterns()
+        child_patterns = ascmhl_history.load_history(base / "A001").latest_ignore_patterns()
+        assert {"*.tmp", "/A0*/sub/*.mov", "/loose.txt", "/B002/x"} <= set(root_patterns)
+        assert not {"A0*/sub/*.mov", "B002/x", "A001/c2.mov", "/A001/c2.mov", "!A001/keep.mov"} & set(root_patterns)
+        assert "*.tmp" in child_patterns  # unanchored: the same words at any depth
+        assert {"/c2.mov", "/sub/*.mov", "!/keep.mov"} <= set(child_patterns)  # anchored: re-expressed for A001
+        assert not {"A001/c2.mov", "/A0*/sub/*.mov", "/loose.txt", "/B002/x"} & set(child_patterns)
+        assert ascmhl_history.verify_ascmhl(base).code == 0
+        child_report = ascmhl_history.verify_ascmhl(base / "A001")
+        assert child_report.code == 0
+        assert set(statuses(child_report)) == {"c1.mov", "loose.txt"}
+        assert generate(base).generate_code == 0  # and the next generate stays clean
+
+    def test_a_levels_earlier_patterns_stay_recorded_there(self, tmp_path):
         base = tmp_path / "day"
         make_tree(base, {"A001/c1.mov": b"c1", "loose.txt": b"l"})
         generate(base / "A001")
-        result = generate(base, ignore_patterns=("*.tmp",))
-        child_manifest = manifest_of(result, base / "A001")
-        assert "<pattern>*.tmp</pattern>" in child_manifest.read_text()
+        make_asc_package(
+            base,
+            [[asc_hash_record("loose.txt", xxhash.xxh64(b"l").hexdigest(), "original", size=1)]],
+            ignore_patterns=["A001/c2.mov", ".DS_Store", "ascmhl"],
+        )
+        # the hand-written root generation is not schema-valid, so the package check is skipped
+        result = generate_ascmhl(base, GenerateOptions(algorithms=("xxh64",)))
+
+        assert result.generate_code == 0
+        assert "A001/c2.mov" in ascmhl_history.load_history(base).latest_ignore_patterns()
+        assert "/c2.mov" in ascmhl_history.load_history(base / "A001").latest_ignore_patterns()
+
+    def test_nested_history_patterns_never_reach_the_parent(self, tmp_path):
+        base = tmp_path / "day"
+        make_tree(base, {"A001/c1.mov": b"c1", "A001/x.tmp": b"x", "root.tmp": b"r", "loose.txt": b"l"})
+        generate(base / "A001")
+        generate(base)
+        root_chain = (base / "ascmhl" / "ascmhl_chain.xml").read_bytes()
+
+        generate(base / "A001", ignore_patterns=("*.tmp",))
+
+        assert (base / "ascmhl" / "ascmhl_chain.xml").read_bytes() == root_chain
+        assert len(ascmhl_history.load_history(base).generations) == 1
+        result = generate(base)
+        assert generate_statuses(result) == {"A001/c1.mov": Status.OK, "root.tmp": Status.OK, "loose.txt": Status.OK}
+        assert "*.tmp" not in ascmhl_history.load_history(base).latest_ignore_patterns()
+        assert "*.tmp" in ascmhl_history.load_history(base / "A001").latest_ignore_patterns()
+
+    def test_ignored_nested_history_is_left_out_of_the_parent(self, tmp_path):
+        base = tmp_path / "day"
+        make_tree(base, {"A001/c1.mov": b"c1", "B002/c2.mov": b"c2", "loose.txt": b"l"})
+        generate(base / "A001")
+        generate(base / "B002")
+        generate(base)
+        b002_generations = len(ascmhl_history.load_history(base / "B002").generations)
+
+        result = generate(base, ignore_patterns=("/B002/",))
+
+        assert result.generate_code == 0
+        assert generate_statuses(result) == {"A001/c1.mov": Status.OK, "loose.txt": Status.OK}
+        assert ("B002", "ignored, nested history left as is") in result.report.skipped
+        assert len(ascmhl_history.load_history(base / "B002").generations) == b002_generations
+        assert {p.parent.parent for p in result.manifests_written} == {base, base / "A001"}
+        # The wholesale exclusion is the parent's own pattern.
+        assert "/B002/" in ascmhl_history.load_history(base).latest_ignore_patterns()
+        assert not any("B002" in p for p in ascmhl_history.load_history(base / "A001").latest_ignore_patterns())
+        assert "B002/ascmhl" not in manifest_of(result, base).read_text()
+        assert ascmhl_history.verify_ascmhl(base).code == 0
+        assert ascmhl_history.verify_ascmhl(base / "B002").code == 0
 
 
 class TestReferenceToolInterop:

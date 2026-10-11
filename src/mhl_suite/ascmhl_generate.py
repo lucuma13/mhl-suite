@@ -13,8 +13,11 @@ Nested histories are generated bottom-up in the same operation: every manifest
 written shares the operation's UTC start timestamp (spec 6.3), each child's new
 manifest is referenced from its parent (hashlistreference, spec 6.5.5), and a
 nested root's directory hashes are taken from the child's fresh roothash (spec
-6.5.2 Note 1). Updates never propagate upward from here - that rule belongs to
-the rename operation in mhl_suite.ascmhl_ops.
+6.5.2 Note 1). Ignore patterns propagate downward with their scope rebased, a
+new pattern that can only match inside one nested history is recorded in that
+closest history alone, and a nested history the parent ignores is left alone.
+Updates never propagate upward from here - that rule belongs to the rename
+operation in mhl_suite.ascmhl_ops.
 
 The writer half is shared with ascmhl_ops (rename and flatten write manifests
 too): ManifestOut describes one manifest's content as MediaRecords
@@ -62,12 +65,15 @@ from mhl_suite.ascmhl_history import (
     History,
     IgnoreMatcher,
     ResolvedFile,
+    anchored_within,
     ascmhl_exit_code,
     collect_recorded,
     load_history,
     merged_ignore_patterns,
     nested_histories,
+    normalize_ignore_pattern,
     parse_chain,
+    rebase_ignore_patterns,
     scope_path,
 )
 from mhl_suite.errors import MhlError
@@ -453,6 +459,10 @@ class _Level:
     children: "list[_Level]"
     unreadable: "list[tuple[str, str]]" = field(default_factory=list)  # (rel dir, os error)
     skipped: "list[tuple[str, str]]" = field(default_factory=list)  # (rel, reason): not a file, or vanished
+    # Whether a generation here would hold anything a manifest may carry - a
+    # hash or directory-hash record, a reference to a child's new generation,
+    # or, for an existing history only, an ignore pattern new to it.
+    records_something: bool = True
     records: "list[MediaRecord]" = field(default_factory=list)
     # Outcome, filled during assembly:
     roothash: "dict[str, tuple[str, str]] | None" = None
@@ -506,18 +516,18 @@ def _inherited_ignores(history: History) -> "list[str]":
     return [*DEFAULT_IGNORE_PATTERNS, *OS_JUNK_PATTERNS]
 
 
-def _level_view(history: History, merged_ignores: "list[str]") -> History:
+def _level_view(history: History, effective: "list[str]") -> History:
     """
     This level's records viewed in isolation (no children - nested histories
-    are their own levels) with the operation's merged ignore patterns staged
-    as a pending generation, so the loader's ignore matcher and record
-    collector apply exactly what this operation will record.
+    are their own levels) with the ignore patterns in force for this operation
+    staged as a pending generation, so the loader's ignore matcher and record
+    collector apply exactly what governs this run at this level.
     """
     pending = Generation(
         number=(history.generations[-1].number + 1 if history.generations else 1),
         file_path=history.root / ASCMHL_FOLDER / "pending",
         records=[],
-        ignore_patterns=merged_ignores,
+        ignore_patterns=effective,
     )
     return History(root=history.root, generations=[*history.generations, pending])
 
@@ -548,10 +558,18 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
     raise AscmhlGenerateError("\n".join(lines), hint="Rename the files so no two names are equivalent, and retry.")
 
 
-def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Level:
-    """Walk one level's scope (stopping at nested history roots) and collect its recorded set."""
-    merged = merged_ignore_patterns(_inherited_ignores(history), options.ignore_patterns)
-    view = _level_view(history, merged)
+def _scan_level(prefix: str, history: History, options: GenerateOptions, propagated: "Sequence[str]") -> _Level:
+    """
+    Walk one level's scope (stopping at nested history roots) and collect its
+    recorded set. `propagated` are the patterns this level receives from above:
+    the operation's own at the top, and at a nested level the parent's effective
+    list rebased into the child's scope - so a pattern naming a path inside the
+    child means that path in the child's manifest too, and one naming a path
+    outside it does not reach the child at all.
+    """
+    inherited = _inherited_ignores(history)
+    effective = merged_ignore_patterns(inherited, propagated)
+    view = _level_view(history, effective)
     matcher = IgnoreMatcher(view)
     recorded = collect_recorded(view, matcher)
     child_roots = {os.fspath(child.root): child for child in history.children}
@@ -615,20 +633,36 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions) -> _Lev
             extra = (known.original[0],)
         item.formats = list(dict.fromkeys([*options.algorithms, *extra]))
 
-    children = [
-        _scan_level(scope_path(prefix, child.root.relative_to(history.root).as_posix()), child, options)
-        for child in history.children
-    ]
+    children = []
+    child_rels = []
+    for child in history.children:
+        child_rel = child.root.relative_to(history.root).as_posix()
+        if matcher.match_file(child_rel + "/"):
+            skipped.append((child_rel, "ignored, nested history left as is"))
+            continue
+        child_rels.append(child_rel)
+        children.append(
+            _scan_level(scope_path(prefix, child_rel), child, options, rebase_ignore_patterns(effective, child_rel))
+        )
+    kept = [p for p in propagated if not any(anchored_within(p, rel) for rel in child_rels)]
+    recorded_patterns = merged_ignore_patterns(inherited, kept)
+    new_patterns = set(recorded_patterns) - set(merged_ignore_patterns(inherited))
     return _Level(
         prefix=prefix,
         history=history,
-        merged_ignores=merged,
+        merged_ignores=recorded_patterns,
         tree=tree,
         files=files,
         recorded=recorded,
         children=children,
         unreadable=unreadable,
         skipped=skipped,
+        records_something=bool(
+            files
+            or any(child.records_something for child in children)
+            or (options.directory_hashes and tree.subdirs)
+            or (history.generations and new_patterns)  # an ignore update, never a first generation
+        ),
     )
 
 
@@ -893,6 +927,9 @@ def _assemble_level(
             rel = child.manifest_path.relative_to(level.history.root).as_posix()
             references.append((rel, child.manifest_c4))
 
+    if not level.records_something:
+        result.report.notices.append(f"[NOTICE] {level.prefix or '.'}: nothing to record, no generation written")
+        return
     manifest = ManifestOut(
         creation_date=iso_timestamp(op_start),
         process="in-place",
@@ -942,9 +979,22 @@ def generate_ascmhl(
     history = _load_root_history(root)
     if not algorithms:
         algorithms = _recorded_algorithms(history) or (DEFAULT_ALGORITHM,)
-    options = GenerateOptions(algorithms, options.directory_hashes, tuple(options.ignore_patterns))
-    top = _scan_level("", history, options)
+    patterns = tuple(normalize_ignore_pattern(p) for p in options.ignore_patterns)
+    options = GenerateOptions(algorithms, options.directory_hashes, patterns)
+    top = _scan_level("", history, options, patterns)
     levels = _flatten_levels(top)
+    # An existing history is never refused for emptiness: the run reports its
+    # verdict and appends only when there is something to append.
+    if (
+        not history.generations
+        and not top.records_something
+        and not any(level.recorded or level.unreadable for level in levels)
+    ):
+        raise AscmhlGenerateError(
+            "nothing to record",
+            subject=root,
+            hint="No file in scope, no nested history, no directory to hash: nothing to initiate a history with.",
+        )
 
     result = GenerateResult(report=VerifyReport(), generate_code=ExitCode.OK, streamed=on_line is not None)
     skipped = [(scope_path(level.prefix, rel), reason) for level in levels for rel, reason in level.skipped]

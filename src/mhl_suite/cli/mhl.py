@@ -1364,7 +1364,7 @@ def _add_parsers(
         action="store_true",
         help="record directory hashes and compare them against the history's",
     )
-    _add_exclude_arguments(generate_asc_p)
+    _add_exclude_arguments(generate_asc_p, help_suffix=" relative to PATH, recorded in the history from here on")
     generate_asc_p.set_defaults(
         func=lambda a: generate_asc(
             a.path,

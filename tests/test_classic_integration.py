@@ -105,14 +105,22 @@ class TestStressAndEdgeCases:
         rc, _, _ = mhl(["verify", str(mhl_file)])
         assert rc == 0
 
-    def test_empty_directory(self, mhl, tmp_path):
-        """Sealing an empty directory should produce a manifest with no <hash>."""
-        rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
-        assert rc == 0
+    def test_empty_scope_is_refused(self, mhl, tmp_path):
+        """
+        A seal of nothing is not a seal: an empty directory, or one the exclude
+        patterns leave empty, is refused before anything is written - the same
+        rule as generate asc.
+        """
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
+        assert rc == 2
+        assert "nothing to record" in err
+        assert list(tmp_path.glob("*.mhl")) == []
 
-        mhl_file = next(tmp_path.glob("*.mhl"))
-        text = mhl_file.read_text()
-        assert "<hash>" not in text
+        (tmp_path / "scratch.tmp").write_bytes(b"x")
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5", "-e", "*.tmp"])
+        assert rc == 2
+        assert "nothing to record" in err
+        assert list(tmp_path.glob("*.mhl")) == []
 
     def test_single_huge_file(self, mhl, tmp_path):
         """A 50 MB file - exercises the chunked-read path."""

@@ -233,6 +233,30 @@ class TestVerifyPackage:
         report = verify.verify_ascmhl(package)
         assert report.code == 20
 
+    def test_nothing_verifiable_is_a_clean_pass(self, tmp_path):
+        """
+        20 says recorded files are gone, not that there were none: a history
+        with nothing to verify - another tool's empty manifest, or a history
+        whose every record is since ignored - passes, as an empty classic
+        <hashlist/> does; unknown files still warn.
+        """
+        assert verify.ascmhl_exit_code([]) == 0
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        make_asc_package(empty, [[]])  # the reference tool writes <hashes></hashes> for an empty scope
+        report = verify.verify_ascmhl(empty)
+        assert (report.code, report.entries) == (0, [])
+        (empty / "late.txt").write_bytes(b"x")
+        assert verify.verify_ascmhl(empty).code == 21
+
+        ignored = tmp_path / "ignored"
+        make_tree(ignored, {"a.tmp": b"a", "b.tmp": b"b"})
+        generate_ascmhl(ignored, GenerateOptions(algorithms=("xxh64",)))
+        generate_ascmhl(ignored, GenerateOptions(algorithms=("xxh64",), ignore_patterns=("*.tmp",)))
+        (ignored / "a.tmp").unlink()
+        report = verify.verify_ascmhl(ignored)
+        assert (report.code, report.entries) == (0, [])
+
     def test_missing_beats_mismatch(self, package):
         """
         Precedence 20 > 10 > 11 > 21: a missing file outranks a mismatch and an
@@ -536,6 +560,115 @@ class TestSpecConformance:
         assert report.code == 21
         assert statuses(report)["scratch.tmp"] == Status.NEW
         assert "sub/scratch.tmp" not in statuses(report)
+
+
+class TestRebaseIgnorePatterns:
+    """
+    rebase_ignore_patterns re-expresses an outer history's patterns for a nested
+    history.
+    """
+
+    @pytest.mark.parametrize(
+        ("pattern", "prefix", "expected"),
+        [
+            # Unanchored: any depth, so the same words mean the same inside.
+            ("*.tmp", "A001", ["*.tmp"]),
+            ("ascmhl/", "A001", ["ascmhl/"]),
+            ("Icon[\r]", "A001/Clips", ["Icon[\r]"]),
+            # Anchored under the prefix: the prefix is consumed, the rest re-anchored.
+            ("A001/clip2.mov", "A001", ["/clip2.mov"]),
+            ("/A001/clip2.mov", "A001", ["/clip2.mov"]),
+            ("A001/Clips/*.tmp", "A001", ["/Clips/*.tmp"]),
+            ("A001/Clips/*.tmp", "A001/Clips", ["/*.tmp"]),
+            ("A001/proxies/", "A001", ["/proxies/"]),
+            ("A*/clip2.mov", "A001", ["/clip2.mov"]),
+            ("[AB]001/clip2.mov", "B001", ["/clip2.mov"]),
+            ("!A001/keep.mov", "A001", ["!/keep.mov"]),
+            # Anchored elsewhere: meaningless inside, and copied verbatim it would
+            # have ignored A001/loose.txt.
+            ("/loose.txt", "A001", []),
+            ("B002/x", "A001", []),
+            ("A001/x", "B002", []),
+            ("a001/x", "A001", []),  # case-sensitive, like the matcher
+            # ** branches over zero or more prefix components.
+            ("**/scratch", "A001", ["/**/scratch"]),
+            ("A001/**/x", "A001", ["/**/x"]),
+            ("**/B/x", "A/B", ["/x", "/**/B/x"]),
+            ("A001/**", "A001", ["/**"]),
+            # The prefix itself or an ancestor: the whole nested history is out of
+            # scope, which is not a per-path pattern inside it.
+            ("/A001/", "A001", []),
+            ("/A001", "A001", []),
+            ("/Day1/", "Day1/A001", []),
+            ("Day1/A001", "Day1/A001/Clips", []),
+            ("!/A001/", "A001", []),
+            # A trailing slash alone does not anchor: a name at any depth, inside too.
+            ("A001/", "A001", ["A001/"]),
+            ("A001", "A001", ["A001"]),
+        ],
+    )
+    def test_pattern_is_re_expressed_for_the_nested_scope(self, pattern, prefix, expected):
+        assert verify.rebase_ignore_patterns([pattern], prefix) == expected
+
+    def test_list_keeps_order_and_collapses_duplicates(self):
+        patterns = ["*.tmp", "A001/a.mov", "!A001/keep.mov", "/A001/a.mov", "/top.txt", ".DS_Store"]
+        assert verify.rebase_ignore_patterns(patterns, "A001") == ["*.tmp", "/a.mov", "!/keep.mov", ".DS_Store"]
+        assert verify.rebase_ignore_patterns(patterns, "") == patterns
+
+    def test_rebasing_composes_across_nesting_levels(self):
+        # Propagating root -> A -> A/B step by step equals one rebase by A/B,
+        # which is how generate hands a level's list down one child at a time.
+        patterns = ["A/B/x.mov", "A/**/y", "A/B/", "*.tmp", "/z"]
+        stepwise = verify.rebase_ignore_patterns(verify.rebase_ignore_patterns(patterns, "A"), "B")
+        assert stepwise == verify.rebase_ignore_patterns(patterns, "A/B") == ["/x.mov", "/**/y", "*.tmp"]
+
+    @pytest.mark.parametrize(
+        ("pattern", "prefix", "expected"),
+        [
+            # Every match lies inside the nested history: recorded there alone.
+            ("A001/c2.mov", "A001", True),
+            ("/A001/c2.mov", "A001", True),
+            ("A001/sub/*.mov", "A001", True),
+            ("A001/proxies/", "A001", True),
+            ("!A001/keep.mov", "A001", True),
+            ("Day1/A001/x", "Day1/A001", True),
+            # May match outside it: stays at the outer level too.
+            ("*.tmp", "A001", False),
+            ("A001", "A001", False),
+            ("A001/", "A001", False),
+            ("A0*/c2.mov", "A001", False),
+            ("[AB]001/c2.mov", "A001", False),
+            ("**/A001/c2.mov", "A001", False),
+            ("/loose.txt", "A001", False),
+            ("B002/x", "A001", False),
+            # Names the nested root itself or an ancestor: the outer level's wholesale exclusion.
+            ("/A001", "A001", False),
+            ("/A001/", "A001", False),
+            ("/Day1/", "Day1/A001", False),
+        ],
+    )
+    def test_anchored_within_tells_a_nested_historys_own_patterns(self, pattern, prefix, expected):
+        assert verify.anchored_within(pattern, prefix) is expected
+
+    @pytest.mark.parametrize(
+        ("pattern", "expected"),
+        [
+            ("A001/c2.mov", "/A001/c2.mov"),
+            ("A0*/sub/*.mov", "/A0*/sub/*.mov"),
+            ("A001/proxies/", "/A001/proxies/"),
+            ("!A001/keep.mov", "!/A001/keep.mov"),
+            ("**/scratch", "/**/scratch"),
+            # As written: already explicit, or unanchored (any depth).
+            ("/notes.txt", "/notes.txt"),
+            ("!/A001/", "!/A001/"),
+            ("*.tmp", "*.tmp"),
+            ("clip2.mov", "clip2.mov"),
+            ("proxies/", "proxies/"),
+            ("Icon[\r]", "Icon[\r]"),
+        ],
+    )
+    def test_normalize_spells_out_the_anchoring(self, pattern, expected):
+        assert verify.normalize_ignore_pattern(pattern) == expected
 
 
 class TestSchemaCheck:
