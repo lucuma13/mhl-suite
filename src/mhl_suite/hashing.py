@@ -15,13 +15,14 @@ Cross-module callers reach these functions through the module object (e.g.
 `calibrate_hash_bandwidth` still intercepts the call.
 """
 
+import bisect
 import math
 import os
 import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
@@ -143,11 +144,21 @@ def get_hashes(
     hashers: list[Hasher] = [factory() for factory in factories]
     depth = _current_read_ahead() if read_ahead is None else max(1, read_ahead)
     with open(filepath, "rb") as f:
-        if os.fstat(f.fileno()).st_size <= HASH_CHUNK_SIZE:
-            _hash_inline(f, hashers, on_progress)
-        else:
-            _hash_through_reader(f, hashers, on_progress, depth)
+        _hash_fileobj(f, hashers, on_progress, depth)
     return [hasher.hexdigest() for hasher in hashers]
+
+
+def _hash_fileobj(
+    f: "io.BufferedReader", hashers: "list[Hasher]", on_progress: "Callable[[int], None] | None", depth: int
+) -> None:
+    """
+    The read path proper, on an open file: a file of at most one chunk is read
+    inline, a bigger one through the reader ring.
+    """
+    if os.fstat(f.fileno()).st_size <= HASH_CHUNK_SIZE:
+        _hash_inline(f, hashers, on_progress)
+    else:
+        _hash_through_reader(f, hashers, on_progress, depth)
 
 
 def _hash_inline(f: "io.BufferedReader", hashers: "list[Hasher]", on_progress: "Callable[[int], None] | None") -> None:
@@ -256,25 +267,23 @@ def _hash_through_reader(
 #
 # We measure three things, and none of the measured work is thrown away:
 #   1. hash_bw        - pure in-RAM hash speed (no disk, ~50 ms).
-#   2. read_aggregate - a timed concurrent read across a few streams over
-#      DISTINCT cache-cold regions: tail files big enough to feed a stream when
-#      the job has enough of them, evenly spaced offsets inside the biggest tail
-#      file when it doesn't (two distant offsets seek exactly like two files, so
-#      the seek-collapse signal survives a job of 2-3 huge files). Cold regions
-#      stop a warm page cache from faking scaling; the probe reads buffered, so
-#      the bytes it pulls stay in the page cache and are served back for free
-#      when those files are hashed for real. Wall-time-capped: a seek-bound disk
-#      is fully characterised in ~2 s and must not be thrashed for half a minute
-#      just to learn "don't do that".
-#   3. seq_bw         - NOT modelled but measured on real work: hashing starts
+#   2. seq_bw         - NOT modelled but measured on real work: hashing starts
 #      sequentially (a warm-up worker runs the first job(s) exactly as a
-#      sequential pass would) and the first couple of seconds of per-chunk
-#      progress ARE the sequential baseline. Every warm-up byte is a finished
-#      digest byte, and the measurement bakes in whatever read-ahead overlap the
-#      volume really gives a single thread - a probe-based model (we tried the
-#      harmonic mean of read and hash) misjudges exactly the storage this exists
-#      for: SMB read-ahead flatters short single-stream reads by ~40%, which
-#      made the NAS decision a coin flip.
+#      sequential pass would) and the first seconds of per-chunk progress ARE
+#      the sequential baseline - judged by the watch (see _RateWatch), so an
+#      idle disk spinning up doesn't get baked in. Every warm-up byte is a
+#      finished digest byte, and the measurement bakes in whatever read-ahead
+#      overlap the volume really gives a single thread.
+#   3. read_aggregate - a timed concurrent read across a few streams, taken once
+#      the warm-up window has closed and while its last job is still hashing:
+#      that job IS one of the streams (its bytes count, one stream fewer is
+#      started, and a lane is held back to take its place should it end
+#      mid-probe), so the volume sees exactly a parallel window's N streams. The
+#      others read through the production read path (get_hashes' reader ring, no
+#      hasher), each walking its own lane of adjacent files from the MIDDLE of
+#      the remaining job. The rate is the watch's estimate (see _RateWatch) -
+#      the mean over the trailing half of the probe, past a fresh stream's ramp
+#      - and it is wall-time-capped.
 #
 # The decision, in order:
 #   * read_aggregate < 0.9 * seq_bw           → concurrent reads collapse below
@@ -293,8 +302,9 @@ def _hash_through_reader(
 #     the probed stream count - on concurrency-tolerant storage idle-ish extra
 #     workers cost ~nothing, undershooting costs the win).
 #
-# Because the warm-up job keeps running while the pool starts, a 100 GB first
-# file still overlaps with the rest.
+# Because the warm-up job keeps running while the probe and then the pool
+# start, a 100 GB first file still overlaps with the rest; and a job the
+# warm-up gets through inside its window is never probed at all.
 #
 # A warm page cache can still fake the aggregate probe (cold regions make that
 # rare); the false-positive is harmless on real solid-state storage and
@@ -304,31 +314,40 @@ def _hash_through_reader(
 
 # Below this total size, parallelism saves too little wall-time to bother probing.
 _AUTO_MIN_BYTES = 2 * 1024 * 1024 * 1024
-# A disk probe reads at least this many bytes AND runs at least this long (a
-# stable sample whether the volume does 70 MB/s or 7 GB/s; the 1 s floor also
-# outlasts the multi-second-scale TCP/SMB ramp a NAS shows on fresh streams) but
-# never longer than the cap - a slow volume is fully characterised in 2 s, and
-# stretching a probe on a seek-bound disk only thrashes the head.
+# Measurement windows, shared by the probe and the warm-up (see _RateWatch): a
+# window closes once it spans at least this long AND this many bytes, two
+# adjacent windows agreeing within the tolerance are a plateau, and this many in
+# a row mean the rate has settled.
+_AUTO_WINDOW_SECONDS = 0.15
+_AUTO_WINDOW_BYTES = 32 * HASH_CHUNK_SIZE
+_AUTO_STABLE_TOLERANCE = 0.10
+_AUTO_SETTLED_WINDOWS = 3
+# A feed that delivers in bursts can't be judged by short windows at all (e.g.
+# an SMB client). A gap between deliveries longer than this many chunks' worth
+# at the running mean rate is a stall; this many stalls mark the feed as bursty.
+_AUTO_STALL_CHUNKS = 8
+_AUTO_STALL_PERIODS = 2
+_AUTO_BURSTY_STALLS = 4
+# The aggregate probe stops as soon as a smooth feed has settled and otherwise
+# at this cap, which a bursty feed always runs to. Every lane holds at least
+# _AUTO_PROBE_LANE_BYTES so no stream runs dry before the measurement has
+# settled.
+_AUTO_PROBE_LANE_BYTES = 128 * 1024 * 1024
+_AUTO_PROBE_MAX_SECONDS = 6.0
+# Floors of the single-stream fallback probe: read at least this many bytes AND
+# this long, the byte floor for a meaningful sample on a slow disk, the time
+# floor to get a fast one past its ramp.
 _AUTO_PROBE_MIN_BYTES = 128 * 1024 * 1024
 _AUTO_PROBE_SECONDS = 1.0
-_AUTO_PROBE_MAX_SECONDS = 2.0
-# The wall floor's only job is outlasting ramp, so the multi-stream probe may
-# return at the byte floor once the aggregate is demonstrably NOT ramping: it
-# samples consecutive sub-windows of this length, and two adjacent windows
-# agreeing within the tolerance end the probe early (a quiet SSD is
-# characterised in ~0.3-0.5 s instead of padding to the 1 s floor). Any ramp
-# signature or noise fails the agreement and falls through to the floors/cap
-# unchanged, so NAS ramp behaviour is untouched.
-_AUTO_PROBE_WINDOW_SECONDS = 0.15
-_AUTO_PROBE_STABLE_TOLERANCE = 0.10
-# Concurrent streams the aggregate-bandwidth probe issues (and the worker floor
-# when parallelising).
+# Concurrent streams the aggregate-bandwidth probe measures - the warm-up's
+# still-running job among them - and the worker floor when parallelising.
 _AUTO_PROBE_STREAMS = 4
-# The sequential warm-up measures real hashing at least this long AND at least
-# _AUTO_PROBE_MIN_BYTES deep before the rate is trusted as the baseline. Warm-up
-# is real work (its bytes are finished digests), so a longer floor costs only
-# decision latency, not wasted reads.
+# The sequential warm-up measures real hashing at least this long AND this deep,
+# then closes as soon as its rate has settled, and by _AUTO_WARMUP_MAX_SECONDS
+# regardless.
+_AUTO_WARMUP_MIN_BYTES = 128 * 1024 * 1024
 _AUTO_WARMUP_SECONDS = 2.0
+_AUTO_WARMUP_MAX_SECONDS = 6.0
 # The aggregate under concurrent reads sitting below the measured sequential
 # rate by more than this means the volume is seek-bound (a spinning disk):
 # genuine collapse is drastic (2-4x), so 0.9 keeps probe noise from ever reading
@@ -418,14 +437,16 @@ def chain_progress(first: "Callable[[int], None] | None", second: "Callable[[int
     return both
 
 
-def _warmup_seq_bw(nbytes: int, elapsed: float) -> float:
+def _warmup_seq_bw(watch: "_RateWatch", nbytes: int, elapsed: float) -> float:
     """
-    Sequential throughput (bytes/sec) measured over the warm-up window.
+    Sequential throughput (bytes/sec) measured over the warm-up window: the
+    watch's estimate (the mean over the trailing half of the window, else
+    plain nbytes/elapsed when the window was too short for one).
 
     Trivial on purpose: it is the seam tests mock to force a baseline, the way
     _probe_read_bw_multi is mocked to force an aggregate.
     """
-    return nbytes / elapsed if elapsed > 0 else float("inf")
+    return watch.estimate(nbytes, elapsed)
 
 
 def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) -> "list[_T]":
@@ -514,164 +535,302 @@ def _probe_read_bw(paths: list[str]) -> float:
     return read / elapsed if elapsed > 0 else float("inf")
 
 
-def _probe_slots(paths: list[str], sizes: list[int], stream_count: int) -> "list[tuple[str, int]]":
+def _probe_lanes(paths: list[str], sizes: list[int], stream_count: int) -> "list[tuple[tuple[str, ...], int]]":
     """
-    Choose `stream_count` (path, byte-offset) starting points for the
-    multi-stream probe.
+    Choose `stream_count` lanes for the multi-stream probe over `paths` - the
+    files the warm-up has not taken - each the files one stream reads in order
+    (the first from the lane's byte offset).
 
-    Prefers DISTINCT tail files - the single-stream probe reads from the head of
-    the list, so the tail is cache-cold and a warm page cache can't serve a
-    second reader and fake scaling. When the job has fewer files than streams (a
-    handful of huge OCF files is common), the spare streams slice the same tail
-    file at evenly spaced offsets: distinct regions are just as cache-cold, and
-    on a spinning disk two distant offsets seek exactly like two files, so the
-    seek-collapse signal the probe exists to catch still fires.
+    Lane k is every N-th file from the MIDDLE onwards, so the N streams always
+    read N ADJACENT files at once - exactly the access pattern of a parallel
+    window, whose workers take consecutive jobs - and every stream owns about
+    1/N of the job and never runs dry. Only files of at least
+    _AUTO_PROBE_LANE_BYTES take part when the job has enough of them, so a card
+    of clips with sidecars probes the clips; a job of small files probes them
+    all, hundreds per lane.
 
-    Only files that can feed a stream its share of the byte floor are
-    candidates (all files when none can).
+    The middle, because the probe needs cache-cold regions and the job's own
+    history says where they are: the warm-up has just read the files before
+    these, and the tail is what a previous pass over the same files read last
+    and left in RAM.
+
+    A job of fewer files than streams slices the files it has at evenly spaced
+    offsets instead: distinct regions are just as cold, and on a spinning disk
+    two distant offsets seek exactly like two files, so the seek-collapse signal
+    the probe exists to catch still fires.
     """
-    cand = list(zip(paths, sizes, strict=True))
-    share = _AUTO_PROBE_MIN_BYTES // stream_count
-    cand = [c for c in cand if c[1] >= share] or cand
-    if len(cand) > 1:
-        cand = cand[1:]  # the head file is single-stream-probe territory (warm cache)
-    cand = cand[-stream_count:]
-    slots: list[tuple[str, int]] = []
-    base, extra = divmod(stream_count, len(cand))
-    for i, (path, size) in enumerate(cand):
-        per_file = base + (1 if i < extra else 0)
-        slots.extend((path, size * j // per_file) for j in range(per_file))
-    return slots
+    n = len(paths)
+    order = [*range(n // 2, n), *range(n // 2)]
+    big = [i for i in order if sizes[i] >= _AUTO_PROBE_LANE_BYTES]
+    pick = big if len(big) >= stream_count else order
+    lanes = [(tuple(paths[i] for i in pick[k::stream_count]), 0) for k in range(min(stream_count, len(pick)))]
+    if lanes and len(lanes) < stream_count:
+        # Few files: the spare streams slice each lane's first file at evenly spaced offsets.
+        size_of = dict(zip(paths, sizes, strict=True))
+        base, extra = divmod(stream_count, len(lanes))
+        sliced: list[tuple[tuple[str, ...], int]] = []
+        for k, (files, _offset) in enumerate(lanes):
+            per_file = base + (1 if k < extra else 0)
+            sliced.extend((files[:1], size_of[files[0]] * j // per_file) for j in range(per_file))
+        lanes = sliced
+    return lanes
 
 
-class _StabilityWatch:
+class _RateWatch:
     """
-    Decides, from a series of (now, total bytes read) samples, whether an
-    aggregate has stopped ramping.
+    Throughput estimator over a (now, total bytes) feed sampled every `period`
+    seconds.
 
-    Samples are folded into consecutive sub-windows of
-    _AUTO_PROBE_WINDOW_SECONDS (anything arriving sooner is ignored - a shorter
-    window measures scheduling noise, not throughput). Two adjacent windows
-    whose rates agree within _AUTO_PROBE_STABLE_TOLERANCE mean the streams have
-    plateaued and the sample is already representative. A ramp (each window
-    faster than the last) or a noisy aggregate never agrees.
+    `estimate` is the mean over the trailing half of the measurement: past the
+    start-up transient and averaged over bursts.
+
+    The rest of the watch decides when the caller may STOP measuring. Samples
+    fold into windows that close once they span _AUTO_WINDOW_SECONDS AND
+    _AUTO_WINDOW_BYTES; _AUTO_SETTLED_WINDOWS adjacent windows agreeing within
+    _AUTO_STABLE_TOLERANCE and a smooth feed has `settled` - a ramp or a noisy
+    feed never agrees. Delivery stalls (see _AUTO_STALL_CHUNKS) mark a `bursty`
+    feed which never settles - and the caller's cap ends it.
     """
 
-    def __init__(self) -> None:
-        self._prev_rate = 0.0
+    __slots__ = (
+        "_first_bytes",
+        "_last_bytes",
+        "_last_delivery",
+        "_last_rate",
+        "_period",
+        "_run",
+        "_samples",
+        "_start",
+        "_win_bytes",
+        "_win_t",
+        "stalls",
+    )
+
+    def __init__(self, period: float) -> None:
+        self._period = period
+        self._start: float | None = None
+        self._first_bytes = 0
+        self._samples: list[tuple[float, int]] = []
+        self._last_bytes = 0
+        self._last_delivery = 0.0
+        self.stalls = 0
         self._win_t = 0.0
         self._win_bytes = 0
+        self._last_rate = 0.0  # the last closed window's rate
+        self._run = 0  # consecutive agreeing windows, the latest included
 
-    def stable(self, now: float, nbytes: int) -> bool:
-        if not self._win_t:
+    def sample(self, now: float, nbytes: int) -> None:
+        if self._start is None:
+            self._start, self._first_bytes = now, nbytes
+            self._last_bytes, self._last_delivery = nbytes, now
             self._win_t, self._win_bytes = now, nbytes
-            return False
-        if now - self._win_t < _AUTO_PROBE_WINDOW_SECONDS:
-            return False
-        rate = (nbytes - self._win_bytes) / (now - self._win_t)
-        agreed = bool(self._prev_rate) and abs(rate - self._prev_rate) <= _AUTO_PROBE_STABLE_TOLERANCE * max(
-            rate, self._prev_rate
-        )
-        self._prev_rate = rate
+            self._samples.append((now, nbytes))
+            return
+        self._samples.append((now, nbytes))
+        if nbytes > self._last_bytes and now > self._start:
+            mean = (nbytes - self._first_bytes) / (now - self._start)
+            if now - self._last_delivery > max(
+                _AUTO_STALL_PERIODS * self._period, _AUTO_STALL_CHUNKS * HASH_CHUNK_SIZE / mean
+            ):
+                self.stalls += 1
+            self._last_delivery = now
+        self._last_bytes = nbytes
+        secs, got = now - self._win_t, nbytes - self._win_bytes
+        if secs < _AUTO_WINDOW_SECONDS or got < _AUTO_WINDOW_BYTES:
+            return
+        rate = got / secs
+        last = self._last_rate
+        self._run = self._run + 1 if last and abs(rate - last) <= _AUTO_STABLE_TOLERANCE * max(rate, last) else 1
+        self._last_rate = rate
         self._win_t, self._win_bytes = now, nbytes
-        return agreed
+
+    @property
+    def bursty(self) -> bool:
+        return self.stalls >= _AUTO_BURSTY_STALLS
+
+    @property
+    def settled(self) -> bool:
+        return not self.bursty and self._run >= _AUTO_SETTLED_WINDOWS
+
+    def estimate(self, nbytes: int, elapsed: float) -> float:
+        if self._start is not None:
+            half = self._start + elapsed / 2
+            i = bisect.bisect_left(self._samples, (half, -1))
+            if i < len(self._samples) - 1:
+                t_half, bytes_half = self._samples[i]
+                t_end, bytes_end = self._samples[-1]
+                if t_end > t_half and bytes_end > bytes_half:
+                    return (bytes_end - bytes_half) / (t_end - t_half)
+        return nbytes / elapsed if elapsed > 0 else float("inf")
 
 
-def _probe_read_bw_multi(slots: "list[tuple[str, int]]", stream_count: int) -> float:
+def _probe_read_bw_multi(
+    lanes: "list[tuple[tuple[str, ...], int]]",
+    stream_count: int,
+    companion: "tuple[_Progress, _Warmup] | None" = None,
+) -> float:
     """
-    Aggregate read bandwidth (bytes/sec) reading `stream_count` slots - (path,
-    offset) starting points over distinct cache-cold regions, from _probe_slots
-    - concurrently.
+    Aggregate read bandwidth (bytes/sec) of `stream_count` concurrent streams,
+    one per lane from _probe_lanes (files over a cache-cold region).
 
     Reveals whether the volume rewards concurrent reads (SSD / RAID /
     multi-stream NAS: aggregate >= single-stream) or is punished by them
-    (seek-bound spinning disk: aggregate < single-stream). Every stream applies
-    the same floors as the single-stream probe (its share of
-    _AUTO_PROBE_MIN_BYTES, _AUTO_PROBE_SECONDS) and all of them stop at a shared
-    _AUTO_PROBE_MAX_SECONDS deadline - the deadline matters most on exactly the
-    volume this probe protects, a seek-bound disk, where the aggregate collapses
-    and a byte budget alone would thrash the head for tens of seconds. Past the
-    byte floor, a demonstrably stable aggregate (see the stability watch below)
-    ends the probe before the wall floor, so a fast non-ramping volume pays
-    almost no decision overhead. Not hashed - the bytes are re-read when the
-    files are hashed for real, a negligible cost against a multi-GB seal.
+    (seek-bound spinning disk: aggregate < single-stream). Each stream reads
+    exactly as a parallel worker would - get_hashes' read path, reader thread
+    and ring at the worker depth, just no hasher - so the probe measures the
+    access pattern it is predicting. With a `companion` (the controller's
+    progress counter and warm-up handle) the warm-up's still-running job is one
+    of the streams: its bytes count and one lane is held back, started only if
+    that job ends mid-probe, so the volume sees N streams throughout. The
+    streams read until the watch (see _RateWatch) reports a settled smooth feed
+    and otherwise stop at the _AUTO_PROBE_MAX_SECONDS deadline. The rate
+    reported is the watch's estimate. Not hashed - the bytes stay in the page
+    cache and are served back when the files are hashed for real.
     """
-    n = min(stream_count, len(slots))
+    n = min(stream_count, len(lanes))
     if n <= 1:
-        return _probe_read_bw([path for path, _offset in slots])
-    per_stream = max(HASH_CHUNK_SIZE, _AUTO_PROBE_MIN_BYTES // n)
-    progress = _Progress()
-    stop = threading.Event()
+        return _probe_read_bw([path for files, _offset in lanes for path in files])
+    own = _Progress()  # the streams' byte counter, and their stop signal
+    depth = _worker_read_ahead(stream_count)
+
+    def _one(lane: "tuple[tuple[str, ...], int]") -> None:
+        files, offset = lane
+        try:
+            for path in files:
+                try:
+                    with open(path, "rb") as f:
+                        if offset:
+                            f.seek(offset)
+                            offset = 0  # only the lane's first file starts part-way in
+                        _hash_fileobj(f, [], own.add, depth)
+                except OSError:
+                    continue  # unreadable file is the real hash pass's problem; whatever it did read still counts
+        except _Cancelled:
+            return  # the probe has its measurement
+
+    shared, running = companion if companion is not None else (None, None)
+    mark = shared.bytes if shared is not None else 0
+    held = 1 if running is not None and not running.done() else 0  # the lane kept for the job's place
+
+    def total() -> int:
+        return own.bytes + (shared.bytes - mark if shared is not None else 0)
+
+    period = 0.01
+    watch = _RateWatch(period)
     start = time.perf_counter()
     deadline = start + _AUTO_PROBE_MAX_SECONDS
-
-    def _one(slot: "tuple[str, int]") -> None:
-        path, offset = slot
-        buf = bytearray(HASH_CHUNK_SIZE)
-        got = 0
-        try:
-            with open(path, "rb") as f:
-                if offset:
-                    f.seek(offset)
-                while m := f.readinto(buf):
-                    got += m
-                    progress.add(m)
-                    now = time.perf_counter()
-                    if stop.is_set() or now >= deadline or (got >= per_stream and now - start >= _AUTO_PROBE_SECONDS):
-                        break
-        except OSError:
-            pass  # unreadable file is the real hash pass's problem; whatever it did read still counts
-
     with ThreadPoolExecutor(max_workers=n) as ex:
-        futs = [ex.submit(_one, slot) for slot in slots[:n]]
-        # Stability watch: the wall floor exists only to outlast a NAS's
-        # multi-second TCP/SMB ramp on fresh streams. Once the byte floor is
-        # met, feed the aggregate to the watch; the moment it reports a
-        # plateau the sample is already representative → signal the streams to
-        # stop. A ramping or noisy aggregate never reports one and reads on to
-        # the floors/deadline exactly as before.
-        watch = _StabilityWatch()
+        futs = [ex.submit(_one, lane) for lane in lanes[: n - held]]
         try:
             while not all(fut.done() for fut in futs):
-                time.sleep(0.01)
+                time.sleep(period)
                 now = time.perf_counter()
-                nbytes = progress.bytes
-                if now >= deadline or nbytes < _AUTO_PROBE_MIN_BYTES:
-                    continue  # streams enforce the deadline themselves
-                if watch.stable(now, nbytes):
+                watch.sample(now, total())
+                if now >= deadline or watch.settled:
                     break
+                if held and running is not None and running.done():
+                    held = 0
+                    futs.append(ex.submit(_one, lanes[n - 1]))
         finally:
-            stop.set()  # plateau, streams done or Ctrl+C: the join below is prompt either way
+            own.cancel()  # settled, deadline, streams done or Ctrl+C: the join below is prompt either way
     # Leaving the with-block joins the streams; each exits within one chunk of
-    # the stop signal, and those bytes are counted, so the rate stays honest.
-    elapsed = time.perf_counter() - start
-    return progress.bytes / elapsed if elapsed > 0 else float("inf")
+    # the stop signal, and those bytes are counted, so the fallback rate stays
+    # honest.
+    return watch.estimate(total(), time.perf_counter() - start)
 
 
-def _warmup(jobs: "list[HashJob[_T]]", warm_ex: ThreadPoolExecutor, progress: _Progress) -> "tuple[list, int, float]":
+class _Warmup:
     """
-    Run the sequential warm-up: real hashing, one job at a time on `warm_ex`'s
-    single worker, until the measurement window closes (byte AND time floors
-    met) or every job has finished first.
+    The sequential warm-up's handle: the jobs it took (`taken`, in input order),
+    their results as they complete, and the runner's future.
 
-    Returns (futures, jobs submitted, measured sequential bytes/sec). The last
-    future may still be running - the caller overlaps it with the parallel pool
-    rather than waiting, so a huge first file never serialises the rest.
+    One runner on the warm-up thread hashes job after job with no gap and stops
+    before the next job once the window is closed, so `taken` is exact and the
+    controller can start the probe and the parallel pool on the rest while the
+    runner's last job is still hashing.
     """
-    futs: list = []
-    submitted = 0
+
+    __slots__ = ("_cond", "_finished", "_fut", "_results", "closed", "taken")
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._results: list = []
+        self._fut: Future | None = None
+        self._finished = False
+        self.closed = False
+        self.taken = 0
+
+    def run(self, jobs: "list[HashJob[_T]]", progress: _Progress, deadline: float) -> None:
+        try:
+            while True:
+                with self._cond:
+                    if self.closed or self.taken == len(jobs) or time.perf_counter() >= deadline:
+                        return
+                    i = self.taken
+                    self.taken += 1
+                result = jobs[i](progress.add)
+                with self._cond:
+                    self._results.append(result)
+                    self._cond.notify_all()
+        finally:
+            # Flagged under the condition: the future turns done only after this
+            # returns, and a raising job must not leave a drainer waiting.
+            with self._cond:
+                self._finished = True
+                self._cond.notify_all()
+
+    def close(self) -> int:
+        """Stop the runner before its next job; return how many jobs it took."""
+        with self._cond:
+            self.closed = True
+            return self.taken
+
+    def done(self) -> bool:
+        with self._cond:
+            return self._finished
+
+    def results(self) -> "Iterator":
+        """Yield the taken jobs' results in order, waiting for the runner as needed."""
+        for k in range(self.taken):
+            with self._cond:
+                self._cond.wait_for(lambda k=k: len(self._results) > k or self._finished)
+                if len(self._results) <= k:
+                    if self._fut is not None:
+                        self._fut.result()  # the runner raised: re-raise it here
+                    raise RuntimeError("warm-up runner stopped short of a job it took")
+                result = self._results[k]
+            yield result  # outside the lock: the consumer may take its time, the runner needs it
+
+
+def _warmup(jobs: "list[HashJob[_T]]", warm_ex: ThreadPoolExecutor, progress: _Progress) -> "tuple[_Warmup, float]":
+    """
+    Run the sequential warm-up: real hashing, job after job on `warm_ex`'s
+    single worker, until the measurement window closes - byte and time floors
+    met and the rate settled (see _RateWatch), or the cap reached - or every
+    job finished first.
+
+    Returns (the warm-up handle, measured sequential bytes/sec). The runner's
+    last job may still be running - the caller overlaps it with the probe and
+    then the parallel pool rather than waiting, so a huge first file never
+    serialises the rest.
+    """
+    warm = _Warmup()
+    period = 0.02
+    watch = _RateWatch(period)
     start = time.perf_counter()
-    while True:
-        if not futs or futs[-1].done():
-            if submitted == len(jobs):
-                break  # every job finished within the warm-up window: nothing left to parallelise
-            futs.append(warm_ex.submit(jobs[submitted], progress.add))
-            submitted += 1
-        else:
-            time.sleep(0.02)
-        if progress.bytes >= _AUTO_PROBE_MIN_BYTES and time.perf_counter() - start >= _AUTO_WARMUP_SECONDS:
+    warm._fut = warm_ex.submit(warm.run, jobs, progress, start + _AUTO_WARMUP_MAX_SECONDS)
+    while not warm.done():
+        time.sleep(period)
+        now = time.perf_counter()
+        nbytes = progress.bytes
+        watch.sample(now, nbytes)
+        elapsed = now - start
+        if elapsed >= _AUTO_WARMUP_MAX_SECONDS or (
+            elapsed >= _AUTO_WARMUP_SECONDS and nbytes >= _AUTO_WARMUP_MIN_BYTES and watch.settled
+        ):
             break
-    return futs, submitted, _warmup_seq_bw(progress.bytes, time.perf_counter() - start)
+    warm.close()
+    return warm, _warmup_seq_bw(watch, progress.bytes, time.perf_counter() - start)
 
 
 def run_hash_jobs(
@@ -705,25 +864,35 @@ def run_hash_jobs(
 
     hash_bw = calibrate()
 
-    # Aggregate read bandwidth across a few concurrent streams tells us whether
-    # the volume rewards concurrency (SSD/RAID/NAS) or is punished by it
-    # (seek-bound disk). Probed BEFORE any hashing starts so the sample is
-    # uncontaminated, over cache-cold regions (see _probe_slots) so a warm cache
-    # can't fake scaling. cap >= 2 past the early-return, so this always
-    # measures.
-    probe_n = min(cap, _AUTO_PROBE_STREAMS)
-    read_multi = _probe_read_bw_multi(_probe_slots(paths, sizes, probe_n), probe_n)
-
     # Sequential warm-up: start hashing for real, one job at a time on a single
     # worker, and measure the baseline off the per-chunk progress feed. Nothing
     # here is throwaway - every byte is a finished digest byte - and the rate is
     # the true sequential throughput (read-ahead overlap included), which no
-    # read-probe model reproduces. The thread lets the controller act the moment
-    # the window closes even when the first file is 100 GB; that job keeps
-    # running while the parallel pool (if any) starts on the rest.
+    # read-probe model reproduces. It goes first, on a volume nothing else has
+    # touched. The thread lets the controller act the moment the window closes;
+    # that job keeps running while the probe, then the parallel pool (if any),
+    # work on the rest.
     warm_ex = ThreadPoolExecutor(max_workers=1)
     try:
-        warm_futs, submitted, seq_bw = _warmup(jobs, warm_ex, progress)
+        warm, seq_bw = _warmup(jobs, warm_ex, progress)
+        submitted = warm.taken
+        drained = False
+        if warm.done():
+            # The runner has stopped, its results are ready to hand over.
+            yield from warm.results()
+            drained = True
+            if submitted == n:
+                return
+
+        # Aggregate read bandwidth across a few concurrent streams tells us
+        # whether the volume rewards concurrency (SSD/RAID/NAS) or is punished
+        # by it (seek-bound disk). Measured while the warm-up's last job is
+        # still hashing - that job is one of the streams - over cache-cold
+        # regions of the remaining files. cap >= 2 past the early-return, so
+        # this always measures.
+        probe_n = min(cap, _AUTO_PROBE_STREAMS)
+        lanes = _probe_lanes(paths[submitted:], sizes[submitted:], probe_n)
+        read_multi = _probe_read_bw_multi(lanes, probe_n, companion=(progress, warm))
 
         workers = min(cap, max(probe_n, math.ceil(min(read_multi, hash_bw * cap) / hash_bw)))
         par_bw = min(read_multi, workers * hash_bw)
@@ -732,11 +901,11 @@ def run_hash_jobs(
         # even the sequential hashing rate (a seek-bound spinning disk - the
         # case parallelism must never touch), and when parallelism can't clear
         # the measured baseline by a worthwhile margin (e.g. a fast hash on a
-        # bus-capped volume). Draining warm_futs first keeps results in input
-        # order; the in-flight job just carries on - it IS the sequential pass.
+        # bus-capped volume). Draining the warm-up first keeps results in input
+        # order; its in-flight job just carries on - it IS the sequential pass.
         if read_multi < _AUTO_SEEK_COLLAPSE * seq_bw or par_bw < _AUTO_PARALLEL_MARGIN * seq_bw:
-            for fut in warm_futs:
-                yield fut.result()
+            if not drained:
+                yield from warm.results()
             for job in jobs[submitted:]:
                 yield job(progress.add)
             return
@@ -760,12 +929,11 @@ def run_hash_jobs(
             t0 = time.perf_counter()
             results = _hash_batch(jobs[pos:stop], workers, progress)
             elapsed = time.perf_counter() - t0
-            if warm_futs:
-                # First window: the warm-up job ran alongside it; collect (in
-                # order) before the window's results.
-                for fut in warm_futs:
-                    yield fut.result()
-                warm_futs = []
+            if not drained:
+                # First window: the warm-up's last job ran alongside it; collect
+                # (in order) before the window's results.
+                yield from warm.results()
+                drained = True
             yield from results
             pos = stop
             rate = (progress.bytes - mark) / elapsed if elapsed > 0 else float("inf")
@@ -776,10 +944,6 @@ def run_hash_jobs(
                 for job in jobs[pos:]:
                     yield job(progress.add)
                 return
-        # Warm-up consumed every job (pos == n, no window ran): drain what it
-        # produced.
-        for fut in warm_futs:
-            yield fut.result()
     except BaseException:
         # Ctrl+C, a job raising, or GeneratorExit from the consumer: stop the
         # warm-up job at its next chunk and join it.
@@ -788,7 +952,7 @@ def run_hash_jobs(
         raise
     finally:
         # Never blocks: any in-flight warm-up job finishes on its own thread and
-        # its future is drained above.
+        # its result is drained above.
         warm_ex.shutdown(wait=False)
 
 

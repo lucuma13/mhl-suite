@@ -679,13 +679,12 @@ class TestSealConcurrency:
     @staticmethod
     def _force_parallel(monkeypatch):
         monkeypatch.setattr(core_hashing, "_AUTO_MIN_BYTES", 0)
-        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_SECONDS", 0.0)
-        monkeypatch.setattr(core_hashing, "_AUTO_PROBE_MIN_BYTES", 0)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.0)  # the window closes before any job is taken
         monkeypatch.setattr(os, "cpu_count", lambda: 8)
         monkeypatch.setattr(core_hashing, "calibrate_hash_bandwidth", lambda f: 1000.0)
-        monkeypatch.setattr(core_hashing, "_warmup_seq_bw", lambda nbytes, elapsed: 1000.0)
+        monkeypatch.setattr(core_hashing, "_warmup_seq_bw", lambda *_: 1000.0)
         # aggregate >> sequential baseline ⇒ parallel
-        monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda slots, n: 8000.0)
+        monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: 8000.0)
 
     def test_auto_parallel_produces_correct_digests(self, mhl, tmp_path, monkeypatch):
         make_tree(tmp_path, {"a.bin": b"hello", "sub/b.bin": b"world"})
@@ -700,10 +699,11 @@ class TestSealConcurrency:
         """A plain seal routes through the adaptive probe (no operator input)."""
         make_tree(tmp_path, {"a.bin": b"x", "b.bin": b"y"})
         monkeypatch.setattr(core_hashing, "_AUTO_MIN_BYTES", 0)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.0)  # or the warm-up finishes both files first
         monkeypatch.setattr(os, "cpu_count", lambda: 8)
         monkeypatch.setattr(core_hashing, "calibrate_hash_bandwidth", lambda f: 1000.0)
         probed: list[int] = []
-        monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda slots, n: probed.append(1) or 100.0)
+        monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: probed.append(1) or 100.0)
         core_seal.seal_classic(str(tmp_path), ["md5"])
         assert probed == [1], "the default must probe the disk to decide"
 
