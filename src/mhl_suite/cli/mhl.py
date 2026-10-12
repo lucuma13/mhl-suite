@@ -109,6 +109,11 @@ from mhl_suite.verify import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+    from types import FrameType
+
+    # What signal.getsignal hands back and signal.signal takes: a handler, a
+    # SIG_* constant, or None for one not installed from Python.
+    _SignalHandler = Callable[[int, FrameType | None], object] | int | None
 
 # -----------------------------------------------------------------------------
 # Terminal colours
@@ -318,12 +323,28 @@ _GENERATE_CLASSIC_HEADING = "🔏 Generating… "
 # after them holds still.
 _SCAN_FRAMES = ("🔎", "🔍")
 _SCAN_INTERVAL = 0.35  # seconds per frame
+_PAUSED = "paused"
+_RESUME_HINT = "type 'fg' to resume"
+_ORANGE_STYLE = "color(208)"  # ORANGE, as rich spells it
+
+
+def _verdict_style(code: int) -> str:
+    """The colour a finished bar takes from the run's exit code."""
+    if code == 0:
+        return "green"
+    return _ORANGE_STYLE if code in WARNINGS else "red"
+
+
+def _signal_of(exc: BaseException) -> SignalExit:
+    """The signal a KeyboardInterrupt stands for."""
+    return exc.code if isinstance(exc, Signalled) else SignalExit.SIGINT
 
 
 class _Bar:
     """
     A rich Live display: a label over a byte-paced bar. Until given a total, the
-    heading's emoji wiggles as a magnifier and the bar sits empty.
+    heading's emoji wiggles as a magnifier and the bar sits empty. `finish`
+    fixes the frame that stays when the run ends.
 
     Live + Group(Text, Progress) rather than two Progress tasks because rich
     renders all columns on every task row - there is no per-task column
@@ -338,17 +359,22 @@ class _Bar:
         self.heading = heading
         self.label = Text()
         self._status = Text()
+        self._shown = ("scanning…", "dim")  # the running label, put back after a pause
         self._scanning = True
-        self.progress = Progress(
-            BarColumn(bar_width=None, complete_style="green", finished_style="green"),
-            TextColumn("{task.percentage:>5.1f}%"),
-            console=self.console,
-        )
+        self._finished = False
+        self._paused = False
+        self._previous: dict[int, _SignalHandler] = {}  # the signal handlers in place before start()
+        self._bar = BarColumn(bar_width=None, complete_style="green", finished_style="green")
+        self.progress = Progress(self._bar, TextColumn("{task.percentage:>5.1f}%"), console=self.console)
         # A placeholder total of 1 keeps the bar still and empty; rich pulses
         # a task whose total is None.
         self._task = self.progress.add_task(" ", total=1)
-        self.live = Live(console=self.console, refresh_per_second=20, transient=True, get_renderable=self._render)
-        self.show("scanning…", "dim")
+        self.live = self._live()
+        self.show(*self._shown)
+
+    def _live(self) -> Live:
+        # transient is decided when the display ends.
+        return Live(console=self.console, refresh_per_second=20, transient=True, get_renderable=self._render)
 
     def _render(self) -> Group:
         line = self.label
@@ -358,10 +384,90 @@ class _Bar:
             line = Text.assemble((f"{frame} {rest}", "bold"), self._status)
         return Group(line, self.progress)
 
-    def show(self, text: str, style: str = "cyan") -> None:
-        """Rewrite the label line: the heading, then `text` in `style`."""
+    # -- lifecycle -------------------------------------------------------------
+
+    def start(self) -> None:
+        """Begin the display and take over SIGTSTP/SIGCONT while it is live."""
+        if hasattr(signal, "SIGTSTP"):
+            self._previous = {s: signal.getsignal(s) for s in (signal.SIGTSTP, signal.SIGCONT)}
+            signal.signal(signal.SIGTSTP, self._on_stop)
+            signal.signal(signal.SIGCONT, self._on_continue)
+        self.live.start()
+
+    def stop(self) -> None:
+        """
+        End the display, giving the signals back. The last frame stays when the
+        bar ever paced work; a bar that never got a total is cleared instead.
+        """
+        for signum, handler in self._previous.items():
+            if handler is not None:
+                signal.signal(signum, handler)
+        self._previous = {}
+        if self.paced and not self._finished:
+            self.finish(0)
+        self.live.transient = not self.paced
+        self.live.stop()
+
+    @property
+    def paced(self) -> bool:
+        """Whether the bar was ever given a total."""
+        return not self._scanning
+
+    # -- the label -------------------------------------------------------------
+
+    def _set_label(self, text: str, style: str) -> None:
         self._status = Text(text, style=style)
         self.label = Text.assemble((self.heading, "bold"), self._status)
+
+    def show(self, text: str, style: str = "cyan") -> None:
+        """Rewrite the label line: the heading, then `text` in `style`."""
+        self._shown = (text, style)
+        self._set_label(text, style)
+
+    def finish(self, code: int = 0, label: str = "done") -> None:
+        """
+        Fix the frame that stays: `label` in place of the item, the bar in the
+        colour of `code`'s severity.
+        """
+        if self._finished:
+            return
+        self._finished = True
+        style = _verdict_style(code)
+        self._bar.complete_style = self._bar.finished_style = style
+        self._set_label(label, style)
+
+    def interrupted(self, exc: BaseException) -> None:
+        """The frame of a run a signal stopped."""
+        code = _signal_of(exc)
+        self.finish(int(code), _SIGNAL_WORDS[code])
+
+    # -- pause / resume (SIGTSTP, SIGCONT) -------------------------------------
+
+    def _on_stop(self, _signum: int, _frame: object) -> None:
+        """SIGTSTP: leave the frame, a line under it saying how to come back, then stop for real."""
+        self._paused = True
+        self._set_label(_PAUSED, _ORANGE_STYLE)
+        self.live.transient = False
+        self.live.stop()
+        self.console.print(Text(_RESUME_HINT, style=_ORANGE_STYLE))
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        # Back here on SIGCONT (fg) - or at once where the kernel discards a stop
+        # (an orphaned process group, say under a script runner): the display
+        # comes back either way, SIGCONT's own handler then has nothing to do.
+        self._on_continue(signal.SIGCONT, None)
+
+    def _on_continue(self, _signum: int, _frame: object) -> None:
+        """SIGCONT (fg): a fresh bar below the shell's lines, the label as it was."""
+        if not self._paused:
+            return
+        self._paused = False
+        signal.signal(signal.SIGTSTP, self._on_stop)
+        self._set_label(*self._shown)
+        self.live = self._live()
+        self.live.start()
+
+    # -- progress --------------------------------------------------------------
 
     def total(self, n: int) -> None:
         """
@@ -387,6 +493,8 @@ class _NullBar:
     console = None
 
     def show(self, text: str, style: str = "cyan") -> None: ...
+    def finish(self, code: int = 0, label: str = "done") -> None: ...
+    def interrupted(self, exc: BaseException) -> None: ...
     def total(self, n: int) -> None: ...
     def advance(self, n: int) -> None: ...
     def reach(self, n: int) -> None: ...
@@ -394,21 +502,37 @@ class _NullBar:
 
 @contextlib.contextmanager
 def _live_bar(heading: str) -> "Iterator[_Bar | _NullBar]":
-    """A live _Bar for the duration of the block on a terminal."""
+    """
+    A live _Bar for the duration of the block on a terminal. Its last frame
+    stays on screen afterwards, since a run that takes hours is read long after
+    it ended: the caller's `finish(code)` verdict, else "done"; the signal's
+    word when one stopped the run part way; "failed" when an error did. A bar
+    that never got a total is cleared.
+    """
     if not sys.stdout.isatty():
         yield _NullBar()
         return
     bar = _Bar(heading)
-    with bar.live:
+    bar.start()
+    try:
         yield bar
+    except KeyboardInterrupt as exc:
+        bar.interrupted(exc)
+        raise
+    except BaseException:
+        bar.finish(int(ExitCode.ERROR), "failed")
+        raise
+    finally:
+        bar.stop()
 
 
 class _HashingHooks(NamedTuple):
-    """The callbacks a writing engine is run with."""
+    """The callbacks a writing engine is run with, and `finish` for its verdict."""
 
     on_line: "OnLine | None"
     on_total: "Callable[[int], None]"
     on_progress: "Callable[[int], None]"
+    finish: "Callable[[int], None]"
 
 
 @contextlib.contextmanager
@@ -426,7 +550,7 @@ def _hashing_progress(heading: str, path: str, verbose: bool) -> "Iterator[_Hash
             bar.total(n)
             bar.show(name)
 
-        yield _HashingHooks(line_sink(verbose, bar.console), on_total, bar.advance)
+        yield _HashingHooks(line_sink(verbose, bar.console), on_total, bar.advance, bar.finish)
 
 
 # -----------------------------------------------------------------------------
@@ -649,6 +773,7 @@ def generate_classic(
                 on_total=hooks.on_total,
                 on_progress=hooks.on_progress,
             )
+            hooks.finish(int(result.code))
     except MhlError as e:
         sys.exit(fail(e))
     for line in result.findings():
@@ -669,6 +794,7 @@ def generate_asc(
             result = generate_ascmhl(
                 path, options, on_line=hooks.on_line, on_total=hooks.on_total, on_progress=hooks.on_progress
             )
+            hooks.finish(int(result.generate_code))
     except MhlError as e:
         sys.exit(fail(e))
     print_lines(result.lines(verbose))
@@ -763,7 +889,7 @@ def _run(
     On a terminal the pass runs under a live bar and all output produced during
     it - per-manifest status lines, backend ERROR: lines, verbose OK: lines - is
     routed through the bar's console so the display is not disrupted. The bar
-    clears when the pass ends; the summary line prints after it. Otherwise each
+    stays when the pass ends; the summary line prints after it. Otherwise each
     line goes to the stream of its kind (see _render_status).
     """
     # Discovery finds and classifies every manifest once (a single file verifies
@@ -805,6 +931,7 @@ def _run(
             if mr is not None:
                 manifest_results.append(mr)
             exit_status = _pass_code(exit_status, code)
+        bar.finish(exit_status)
 
     _log_summary(exit_status, manifest_results)
     return exit_status, manifest_results, True

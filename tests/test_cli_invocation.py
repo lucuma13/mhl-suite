@@ -169,7 +169,7 @@ class TestInterrupt:
         ("signum", "code", "word"), [(signal.SIGINT, 130, "interrupted"), (signal.SIGTERM, 143, "terminated")]
     )
     @pytest.mark.parametrize("verb", [["generate"], ["generate", "classic"], ["verify"]])
-    def test_signal_mid_hash(self, mhl, mhl_tty, tmp_path, monkeypatch, verb, signum, code, word):
+    def test_signal_mid_hash(self, mhl, mhl_tty, live_bars, tmp_path, monkeypatch, verb, signum, code, word):
         card = make_card(tmp_path)
         if verb == ["verify"]:
             seal_helper(mhl, card)
@@ -186,3 +186,6 @@ class TestInterrupt:
         assert (rc, err) == (code, f"{word}\n")
         assert "Traceback" not in out
         assert sorted(card.rglob("*")) == before
+        bar = live_bars[-1]
+        assert bar.label.plain.endswith(f" {word}")
+        assert bar._bar.finished_style == "red"

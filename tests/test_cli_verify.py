@@ -2153,8 +2153,8 @@ class TestProgressBar:
     def test_verify_on_a_terminal_paces_a_bar_to_the_recorded_volume(self, mhl, mhl_tty, live_bars, tmp_path):
         """
         On a terminal verify runs under one live bar whose total is the bytes
-        every found manifest records and which ends full; the label names the
-        manifest being verified, and the summary still reaches stdout.
+        every found manifest records and which ends full and stays; the summary
+        still reaches stdout.
         """
         make_tree(tmp_path / "A", {"a.mov": b"a" * 1000, "B/b.mov": b"b" * 2000})
         make_tree(tmp_path / "C", {"c.mov": b"c" * 500})
@@ -2165,8 +2165,17 @@ class TestProgressBar:
         (bar,) = live_bars
         (task,) = bar.progress.tasks
         assert task.total == task.completed == 3500
-        assert re.fullmatch(rf"{re.escape(mhl_tool._VERIFY_HEADING)}C_.*\.mhl", bar.label.plain)
+        assert bar.label.plain == f"{mhl_tool._VERIFY_HEADING}done"
+        assert bar._bar.finished_style == "green"
+        assert bar.live.transient is False
         assert "All MHL manifests have been successfully verified" in out
+
+        (tmp_path / "C" / "c.mov").write_bytes(b"x" * 500)
+        rc, _, _ = mhl_tty(["verify", "-r", tmp_path])
+        assert rc == 11
+        bar = live_bars[-1]
+        assert bar.label.plain == f"{mhl_tool._VERIFY_HEADING}done"
+        assert bar._bar.finished_style == "red"
 
 
 # ---------------------------------------------------------------------------

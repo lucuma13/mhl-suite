@@ -26,9 +26,10 @@ class TestGenerateClassicMixedDialects:
 class TestGenerateClassicProgress:
     def test_generate_classic_on_a_terminal_paces_a_bar_to_the_hashed_volume(self, mhl_tty, live_bars, tmp_path):
         """
-        On a terminal generate classic runs under one live bar whose total is the byte
-        volume it hashes and which ends full; the label names the root, and -v
-        lines still reach stdout through the bar's console.
+        On a terminal generate classic runs under one live bar whose total is
+        the byte volume it hashes and which ends full, reading "done" and
+        staying on screen; -v lines still reach stdout through the bar's
+        console.
         """
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a" * 1000, "B/b.mov": b"b" * 2000})
@@ -37,7 +38,9 @@ class TestGenerateClassicProgress:
         (bar,) = live_bars
         (task,) = bar.progress.tasks
         assert task.total == task.completed == 3000
-        assert bar.label.plain == f"{mhl_tool._GENERATE_CLASSIC_HEADING}roll"
+        assert bar.label.plain == f"{mhl_tool._GENERATE_CLASSIC_HEADING}done"
+        assert bar._bar.finished_style == "green"
+        assert bar.live.transient is False
         assert f"Created MHL: {next(root.glob('*.mhl'))}" in out
 
 

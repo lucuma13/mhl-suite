@@ -1,7 +1,9 @@
 """`mhl generate`: verify data and write a new ASC MHL history generation."""
 
 import argparse
+import io
 import os
+import signal
 import sys
 import unicodedata
 
@@ -158,8 +160,8 @@ class TestGenerateProgress:
     def test_generate_on_a_terminal_paces_a_bar_to_the_hashed_volume(self, mhl, mhl_tty, live_bars, tmp_path):
         """
         On a terminal generate runs under one live bar whose total is the byte
-        volume it hashes and which ends full; the label names the root, and -v
-        lines still reach stdout through the bar's console.
+        volume it hashes and which ends full and stays on screen; -v lines still
+        reach stdout through the bar's console.
         """
         root = generated_tree(mhl, tmp_path, {"a.bin": b"x" * 1000})
         (root / "new.bin").write_bytes(b"z" * 5000)
@@ -168,8 +170,74 @@ class TestGenerateProgress:
         (bar,) = live_bars
         (task,) = bar.progress.tasks
         assert task.total == task.completed == 6000
-        assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}pkg"
+        assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}done"
+        assert bar._bar.finished_style == "green"
+        assert bar.live.transient is False
         assert "new.bin" in out
+
+        (root / "a.bin").write_bytes(b"y" * 1000)
+        rc, _, _ = mhl_tty(["generate", root])
+        assert rc == 11
+        bar = live_bars[-1]
+        assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}done"
+        assert bar._bar.finished_style == "red"
+
+    def test_a_refusal_before_hashing_leaves_no_bar_behind(self, mhl, mhl_tty, live_bars, tmp_path):
+        """
+        A run refused before any byte was hashed never paced its bar, so the
+        empty bar is cleared.
+        """
+        root = generated_tree(mhl, tmp_path, {"a.txt": b"x"})
+        manifest = next((root / "ascmhl").glob("*.mhl"))
+        manifest.with_name(manifest.name.replace("0001", "0002", 1)).write_bytes(manifest.read_bytes())
+        rc, _, _ = mhl_tty(["generate", root])
+        assert rc == 34
+        (bar,) = live_bars
+        assert not bar.paced
+        assert bar.live.transient is True
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGTSTP"), reason="no job control on this platform")
+    def test_sigtstp_leaves_a_paused_frame_and_sigcont_brings_the_bar_back(self, monkeypatch):
+        """
+        While a bar is live, SIGTSTP leaves a frame saying how to come back,
+        then stops the process for real; on SIGCONT a fresh display starts
+        below the shell's lines with the running label as it was, and a late
+        SIGCONT changes nothing. The handlers in place before are given back
+        when the bar ends.
+        """
+        out = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", out)
+        before = (signal.getsignal(signal.SIGTSTP), signal.getsignal(signal.SIGCONT))
+        bar = mhl_tool._Bar(mhl_tool._GENERATE_ASC_HEADING)
+        while_stopped = []
+
+        def stopped(pid, signum):  # what the terminal shows while the process is stopped
+            while_stopped.append((pid, signum, bar.label.plain, bar.live.transient, bar.live._started))
+            while_stopped.append((signal.getsignal(signal.SIGTSTP), "type 'fg' to resume" in out.getvalue()))
+
+        monkeypatch.setattr(mhl_tool.os, "kill", stopped)
+        bar.start()
+        try:
+            bar.total(100)
+            bar.show("card")
+            first = bar.live
+
+            signal.raise_signal(signal.SIGTSTP)
+
+            paused = f"{mhl_tool._GENERATE_ASC_HEADING}paused"
+            assert while_stopped == [(os.getpid(), signal.SIGTSTP, paused, False, False), (signal.SIG_DFL, True)]
+            assert bar.live is not first
+            assert bar.live._started
+            assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}card"
+            assert signal.getsignal(signal.SIGTSTP) == bar._on_stop
+
+            resumed = bar.live
+            signal.raise_signal(signal.SIGCONT)
+            assert bar.live is resumed
+        finally:
+            bar.stop()
+        assert (signal.getsignal(signal.SIGTSTP), signal.getsignal(signal.SIGCONT)) == before
+        assert bar.label.plain == f"{mhl_tool._GENERATE_ASC_HEADING}done"
 
 
 class TestGenerateAlgorithms:
