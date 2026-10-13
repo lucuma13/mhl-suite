@@ -10,6 +10,7 @@ covered in the verify tests.
 """
 
 import hashlib
+import itertools
 import os
 import threading
 import time
@@ -68,6 +69,7 @@ class TestAdaptiveHashing:
         monkeypatch.setattr(core_hashing, "_AUTO_MIN_BYTES", min_bytes)
         monkeypatch.setattr(core_hashing, "_AUTO_RECHECK_BYTES", recheck)
         monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.0)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MIN_BYTES", 0)  # windows of a few KB are judged
         monkeypatch.setattr(core_hashing, "calibrate_hash_bandwidth", lambda factories: hash_bw)
         monkeypatch.setattr(core_hashing, "_warmup_seq_bw", lambda *_: seq_bw)
         monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: read_bw_multi)
@@ -676,12 +678,14 @@ class TestAdaptiveHashing:
         assert opened[3] - start >= 0.2, "the fourth only once the job has ended"
         assert total >= 100 * self.MIB, "the job's bytes count (the slow fakes read a few MiB each at most)"
 
-    def test_probe_lanes_start_at_the_middle_and_interleave_files(self):
+    def test_probe_lanes_interleave_files_from_the_middle_or_the_front(self):
         """
         With enough big files every stream gets its own lane: lane k is every
         N-th of the remaining files from the middle onwards, wrapping round to
         the first, so the streams read N adjacent files at once (a parallel
-        window's access pattern) and own ~1/N of the job each.
+        window's access pattern) and own ~1/N of the job each. A sequential
+        run's re-measure asks for the front instead - the files the pass
+        reaches next.
         """
         paths = [f"/v/f{i}" for i in range(10)]
         assert core_hashing._probe_lanes(paths, [10**9] * 10, 4) == [
@@ -689,6 +693,12 @@ class TestAdaptiveHashing:
             (("/v/f6", "/v/f0", "/v/f4"), 0),
             (("/v/f7", "/v/f1"), 0),
             (("/v/f8", "/v/f2"), 0),
+        ]
+        assert core_hashing._probe_lanes(paths, [10**9] * 10, 4, front=True) == [
+            (("/v/f0", "/v/f4", "/v/f8"), 0),
+            (("/v/f1", "/v/f5", "/v/f9"), 0),
+            (("/v/f2", "/v/f6"), 0),
+            (("/v/f3", "/v/f7"), 0),
         ]
 
     def test_probe_lanes_slice_offsets_when_files_are_few(self):
@@ -805,6 +815,202 @@ class TestAdaptiveHashing:
             "the pool did not wait for job 0"
         )
         assert all(t is not timeline[0][2] for i, (_t0, _end, t) in timeline.items() if i)
+
+    # --- periodic re-measurement -----------------------------------------------
+    #
+    # Every _AUTO_REMEASURE_SECONDS the controller measures the other mode on
+    # the next files and decides again. Zeroed here, it fires at every window
+    # or job boundary; the seams hand out one value per measurement.
+
+    def _remeasuring(self, monkeypatch, *, seq_bws, read_multis, hash_bw=1000):
+        self._force(monkeypatch, seq_bw=seq_bws[0], hash_bw=hash_bw, read_bw_multi=read_multis[0], cpu=8, recheck=1)
+        monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_SECONDS", 0.0)
+        monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_MIN_REMAINING_SECONDS", 0.0)
+        seqs = itertools.chain(seq_bws, itertools.repeat(seq_bws[-1]))
+        multis = itertools.chain(read_multis, itertools.repeat(read_multis[-1]))
+        seen = SimpleNamespace(seq=[], probes=[])
+
+        def seq(*_):
+            seen.seq.append(next(seqs))
+            return seen.seq[-1]
+
+        def probe(lanes, n, companion=None):
+            seen.probes.append((lanes, companion))
+            return next(multis)
+
+        monkeypatch.setattr(core_hashing, "_warmup_seq_bw", seq)
+        monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", probe)
+        return seen
+
+    @staticmethod
+    def _timed_jobs(durations):
+        """
+        One job per duration (seconds, as 10 ms chunks of a byte each), each
+        recording the thread it ran on; returns (jobs, sizes, threads).
+        """
+        threads: dict[int, threading.Thread] = {}
+        chunks = [round(secs / 0.01) for secs in durations]
+
+        def make(i):
+            def job(mon):
+                threads[i] = threading.current_thread()
+                mon(1)
+                for _ in range(chunks[i]):
+                    time.sleep(0.01)
+                    mon(1)
+                return i
+
+            return job
+
+        return [make(i) for i in range(len(durations))], [1 + c for c in chunks], threads
+
+    def _run(self, jobs, sizes, calibrate=lambda: 1000.0):
+        return list(core_hashing.run_hash_jobs([f"/fake/{i}" for i in range(len(jobs))], sizes, jobs, calibrate))
+
+    def test_parallel_run_remeasures_sequential_on_the_warmup_thread_and_keeps_order(self, monkeypatch):
+        """
+        Running parallel, a re-measure hashes the next job(s) alone on the
+        warm-up thread, exactly as the warm-up did: a long one overlaps the
+        next window and its result still goes out first; a run of short ones
+        that uses up the job is handed over at the end. Output order is input
+        order throughout, and the pool carries on when parallel still wins.
+        """
+        seen = self._remeasuring(monkeypatch, seq_bws=[1e-3], read_multis=[4000])
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 5, then 10-13
+        calls = self._spy_batch(monkeypatch)
+        jobs, sizes, threads = self._timed_jobs([0.06, 0, 0, 0, 0, 0.06, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert self._run(jobs, sizes) == list(range(14))
+        runner = threads[0]
+        assert runner is not threading.current_thread()
+        assert {i for i, t in threads.items() if t is runner} == {0, 5, 10, 11, 12, 13}
+        assert calls == [4, 4]
+        assert len(seen.seq) == 3
+        assert len(seen.probes) == 1
+
+    def test_parallel_run_goes_sequential_when_the_remeasured_baseline_catches_up(self, monkeypatch):
+        """
+        PAR → SEQ: the re-measured sequential rate leaves the pool's own rate
+        under the margin, so the rest runs on the main thread - where each later
+        re-measure repeats the start-up measurement on the files ahead and, with
+        the aggregate collapsed, stays sequential.
+        """
+        seen = self._remeasuring(monkeypatch, seq_bws=[1e-3, 1e18], read_multis=[4000, 1e-3])
+        calls = self._spy_batch(monkeypatch)
+        jobs, sizes, threads = self._timed_jobs([0.01] * 8)
+        assert self._run(jobs, sizes) == list(range(8))
+        assert {i for i, t in threads.items() if t is threading.current_thread()} == {4, 5, 6, 7}
+        assert calls == [4]
+        assert len(seen.seq) == 5  # start-up, the parallel re-measure, then a warm-up per sequential re-measure
+        assert len(seen.probes) == 4
+        lanes, companion = seen.probes[1]
+        assert lanes[0][0][0] == "/fake/5"
+        assert companion is not None
+
+    def test_sequential_run_goes_parallel_when_the_reprobed_aggregate_opens_up(self, monkeypatch):
+        """
+        SEQ → PAR: the re-measure hashes the next job alone on the warm-up
+        thread, probes the files after it beside that job and, finding the
+        volume rewarding concurrency after all, hands the rest to the pool -
+        which starts while that job is still running and yields after it.
+        """
+        seen = self._remeasuring(monkeypatch, seq_bws=[1000, 1e-3], read_multis=[100, 4000])
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 2, then 7-10
+        calls = self._spy_batch(monkeypatch)
+        calibrated: list[int] = []
+        jobs, sizes, threads = self._timed_jobs([0.06, 0.01, 0.06, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert self._run(jobs, sizes, lambda: calibrated.append(1) or 1000.0) == list(range(11))
+        runner = threads[0]
+        assert {i for i, t in threads.items() if t is threading.current_thread()} == {1}
+        assert {i for i, t in threads.items() if t is runner} == {0, 2, 7, 8, 9, 10}
+        assert calls == [4]
+        assert len(calibrated) == 2
+        assert len(seen.seq) == 3
+        assert len(seen.probes) == 2
+        lanes, companion = seen.probes[1]
+        assert lanes[0][0][0] == "/fake/3"
+        assert companion is not None
+
+    def test_window_demotes_below_the_collapse_line_not_within_noise(self, monkeypatch):
+        """
+        A window a little under the baseline is noise and the pool carries on; a
+        window too small to be a sample is not judged at all; one under the
+        collapse line demotes to sequential at once.
+        """
+        self._force(monkeypatch, seq_bw=1000, hash_bw=1000, read_bw_multi=4000, cpu=8, recheck=1)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MIN_BYTES", 100)
+        clock = SimpleNamespace(now=1000.0)  # virtual time: the window rates are exact
+        monkeypatch.setattr(
+            core_hashing,
+            "time",
+            SimpleNamespace(perf_counter=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s)),
+        )
+        plan = iter([480, 470, 1, 400])  # bytes per half-second window: 0.96, 0.94, (no sample), 0.80 x the baseline
+        state = {"in_window": False}
+
+        def batch(jobs, workers, progress):
+            state["in_window"] = True
+            progress.add(next(plan))
+            clock.now += 0.5
+            try:
+                return [job(lambda _n: None) for job in jobs]
+            finally:
+                state["in_window"] = False
+
+        monkeypatch.setattr(core_hashing, "_hash_batch", batch)
+        where: dict[int, bool] = {}
+
+        def make(i):
+            def job(mon):
+                where[i] = state["in_window"]
+                mon(1)
+                return i
+
+            return job
+
+        jobs = [make(i) for i in range(20)]
+        assert self._run(jobs, [1] * 20) == list(range(20))
+        assert [i for i in range(20) if where[i]] == list(range(16)), "four windows of four, then sequential"
+
+    def test_fast_demotion_lasts_until_the_next_remeasure(self, monkeypatch):
+        """
+        A window under the baseline demotes at once; the next re-measure
+        probes again and, finding the aggregate still there, promotes.
+        """
+        seen = self._remeasuring(monkeypatch, seq_bws=[1e18, 1e-3], read_multis=[1e30], hash_bw=1e18)
+        calls = self._spy_batch(monkeypatch)
+        jobs, sizes, threads = self._timed_jobs([0.01] * 17)
+        assert self._run(jobs, sizes, lambda: 1e18) == list(range(17))
+        assert {i for i, t in threads.items() if t is threading.current_thread()} == {8}
+        assert calls == [8, 8]
+        assert len(seen.probes) == 2
+
+    def test_remeasure_is_due_after_the_interval_with_enough_work_left(self, monkeypatch):
+        monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_SECONDS", 300.0)
+        monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_MIN_REMAINING_SECONDS", 120.0)
+        now = time.perf_counter()
+        assert core_hashing._remeasure_due(now - 301, remaining=1200, rate=10)
+        assert not core_hashing._remeasure_due(now - 299, remaining=1200, rate=10)
+        assert not core_hashing._remeasure_due(now - 301, remaining=1199, rate=10)
+
+    def test_warmup_rate_counts_only_its_own_bytes_mid_run(self, monkeypatch):
+        """
+        A re-measure runs the warm-up mid-run, with the counter already far
+        along: the rate it reports comes from this measurement's bytes alone.
+        """
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)
+        progress = core_hashing._Progress()
+        progress.add(10**12)
+
+        def job(mon):
+            mon(1000)  # everything up front, then nothing: the estimator's plain nbytes/elapsed fallback
+            time.sleep(0.2)
+            return 0
+
+        jobs: list[core_hashing.HashJob[int]] = [job]
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            warm, seq_bw = core_hashing._warmup(jobs, ex, progress)
+            assert list(warm.results()) == [0]
+        assert seq_bw < 1e6, f"{seq_bw:.0f} B/s: the run's earlier bytes leaked into the measurement"
 
     def test_chain_progress_feeds_both_consumers(self):
         """

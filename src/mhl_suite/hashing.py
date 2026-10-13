@@ -302,15 +302,20 @@ def _hash_through_reader(
 #     the probed stream count - on concurrency-tolerant storage idle-ish extra
 #     workers cost ~nothing, undershooting costs the win).
 #
-# Because the warm-up job keeps running while the probe and then the pool
-# start, a 100 GB first file still overlaps with the rest; and a job the
-# warm-up gets through inside its window is never probed at all.
+# Because the warm-up job keeps running while the probe and then the pool start,
+# a 100 GB first file still overlaps with the rest; and a job the warm-up gets
+# through inside its window is never probed at all.
 #
-# A warm page cache can still fake the aggregate probe (cold regions make that
-# rare); the false-positive is harmless on real solid-state storage and
-# self-corrects on a spinning disk: each hashing window is re-measured against
-# the warm-up baseline, and a window that can't even match sequential throughput
-# demotes to sequential for the remainder.
+# Conditions drift over a long run so every _AUTO_REMEASURE_SECONDS, at the next
+# window or job boundary and while enough work remains to be worth it, the
+# controller measures again and decides again with the same gates: running
+# parallel, the next job alone on the warm-up thread gives a fresh seq_bw to
+# hold the pool's own rate over the stretch against; running sequential, the
+# start-up measurement runs again on the files ahead - warm-up on the next job,
+# probe over the files after it. Nothing is thrown away either way, the pool is
+# never re-sized, and the measurement repeats at most once per interval. A warm
+# page cache can still fake the aggregate probe; the false-positive is harmless
+# on real solid-state storage and self-corrects on a spinning disk.
 
 # Below this total size, parallelism saves too little wall-time to bother probing.
 _AUTO_MIN_BYTES = 2 * 1024 * 1024 * 1024
@@ -351,7 +356,8 @@ _AUTO_WARMUP_MAX_SECONDS = 6.0
 # The aggregate under concurrent reads sitting below the measured sequential
 # rate by more than this means the volume is seek-bound (a spinning disk):
 # genuine collapse is drastic (2-4x), so 0.9 keeps probe noise from ever reading
-# as collapse while still firing long before parallelism could win.
+# as collapse while still firing long before parallelism could win. The same
+# line demotes a running parallel window (see _AUTO_RECHECK_BYTES).
 _AUTO_SEEK_COLLAPSE = 0.9
 # Parallel throughput must beat the measured sequential rate by this factor
 # before it's worth spinning up threads. Deliberately small: past the
@@ -360,9 +366,14 @@ _AUTO_SEEK_COLLAPSE = 0.9
 # bus-capped USB SSD models ~1.14x and delivers ~1.2-1.3x - the probe's min()
 # bound is conservative).
 _AUTO_PARALLEL_MARGIN = 1.10
-# Re-measure throughput every this many bytes so a disk that goes cold mid-run
-# (warm cache exhausted) can be caught and demoted to sequential.
+# Parallel hashing runs in windows of this many bytes; each window's rate is
+# held against the sequential baseline so a volume that goes cold mid-run (warm
+# cache exhausted) is caught and demoted within one window.
 _AUTO_RECHECK_BYTES = 8 * 1024 * 1024 * 1024
+# Every this many seconds of run time, at the next window or job boundary, the
+# controller measures again on the files ahead and decides again.
+_AUTO_REMEASURE_SECONDS = 300.0
+_AUTO_REMEASURE_MIN_REMAINING_SECONDS = 120.0
 # Never spin up more than this many workers regardless of core count.
 _AUTO_MAX_WORKERS = 16
 # Wall-time budget for the in-RAM hash-speed calibration - long enough to
@@ -535,7 +546,9 @@ def _probe_read_bw(paths: list[str]) -> float:
     return read / elapsed if elapsed > 0 else float("inf")
 
 
-def _probe_lanes(paths: list[str], sizes: list[int], stream_count: int) -> "list[tuple[tuple[str, ...], int]]":
+def _probe_lanes(
+    paths: list[str], sizes: list[int], stream_count: int, *, front: bool = False
+) -> "list[tuple[tuple[str, ...], int]]":
     """
     Choose `stream_count` lanes for the multi-stream probe over `paths` - the
     files the warm-up has not taken - each the files one stream reads in order
@@ -552,7 +565,9 @@ def _probe_lanes(paths: list[str], sizes: list[int], stream_count: int) -> "list
     The middle, because the probe needs cache-cold regions and the job's own
     history says where they are: the warm-up has just read the files before
     these, and the tail is what a previous pass over the same files read last
-    and left in RAM.
+    and left in RAM. A re-measure in a sequential run asks for the FRONT
+    instead: nothing has read those files yet, and the pass reaches them right
+    after the probe, so its bytes are served back from the page cache.
 
     A job of fewer files than streams slices the files it has at evenly spaced
     offsets instead: distinct regions are just as cold, and on a spinning disk
@@ -560,7 +575,7 @@ def _probe_lanes(paths: list[str], sizes: list[int], stream_count: int) -> "list
     the probe exists to catch still fires.
     """
     n = len(paths)
-    order = [*range(n // 2, n), *range(n // 2)]
+    order = list(range(n)) if front else [*range(n // 2, n), *range(n // 2)]
     big = [i for i in order if sizes[i] >= _AUTO_PROBE_LANE_BYTES]
     pick = big if len(big) >= stream_count else order
     lanes = [(tuple(paths[i] for i in pick[k::stream_count]), 0) for k in range(min(stream_count, len(pick)))]
@@ -750,13 +765,14 @@ class _Warmup:
     runner's last job is still hashing.
     """
 
-    __slots__ = ("_cond", "_finished", "_fut", "_results", "closed", "taken")
+    __slots__ = ("_cond", "_finished", "_fut", "_results", "_yielded", "closed", "taken")
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._results: list = []
         self._fut: Future | None = None
         self._finished = False
+        self._yielded = 0
         self.closed = False
         self.taken = 0
 
@@ -789,9 +805,15 @@ class _Warmup:
         with self._cond:
             return self._finished
 
+    def check(self) -> None:
+        """Re-raise the runner's exception if it has stopped on one."""
+        if self.done() and self._fut is not None:
+            self._fut.result()
+
     def results(self) -> "Iterator":
-        """Yield the taken jobs' results in order, waiting for the runner as needed."""
-        for k in range(self.taken):
+        """Yield the taken jobs' results not handed over yet, in order, waiting for the runner as needed."""
+        while self._yielded < self.taken:
+            k = self._yielded
             with self._cond:
                 self._cond.wait_for(lambda k=k: len(self._results) > k or self._finished)
                 if len(self._results) <= k:
@@ -799,6 +821,7 @@ class _Warmup:
                         self._fut.result()  # the runner raised: re-raise it here
                     raise RuntimeError("warm-up runner stopped short of a job it took")
                 result = self._results[k]
+            self._yielded = k + 1
             yield result  # outside the lock: the consumer may take its time, the runner needs it
 
 
@@ -818,11 +841,12 @@ def _warmup(jobs: "list[HashJob[_T]]", warm_ex: ThreadPoolExecutor, progress: _P
     period = 0.02
     watch = _RateWatch(period)
     start = time.perf_counter()
+    base = progress.bytes  # a re-measure starts mid-run: only this call's bytes count
     warm._fut = warm_ex.submit(warm.run, jobs, progress, start + _AUTO_WARMUP_MAX_SECONDS)
     while not warm.done():
         time.sleep(period)
         now = time.perf_counter()
-        nbytes = progress.bytes
+        nbytes = progress.bytes - base
         watch.sample(now, nbytes)
         elapsed = now - start
         if elapsed >= _AUTO_WARMUP_MAX_SECONDS or (
@@ -830,7 +854,71 @@ def _warmup(jobs: "list[HashJob[_T]]", warm_ex: ThreadPoolExecutor, progress: _P
         ):
             break
     warm.close()
-    return warm, _warmup_seq_bw(watch, progress.bytes, time.perf_counter() - start)
+    return warm, _warmup_seq_bw(watch, progress.bytes - base, time.perf_counter() - start)
+
+
+def _decide(read_multi: float, seq_bw: float, hash_bw: float, cap: int, probe_n: int) -> "tuple[int, bool]":
+    """
+    The parallel-or-not call from the two measurements, as (workers, parallel).
+    Sequential when concurrent reads collapse the aggregate below even the
+    sequential hashing rate and when parallelism can't clear the baseline by a
+    worthwhile margin. `workers` soaks the aggregate: at least the probed stream
+    count, never more than the cores allow.
+    """
+    workers = min(cap, max(probe_n, math.ceil(min(read_multi, hash_bw * cap) / hash_bw)))
+    par_bw = min(read_multi, workers * hash_bw)
+    parallel = not (read_multi < _AUTO_SEEK_COLLAPSE * seq_bw or par_bw < _AUTO_PARALLEL_MARGIN * seq_bw)
+    return workers, parallel
+
+
+def _remeasure_due(measured_at: float, remaining: int, rate: float) -> bool:
+    """Time for another look at the other mode - and enough work left for it to pay."""
+    return (
+        time.perf_counter() - measured_at >= _AUTO_REMEASURE_SECONDS
+        and remaining >= _AUTO_REMEASURE_MIN_REMAINING_SECONDS * rate
+    )
+
+
+def _measure(
+    paths: list[str],
+    sizes: list[int],
+    jobs: "list[HashJob[_T]]",
+    pos: int,
+    warm_ex: ThreadPoolExecutor,
+    progress: _Progress,
+    hash_bw: float,
+    cap: int,
+    probe_n: int,
+    *,
+    front: bool,
+) -> "tuple[_Warmup, float, int, bool]":
+    """
+    Measure both modes on the files from `pos` on and decide - at start-up, and
+    again at every sequential re-measure, so both sides are read off the files
+    ahead rather than one off the files just done.
+
+    First the sequential warm-up: real hashing, job after job on the warm-up
+    thread, measured off the per-chunk progress feed - nothing here is
+    throwaway, and the rate is the true sequential throughput. Then the
+    aggregate read bandwidth across a few concurrent streams, which tells
+    whether the volume rewards concurrency (SSD / RAID / NAS) or is punished by
+    it: measured while the warm-up's last job is still hashing over the
+    remaining files, from their middle at start-up and from the `front` at a
+    re-measure. Then the gates (_decide).
+
+    Returns (runner, seq_bw, workers, parallel). A runner that has already
+    stopped on a raising job surfaces it here; a warm-up that got through every
+    job leaves nothing to probe or to parallelise.
+    """
+    warm, seq_bw = _warmup(jobs[pos:], warm_ex, progress)
+    warm.check()
+    pos += warm.taken
+    if pos == len(jobs):
+        return warm, seq_bw, 1, False
+    lanes = _probe_lanes(paths[pos:], sizes[pos:], probe_n, front=front)
+    read_multi = _probe_read_bw_multi(lanes, probe_n, companion=(progress, warm))
+    workers, parallel = _decide(read_multi, seq_bw, hash_bw, cap, probe_n)
+    return warm, seq_bw, workers, parallel
 
 
 def run_hash_jobs(
@@ -863,95 +951,96 @@ def run_hash_jobs(
         return
 
     hash_bw = calibrate()
+    probe_n = min(cap, _AUTO_PROBE_STREAMS)
+    total = sum(sizes)
 
-    # Sequential warm-up: start hashing for real, one job at a time on a single
-    # worker, and measure the baseline off the per-chunk progress feed. Nothing
-    # here is throwaway - every byte is a finished digest byte - and the rate is
-    # the true sequential throughput (read-ahead overlap included), which no
-    # read-probe model reproduces. It goes first, on a volume nothing else has
-    # touched. The thread lets the controller act the moment the window closes;
-    # that job keeps running while the probe, then the parallel pool (if any),
-    # work on the rest.
+    # The warm-up goes first, on a volume nothing else has touched; its thread
+    # lets the controller act the moment the window closes, and its last job
+    # keeps running while the probe, then the parallel pool (if any), work on
+    # the rest. cap >= 2 past the early-return, so the probe always measures.
     warm_ex = ThreadPoolExecutor(max_workers=1)
     try:
-        warm, seq_bw = _warmup(jobs, warm_ex, progress)
-        submitted = warm.taken
-        drained = False
-        if warm.done():
-            # The runner has stopped, its results are ready to hand over.
-            yield from warm.results()
-            drained = True
-            if submitted == n:
-                return
+        warm, seq_bw, workers, parallel = _measure(
+            paths, sizes, jobs, 0, warm_ex, progress, hash_bw, cap, probe_n, front=False
+        )
+        pos = warm.taken
+        measured_at = time.perf_counter()
 
-        # Aggregate read bandwidth across a few concurrent streams tells us
-        # whether the volume rewards concurrency (SSD/RAID/NAS) or is punished
-        # by it (seek-bound disk). Measured while the warm-up's last job is
-        # still hashing - that job is one of the streams - over cache-cold
-        # regions of the remaining files. cap >= 2 past the early-return, so
-        # this always measures.
-        probe_n = min(cap, _AUTO_PROBE_STREAMS)
-        lanes = _probe_lanes(paths[submitted:], sizes[submitted:], probe_n)
-        read_multi = _probe_read_bw_multi(lanes, probe_n, companion=(progress, warm))
-
-        workers = min(cap, max(probe_n, math.ceil(min(read_multi, hash_bw * cap) / hash_bw)))
-        par_bw = min(read_multi, workers * hash_bw)
-
-        # Stay sequential when concurrent reads collapse the aggregate below
-        # even the sequential hashing rate (a seek-bound spinning disk - the
-        # case parallelism must never touch), and when parallelism can't clear
-        # the measured baseline by a worthwhile margin (e.g. a fast hash on a
-        # bus-capped volume). Draining the warm-up first keeps results in input
-        # order; its in-flight job just carries on - it IS the sequential pass.
-        if read_multi < _AUTO_SEEK_COLLAPSE * seq_bw or par_bw < _AUTO_PARALLEL_MARGIN * seq_bw:
-            if not drained:
-                yield from warm.results()
-            for job in jobs[submitted:]:
-                yield job(progress.add)
-            return
-
-        # Hash in windows so we can re-measure: if a window's parallel
-        # throughput can't even match the measured sequential baseline, the
-        # volume has gone cold/seek-bound - demote to sequential for the
-        # remainder. Each window takes at least `workers` files so every worker
-        # has something to do even when files are large. Window rates come off
-        # the progress feed, so bytes the still-running warm-up job contributes
-        # during a window are counted rather than mistaken for parallel
-        # slowdown.
-        pos = submitted
+        # From here the run alternates stretches in one mode or the other, each
+        # ended by a re-measure, after which the decision is taken again. `warm`
+        # is always the latest runner whose results go out.
         while pos < n:
-            stop = pos
-            acc = 0
-            while stop < n and (acc < _AUTO_RECHECK_BYTES or (stop - pos) < workers):
-                acc += sizes[stop]
-                stop += 1
-            mark = progress.bytes
-            t0 = time.perf_counter()
-            results = _hash_batch(jobs[pos:stop], workers, progress)
-            elapsed = time.perf_counter() - t0
-            if not drained:
-                # First window: the warm-up's last job ran alongside it; collect
-                # (in order) before the window's results.
+            if parallel:
+                # Hash in windows so each can be held against the baseline: a
+                # window whose parallel throughput falls below the collapse line
+                # means the volume has gone cold/seek-bound - demote at once,
+                # until the next re-measure. The margin under the baseline is
+                # for noise: files differ ±20 % in read rate and a window's tail
+                # runs on fewer streams, while real collapse is 2-4x. Each
+                # window takes at least `workers` files so every worker has
+                # something to do even when files are large. Window rates come
+                # off the progress feed, so bytes a still-running runner job
+                # contributes during a window are counted rather than mistaken
+                # for parallel slowdown.
+                stretch_t, stretch_b = time.perf_counter(), progress.bytes
+                while pos < n:
+                    stop = pos
+                    acc = 0
+                    while stop < n and (acc < _AUTO_RECHECK_BYTES or (stop - pos) < workers):
+                        acc += sizes[stop]
+                        stop += 1
+                    mark = progress.bytes
+                    t0 = time.perf_counter()
+                    results = _hash_batch(jobs[pos:stop], workers, progress)
+                    elapsed = time.perf_counter() - t0
+                    yield from warm.results()  # the runner's last job ran alongside this window
+                    yield from results
+                    pos = stop
+                    got = progress.bytes - mark
+                    rate = got / elapsed if elapsed > 0 else float("inf")
+                    if got >= _AUTO_WARMUP_MIN_BYTES and rate < _AUTO_SEEK_COLLAPSE * seq_bw:
+                        parallel = False
+                        break
+                    if pos < n and _remeasure_due(measured_at, total - progress.bytes, rate):
+                        # Re-measure the sequential side exactly as the warm-up
+                        # did and hold the pool's own rate over this stretch
+                        # against it.
+                        now = time.perf_counter()
+                        par_recent = (progress.bytes - stretch_b) / (now - stretch_t) if now > stretch_t else rate
+                        warm, seq_bw = _warmup(jobs[pos:], warm_ex, progress)
+                        pos += warm.taken
+                        parallel = par_recent >= _AUTO_PARALLEL_MARGIN * seq_bw
+                        measured_at = time.perf_counter()
+                        break
+            else:
+                # Sequential: the runner's in-flight job IS the pass, so drain it
+                # before carrying on here.
                 yield from warm.results()
-                drained = True
-            yield from results
-            pos = stop
-            rate = (progress.bytes - mark) / elapsed if elapsed > 0 else float("inf")
-            if rate < seq_bw:
-                # Parallel can't even match the sequential baseline → the volume
-                # has gone cold/seek-bound (e.g. a warm cache that fooled the
-                # probe is now exhausted); finish sequentially.
-                for job in jobs[pos:]:
-                    yield job(progress.add)
-                return
+                stretch_t, stretch_b = time.perf_counter(), progress.bytes
+                while pos < n:
+                    yield jobs[pos](progress.add)
+                    pos += 1
+                    now = time.perf_counter()
+                    rate = (progress.bytes - stretch_b) / (now - stretch_t) if now > stretch_t else float("inf")
+                    if pos < n and _remeasure_due(measured_at, total - progress.bytes, rate):
+                        # Measure again as at start-up, on the files ahead - the
+                        # hash speed too, since CPU conditions move as well.
+                        hash_bw = calibrate()
+                        warm, seq_bw, workers, parallel = _measure(
+                            paths, sizes, jobs, pos, warm_ex, progress, hash_bw, cap, probe_n, front=True
+                        )
+                        pos += warm.taken
+                        measured_at = time.perf_counter()
+                        break
+        yield from warm.results()  # a re-measure's runner that took the last jobs
     except BaseException:
         # Ctrl+C, a job raising, or GeneratorExit from the consumer: stop the
-        # warm-up job at its next chunk and join it.
+        # runner's job at its next chunk and join it.
         progress.cancel()
         warm_ex.shutdown(cancel_futures=True)
         raise
     finally:
-        # Never blocks: any in-flight warm-up job finishes on its own thread and
+        # Never blocks: any in-flight runner job finishes on its own thread and
         # its result is drained above.
         warm_ex.shutdown(wait=False)
 
