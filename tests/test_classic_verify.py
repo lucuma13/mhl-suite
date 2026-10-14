@@ -452,7 +452,7 @@ class TestVerifyConcurrency:
         monkeypatch.setattr(
             hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: 8000.0
         )  # aggregate >> seq ⇒ parallel
-        monkeypatch.setattr(hashing, "_AUTO_RECHECK_BYTES", 4096)  # several windows over tiny files
+        monkeypatch.setattr(hashing, "_AUTO_RECHECK_BYTES", 4096)  # the pool is judged several times over tiny files
 
     def test_parallel_matches_sequential_clean(self, mhl, tmp_path, monkeypatch):
         manifest, _ = self._build_manifest(tmp_path)

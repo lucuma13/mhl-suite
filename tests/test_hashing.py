@@ -2,7 +2,7 @@
 Tests for the adaptive hashing controller (mhl_suite.hashing).
 
 These pin the *decisions* (sequential vs parallel-N vs demotion), the output
-invariant of run_hash_jobs / _probe_read_bw / _hash_batch and the interruption
+invariant of run_hash_jobs / _probe_read_bw / _Pool and the interruption
 contract, never the throughput numbers (which are hardware-bound). The
 controller is driven here through classic_seal's _hash_files wrapper (the
 digests+hashdate job shape seal uses); the verify engine's integration is
@@ -41,8 +41,8 @@ def seal_hash_files(paths, sizes, algorithms):
 
 class TestAdaptiveHashing:
     """
-    Behaviour of run_hash_jobs / _probe_read_bw / _hash_batch, driven through
-    the seal engines' job shape (record.compute_entries).
+    Behaviour of run_hash_jobs / _probe_read_bw / _Pool, driven through the
+    seal engines' job shape (record.compute_entries).
 
     The disk/hash measurements are mocked so the tests are deterministic on any
     machine - including the all-important guarantee that concurrency never
@@ -65,25 +65,39 @@ class TestAdaptiveHashing:
         # warm-up's real progress; mocked through the _warmup_seq_bw seam) and
         # read_bw_multi the aggregate the volume sustains under concurrent
         # reads. Zeroing the warm-up cap closes the window before the runner
-        # takes a job, so every file exercises the decided path.
+        # takes a job, so every file exercises the decided path. `recheck` is
+        # the pool's measurement floor: the stock 8 GiB means a run over a few
+        # KB of files is never judged, 1 means it is judged at every result.
         monkeypatch.setattr(core_hashing, "_AUTO_MIN_BYTES", min_bytes)
         monkeypatch.setattr(core_hashing, "_AUTO_RECHECK_BYTES", recheck)
         monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.0)
-        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MIN_BYTES", 0)  # windows of a few KB are judged
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MIN_BYTES", 0)  # a warm-up over a few KB may settle
         monkeypatch.setattr(core_hashing, "calibrate_hash_bandwidth", lambda factories: hash_bw)
         monkeypatch.setattr(core_hashing, "_warmup_seq_bw", lambda *_: seq_bw)
         monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: read_bw_multi)
         monkeypatch.setattr(core_hashing.os, "cpu_count", lambda: cpu)
 
-    def _spy_batch(self, monkeypatch):
+    def _spy_pool(self, monkeypatch, *, on_close=None):
+        """
+        Record the worker count of every pool the controller starts (one per
+        parallel stretch); `on_close` runs right after a pool's queue has been
+        cancelled - the hook the gated jobs below are released from.
+        """
         calls: list[int] = []
-        real = core_hashing._hash_batch
+        real = core_hashing._Pool
 
-        def spy(jobs, workers, on_progress):
-            calls.append(workers)
-            return real(jobs, workers, on_progress)
+        class Spy(real):
+            def __init__(self, jobs, workers, progress):
+                calls.append(workers)
+                super().__init__(jobs, workers, progress)
 
-        monkeypatch.setattr(core_hashing, "_hash_batch", spy)
+            def close(self):
+                taken = super().close()
+                if on_close is not None:
+                    on_close()
+                return taken
+
+        monkeypatch.setattr(core_hashing, "_Pool", Spy)
         return calls
 
     # --- output invariance: the manifest must be identical on every path -----
@@ -116,22 +130,22 @@ class TestAdaptiveHashing:
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=110, hash_bw=1000, read_bw_multi=60)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert all(w <= 1 for w in calls), f"seek-bound must not issue a concurrent batch, saw {calls}"
+        assert calls == [], f"seek-bound must not start a pool, saw {calls}"
 
     def test_two_large_files_on_seek_bound_disk_stay_sequential(self, tmp_path, monkeypatch):
         """
         The few-huge-files case (n=2, common with OCF) must still consult the
         multi-stream probe - via offset slices - and stay sequential when it
-        collapses. There's no demotion rescue here (the first window swallows
-        both files), so the up-front decision has to be right.
+        collapses. There's no demotion rescue here (both files would be in
+        flight at once), so the up-front decision has to be right.
         """
         paths, sizes, _ = self._make_files(tmp_path, 2)
         self._force(monkeypatch, seq_bw=140, hash_bw=1000, read_bw_multi=60)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert all(w <= 1 for w in calls), f"2-file seek-bound job must not issue a concurrent batch, saw {calls}"
+        assert calls == [], f"2-file seek-bound job must not start a pool, saw {calls}"
 
     def test_hash_far_outruns_disk_stays_sequential(self, tmp_path, monkeypatch):
         """
@@ -141,9 +155,9 @@ class TestAdaptiveHashing:
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=99, hash_bw=13_000, read_bw_multi=100)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert all(w <= 1 for w in calls), f"hash-dominated volume must stay sequential, saw {calls}"
+        assert calls == [], f"hash-dominated volume must stay sequential, saw {calls}"
 
     def test_nas_scaling_parallelises(self, tmp_path, monkeypatch):
         """
@@ -153,10 +167,9 @@ class TestAdaptiveHashing:
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=535, hash_bw=846, read_bw_multi=1500, cpu=8)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert calls, "expected a concurrent batch on concurrency-scaling storage"
-        assert max(calls) == 4, f"expected 4 workers (probed stream floor), saw {calls}"
+        assert calls == [4], f"expected one pool of 4 workers (probed stream floor), saw {calls}"
 
     def test_overlap_parallelises_without_read_scaling(self, tmp_path, monkeypatch):
         """
@@ -167,10 +180,9 @@ class TestAdaptiveHashing:
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=535, hash_bw=950, read_bw_multi=950, cpu=8)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert calls, "expected a concurrent batch when overlap alone wins"
-        assert max(calls) == 4, f"expected 4 workers (probed stream floor), saw {calls}"
+        assert calls == [4], f"expected one pool of 4 workers (probed stream floor), saw {calls}"
 
     def test_parallel_worker_count_from_bandwidth(self, tmp_path, monkeypatch):
         """
@@ -179,18 +191,16 @@ class TestAdaptiveHashing:
         """
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=6000, cpu=8)
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert calls, "expected a concurrent batch to run"
-        assert max(calls) == 6, f"expected 6 workers, saw {calls}"
+        assert calls == [6], f"expected one pool of 6 workers, saw {calls}"
 
     def test_worker_count_clamped_to_cores(self, tmp_path, monkeypatch):
         paths, sizes, _ = self._make_files(tmp_path, 10)
         self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=100_000, cpu=4)  # wants 100, capped to cores
-        calls = self._spy_batch(monkeypatch)
+        calls = self._spy_pool(monkeypatch)
         list(seal_hash_files(paths, sizes, ["md5"]))
-        assert calls, "expected a concurrent batch to run"
-        assert max(calls) == 4
+        assert calls == [4]
 
     def test_small_job_skips_probe(self, tmp_path, monkeypatch):
         paths, sizes, ref = self._make_files(tmp_path, 5)
@@ -208,29 +218,100 @@ class TestAdaptiveHashing:
         assert [d for d, _hashdate in seal_hash_files(paths, sizes, ["md5"])] == [[r] for r in ref]
         assert probed == [], "nothing to parallelise across a single file"
 
-    # --- helpers -------------------------------------------------------------
+    # --- the pool --------------------------------------------------------------
 
-    def test_hash_batch_preserves_order(self, tmp_path):
-        # Both the concurrent (workers>1) and the sequential (workers<=1, no
-        # pool) paths must return results in input order.
+    def test_pool_preserves_order(self, tmp_path):
+        # Several workers or one, results come back in input order, every
+        # chunk reported to the counter.
         paths, sizes, ref = self._make_files(tmp_path, 20)
 
         def jobs() -> "list[Callable[[Callable[[int], None]], str]]":
             return [(lambda mon, p=p: get_hash(p, "md5", on_progress=mon)) for p in paths]
 
         sink = core_hashing._Progress()
-        assert core_hashing._hash_batch(jobs(), 4, sink) == ref
-        assert core_hashing._hash_batch(jobs(), 1, sink) == ref
+        for workers in (4, 1):
+            pool = core_hashing._Pool(jobs(), workers, sink)
+            assert list(pool.results()) == ref
+            pool.join()
         assert sink.bytes == 2 * sum(sizes)  # every chunk reported, both passes
 
-    def test_hash_batch_runs_jobs_concurrently_in_order(self, tmp_path):
+    def test_pool_runs_jobs_concurrently_in_order(self, tmp_path):
         """
-        _hash_batch runs each job callable - whatever it is, hashing or not -
-        and returns results in input order.
+        The pool runs each job callable - whatever it is, hashing or not - and
+        hands back results in input order; results() is resumable.
         """
         paths, _, _ = self._make_files(tmp_path, 6)
         jobs: list[Callable[[Callable[[int], None]], str]] = [(lambda mon, p=p: f"STUB:{p}") for p in paths]
-        assert core_hashing._hash_batch(jobs, 3, core_hashing._Progress()) == [f"STUB:{p}" for p in paths]
+        pool = core_hashing._Pool(jobs, 3, core_hashing._Progress())
+        assert next(pool.results()) == f"STUB:{paths[0]}"
+        assert list(pool.results()) == [f"STUB:{p}" for p in paths[1:]]
+        pool.join()
+
+    def test_pool_close_cancels_the_queue_and_reports_the_resume_index(self):
+        """
+        Every job is submitted up front; close() lets the files in flight
+        finish, starts nothing more, and `taken` is the first job that never
+        started - where the controller resumes in the other mode.
+        """
+        gate = threading.Event()
+        started: list[int] = []
+
+        def make(i):
+            def job(mon):
+                started.append(i)
+                gate.wait(5)
+                mon(1)
+                return i
+
+            return job
+
+        pool = core_hashing._Pool([make(i) for i in range(6)], 2, core_hashing._Progress())
+        while len(started) < 2:
+            time.sleep(0.001)
+        assert pool.close() == 2
+        assert pool.taken == 2
+        assert pool.closed
+        gate.set()
+        assert list(pool.results()) == [0, 1]
+        pool.join()
+        assert sorted(started) == [0, 1], "queued jobs never started"
+
+    def test_pool_job_failure_cancels_the_run_at_once(self):
+        """
+        A job that raises stops every other job within a chunk - the run's
+        progress counter is cancelled from the pool thread - and keeps its
+        exception in `failure` for the controller: what results() raises first
+        is whatever is earliest in input order, here job 0's _Cancelled, and the
+        controller raises the failure in its place.
+        """
+        progress = core_hashing._Progress()
+        outcomes: dict[int, str] = {}
+
+        def make(i):
+            def job(mon):
+                if i == 1:
+                    outcomes[i] = "raised"
+                    raise OSError("disk gone")
+                try:
+                    for _ in range(500):
+                        mon(1)
+                        time.sleep(0.01)
+                except core_hashing._Cancelled:
+                    outcomes[i] = "cancelled"
+                    raise
+                outcomes[i] = "done"
+                return i
+
+            return job
+
+        pool = core_hashing._Pool([make(i) for i in range(3)], 3, progress)
+        start = time.perf_counter()
+        with pytest.raises(core_hashing._Cancelled):
+            list(pool.results())
+        pool.abort()
+        assert time.perf_counter() - start < 2.0, "no job hashed its 5 s file to the end"
+        assert isinstance(pool.failure, OSError)
+        assert outcomes == {0: "cancelled", 1: "raised", 2: "cancelled"}
 
     def test_probe_read_bw_skips_unreadable(self, tmp_path, monkeypatch):
         good = tmp_path / "g.bin"
@@ -340,18 +421,41 @@ class TestAdaptiveHashing:
     def test_interrupt_stops_in_flight_jobs_within_a_chunk(self, monkeypatch):
         """
         Parallel branch, 4 workers: job 0 on the warm-up thread, 2-4 on the
-        pool, 5-7 queued when job 1 raises. Every started job is cancelled at
-        its next chunk (none runs to its end) and every thread is joined
-        before the exception reaches the caller.
+        pool, 5-7 queued when job 1 raises - while the controller is still
+        waiting on job 0. Every started job is cancelled at its next chunk
+        (none runs to its end), the queued ones never start, and every thread
+        is joined before the exception reaches the caller.
         """
         self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
         monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # long enough to take job 0
         stub = self._StubJobs(8, raise_after=(1, 4))
+        start = time.perf_counter()
         with pytest.raises(KeyboardInterrupt):
             list(core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0))
+        assert time.perf_counter() - start < 2.0, "surfaced within a chunk, not after job 0's 5 s"
         assert stub.outcomes[1] == "raised"
-        assert {0, 2, 3, 4} <= set(stub.started)
+        assert {0, 2, 3, 4} <= set(stub.started) <= {0, 1, 2, 3, 4}
         assert all(stub.outcomes[i] == "cancelled" for i in stub.started if i != 1)
+        assert not any(t.is_alive() for t in stub.threads.values())
+
+    def test_pool_job_raising_surfaces_as_itself_while_the_runner_is_mid_file(self, monkeypatch):
+        """
+        A pool job's own exception reaches the consumer as that exception
+        promptly.
+        """
+        self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # takes job 0, a 5 s file
+        stub = self._StubJobs(6)
+
+        def boom(mon):
+            raise OSError("disk gone")
+
+        stub.jobs[2] = boom
+        start = time.perf_counter()
+        with pytest.raises(OSError, match="disk gone"):
+            list(core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0))
+        assert time.perf_counter() - start < 2.0
+        assert stub.outcomes[0] == "cancelled", "the runner's job was stopped, not hashed to its end"
         assert not any(t.is_alive() for t in stub.threads.values())
 
     def test_abandoned_run_leaves_no_worker_hashing(self, monkeypatch):
@@ -372,6 +476,28 @@ class TestAdaptiveHashing:
         assert stub.outcomes == {1: "cancelled"}
         assert stub.started == [1]
         assert not stub.threads[1].is_alive()
+
+    def test_abandoned_parallel_run_leaves_no_worker_hashing(self, monkeypatch):
+        """
+        Parallel path: job 1 is mid-file on the warm-up thread and 2-5 on the
+        pool, 6-7 queued, when the consumer takes job 0's result and drops the
+        iterator. Every job in flight is cancelled at its next chunk, the queued
+        ones never start, and no thread outlives the close.
+        """
+        self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # outlives job 0: takes job 1 too
+        stub = self._StubJobs(8)
+        stub.jobs[0] = lambda mon: mon(1) or 0
+        results = core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0)
+        assert isinstance(results, Generator)
+        assert next(results) == 0
+        time.sleep(0.05)  # the pool's workers have picked 2-5 by now
+        start = time.perf_counter()
+        results.close()
+        assert time.perf_counter() - start < 2.0, "closed within a chunk, not after the 5 s files"
+        assert set(stub.started) == {1, 2, 3, 4, 5}
+        assert stub.outcomes == dict.fromkeys(stub.started, "cancelled")
+        assert not any(t.is_alive() for t in stub.threads.values())
 
     def test_job_raising_on_the_warmup_thread_surfaces_to_the_consumer(self, monkeypatch):
         """
@@ -816,11 +942,16 @@ class TestAdaptiveHashing:
         )
         assert all(t is not timeline[0][2] for i, (_t0, _end, t) in timeline.items() if i)
 
-    # --- periodic re-measurement -----------------------------------------------
+    # --- periodic re-measurement
+    # -----------------------------------------------
     #
     # Every _AUTO_REMEASURE_SECONDS the controller measures the other mode on
-    # the next files and decides again. Zeroed here, it fires at every window
-    # or job boundary; the seams hand out one value per measurement.
+    # the next files and decides again. Zeroed here, with the pool's measurement
+    # floor at one byte, it fires at every result (parallel) or job boundary
+    # (sequential); the seams hand out one value per measurement. Stopping the
+    # pool drains the files in flight, so the durations below put the stop while
+    # the pool's first `workers` jobs are still running and the resume index is
+    # pinned.
 
     def _remeasuring(self, monkeypatch, *, seq_bws, read_multis, hash_bw=1000):
         self._force(monkeypatch, seq_bw=seq_bws[0], hash_bw=hash_bw, read_bw_multi=read_multis[0], cpu=8, recheck=1)
@@ -864,25 +995,39 @@ class TestAdaptiveHashing:
 
         return [make(i) for i in range(len(durations))], [1 + c for c in chunks], threads
 
-    def _run(self, jobs, sizes, calibrate=lambda: 1000.0):
-        return list(core_hashing.run_hash_jobs([f"/fake/{i}" for i in range(len(jobs))], sizes, jobs, calibrate))
+    def _run(self, jobs, sizes, calibrate=lambda: 1000.0, *, pause=0.0):
+        """
+        Drive the controller to the end. `pause` sleeps between results: it
+        holds the controller's next measurement back until the pool's workers
+        have taken whatever the queue had for them.
+        """
+        out = []
+        for result in core_hashing.run_hash_jobs([f"/fake/{i}" for i in range(len(jobs))], sizes, jobs, calibrate):
+            out.append(result)
+            if pause:
+                time.sleep(pause)
+        return out
 
     def test_parallel_run_remeasures_sequential_on_the_warmup_thread_and_keeps_order(self, monkeypatch):
         """
-        Running parallel, a re-measure hashes the next job(s) alone on the
-        warm-up thread, exactly as the warm-up did: a long one overlaps the
-        next window and its result still goes out first; a run of short ones
-        that uses up the job is handed over at the end. Output order is input
-        order throughout, and the pool carries on when parallel still wins.
+        Running parallel, a re-measure stops the pool's queue, lets the files
+        in flight finish and hashes the next job alone on the warm-up thread,
+        exactly as the warm-up did: a long one overlaps the next pool and its
+        result still goes out first; a run of short ones that uses up the job
+        is handed over at the end. Output order is input order throughout,
+        and a new pool carries on when parallel still wins.
         """
         seen = self._remeasuring(monkeypatch, seq_bws=[1e-3], read_multis=[4000])
-        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 5, then 10-13
-        calls = self._spy_batch(monkeypatch)
-        jobs, sizes, threads = self._timed_jobs([0.06, 0, 0, 0, 0, 0.06, 0, 0, 0, 0, 0, 0, 0, 0])
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 6, then 12-13
+        calls = self._spy_pool(monkeypatch)
+        # Pool 1 over 1-13: 1 is instant, so 2-5 are in flight when the
+        # controller - back from job 0 - stops it; 6-13 never start. Pool 2 over
+        # 7-13 likewise leaves 12-13 to the last warm-up.
+        jobs, sizes, threads = self._timed_jobs([0.06, 0, 0.1, 0.1, 0.1, 0.1, 0.06, 0, 0.1, 0.1, 0.1, 0.1, 0, 0])
         assert self._run(jobs, sizes) == list(range(14))
         runner = threads[0]
         assert runner is not threading.current_thread()
-        assert {i for i, t in threads.items() if t is runner} == {0, 5, 10, 11, 12, 13}
+        assert {i for i, t in threads.items() if t is runner} == {0, 6, 12, 13}
         assert calls == [4, 4]
         assert len(seen.seq) == 3
         assert len(seen.probes) == 1
@@ -890,38 +1035,41 @@ class TestAdaptiveHashing:
     def test_parallel_run_goes_sequential_when_the_remeasured_baseline_catches_up(self, monkeypatch):
         """
         PAR → SEQ: the re-measured sequential rate leaves the pool's own rate
-        under the margin, so the rest runs on the main thread - where each later
-        re-measure repeats the start-up measurement on the files ahead and, with
-        the aggregate collapsed, stays sequential.
+        under the margin, so the rest - from the first job the pool never
+        started - runs on the main thread, where each later re-measure repeats
+        the start-up measurement on the files ahead and, with the aggregate
+        collapsed, stays sequential.
         """
         seen = self._remeasuring(monkeypatch, seq_bws=[1e-3, 1e18], read_multis=[4000, 1e-3])
-        calls = self._spy_batch(monkeypatch)
-        jobs, sizes, threads = self._timed_jobs([0.01] * 8)
-        assert self._run(jobs, sizes) == list(range(8))
-        assert {i for i, t in threads.items() if t is threading.current_thread()} == {4, 5, 6, 7}
+        calls = self._spy_pool(monkeypatch)
+        # 0 ends first; by the time the paused consumer lets the controller
+        # judge it, 1-4 are in flight and 5-7 queued.
+        jobs, sizes, threads = self._timed_jobs([0.01, 0.1, 0.1, 0.1, 0.1, 0, 0, 0])
+        assert self._run(jobs, sizes, pause=0.02) == list(range(8))
+        assert {i for i, t in threads.items() if t is threading.current_thread()} == {5, 6, 7}
         assert calls == [4]
-        assert len(seen.seq) == 5  # start-up, the parallel re-measure, then a warm-up per sequential re-measure
-        assert len(seen.probes) == 4
+        assert len(seen.seq) == 4  # start-up, the parallel re-measure, then a warm-up per sequential re-measure
+        assert len(seen.probes) == 3
         lanes, companion = seen.probes[1]
-        assert lanes[0][0][0] == "/fake/5"
+        assert lanes[0][0][0] == "/fake/6"
         assert companion is not None
 
     def test_sequential_run_goes_parallel_when_the_reprobed_aggregate_opens_up(self, monkeypatch):
         """
         SEQ → PAR: the re-measure hashes the next job alone on the warm-up
         thread, probes the files after it beside that job and, finding the
-        volume rewarding concurrency after all, hands the rest to the pool -
+        volume rewarding concurrency after all, hands the rest to a pool -
         which starts while that job is still running and yields after it.
         """
         seen = self._remeasuring(monkeypatch, seq_bws=[1000, 1e-3], read_multis=[100, 4000])
-        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 2, then 7-10
-        calls = self._spy_batch(monkeypatch)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.03)  # takes job 0, then 2, then 8-10
+        calls = self._spy_pool(monkeypatch)
         calibrated: list[int] = []
-        jobs, sizes, threads = self._timed_jobs([0.06, 0.01, 0.06, 0, 0, 0, 0, 0, 0, 0, 0])
+        jobs, sizes, threads = self._timed_jobs([0.06, 0.01, 0.06, 0, 0.1, 0.1, 0.1, 0.1, 0, 0, 0])
         assert self._run(jobs, sizes, lambda: calibrated.append(1) or 1000.0) == list(range(11))
         runner = threads[0]
         assert {i for i, t in threads.items() if t is threading.current_thread()} == {1}
-        assert {i for i, t in threads.items() if t is runner} == {0, 2, 7, 8, 9, 10}
+        assert {i for i, t in threads.items() if t is runner} == {0, 2, 8, 9, 10}
         assert calls == [4]
         assert len(calibrated) == 2
         assert len(seen.seq) == 3
@@ -930,38 +1078,65 @@ class TestAdaptiveHashing:
         assert lanes[0][0][0] == "/fake/3"
         assert companion is not None
 
-    def test_window_demotes_below_the_collapse_line_not_within_noise(self, monkeypatch):
+    def test_pool_demotes_below_the_collapse_line_not_within_noise(self, monkeypatch):
         """
-        A window a little under the baseline is noise and the pool carries on; a
-        window too small to be a sample is not judged at all; one under the
-        collapse line demotes to sequential at once.
+        A measurement a little under the baseline is noise and the pool carries
+        on; a stretch under the measurement floor is not judged on its own but
+        folded into the next; one under the collapse line demotes to sequential
+        at once.
         """
-        self._force(monkeypatch, seq_bw=1000, hash_bw=1000, read_bw_multi=4000, cpu=8, recheck=1)
-        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MIN_BYTES", 100)
-        clock = SimpleNamespace(now=1000.0)  # virtual time: the window rates are exact
+        self._force(monkeypatch, seq_bw=1000, hash_bw=1000, read_bw_multi=4000, cpu=8, recheck=100)
+        clock = SimpleNamespace(now=1000.0)  # virtual time: the measured rates are exact
         monkeypatch.setattr(
             core_hashing,
             "time",
             SimpleNamespace(perf_counter=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s)),
         )
-        plan = iter([480, 470, 1, 400])  # bytes per half-second window: 0.96, 0.94, (no sample), 0.80 x the baseline
-        state = {"in_window": False}
+        # Bytes per result, half a second each: 0.96, 0.94, (under the floor), then 800 over 1 s = 0.80 x the baseline.
+        plan = iter([480, 470, 1, 799])
+        state = {"in_pool": False}
 
-        def batch(jobs, workers, progress):
-            state["in_window"] = True
-            progress.add(next(plan))
-            clock.now += 0.5
-            try:
-                return [job(lambda _n: None) for job in jobs]
-            finally:
-                state["in_window"] = False
+        class FakePool:
+            """
+            A pool that hands over one result per call, synchronously, feeding
+            the plan to the counter.
+            """
 
-        monkeypatch.setattr(core_hashing, "_hash_batch", batch)
+            def __init__(self, jobs, workers, progress):
+                self._jobs, self._progress = jobs, progress
+                self.taken, self.closed, self.failure = len(jobs), False, None
+                self._yielded = 0
+
+            def results(self):
+                while self._yielded < self.taken:
+                    job = self._jobs[self._yielded]
+                    self._yielded += 1
+                    self._progress.add(next(plan))
+                    clock.now += 0.5
+                    state["in_pool"] = True
+                    try:
+                        result = job(lambda _n: None)
+                    finally:
+                        state["in_pool"] = False
+                    yield result
+
+            def close(self):
+                self.closed = True
+                self.taken = self._yielded  # nothing in flight in a synchronous pool
+                return self.taken
+
+            def join(self):
+                pass
+
+            def abort(self):
+                pass
+
+        monkeypatch.setattr(core_hashing, "_Pool", FakePool)
         where: dict[int, bool] = {}
 
         def make(i):
             def job(mon):
-                where[i] = state["in_window"]
+                where[i] = state["in_pool"]
                 mon(1)
                 return i
 
@@ -969,18 +1144,23 @@ class TestAdaptiveHashing:
 
         jobs = [make(i) for i in range(20)]
         assert self._run(jobs, [1] * 20) == list(range(20))
-        assert [i for i in range(20) if where[i]] == list(range(16)), "four windows of four, then sequential"
+        assert [i for i in range(20) if where[i]] == list(range(4)), "four results in the pool, then sequential"
 
     def test_fast_demotion_lasts_until_the_next_remeasure(self, monkeypatch):
         """
-        A window under the baseline demotes at once; the next re-measure
-        probes again and, finding the aggregate still there, promotes.
+        A measurement under the collapse line demotes at once - the pool's
+        queue is cancelled and the files in flight finish - and the next
+        re-measure probes again and, finding the aggregate still there, starts
+        a new pool.
         """
         seen = self._remeasuring(monkeypatch, seq_bws=[1e18, 1e-3], read_multis=[1e30], hash_bw=1e18)
-        calls = self._spy_batch(monkeypatch)
-        jobs, sizes, threads = self._timed_jobs([0.01] * 17)
-        assert self._run(jobs, sizes, lambda: 1e18) == list(range(17))
-        assert {i for i, t in threads.items() if t is threading.current_thread()} == {8}
+        calls = self._spy_pool(monkeypatch)
+        # 8 workers: 0 ends first and is judged while 1-8 are in flight; 9 is
+        # the first job never started, so it is the one sequential job before
+        # the re-measure promotes again.
+        jobs, sizes, threads = self._timed_jobs([0.01] + [0.1] * 16)
+        assert self._run(jobs, sizes, lambda: 1e18, pause=0.02) == list(range(17))
+        assert {i for i, t in threads.items() if t is threading.current_thread()} == {9}
         assert calls == [8, 8]
         assert len(seen.probes) == 2
 
@@ -1168,8 +1348,8 @@ class TestGetHashes:
     def test_read_ahead_deep_sequential_budgeted_in_parallel_workers(self, tmp_path, monkeypatch):
         """
         The ring is deep on the sequential path (main thread, warm-up thread)
-        and the pool's share of the budget on _hash_batch's threads; an
-        explicit read_ahead wins over the policy.
+        and the pool's share of the budget on _Pool's threads; an explicit
+        read_ahead wins over the policy.
         """
         seen: list[int] = []
         real = core_hashing.get_hashes
@@ -1191,7 +1371,9 @@ class TestGetHashes:
             (lambda mon, p=str(f): core_hashing.get_hashes(p, [hashlib.md5], on_progress=mon)) for _ in range(4)
         ]
         monkeypatch.setattr(core_hashing, "READ_AHEAD_BUDGET", 16)
-        core_hashing._hash_batch(jobs, 2, progress)
+        pool = core_hashing._Pool(jobs, 2, progress)
+        list(pool.results())
+        pool.join()
         assert seen == [8] * 4  # 16 // 2 workers
         # Back on this thread the policy is still deep.
         assert core_hashing._current_read_ahead() == core_hashing.READ_AHEAD_DEEP

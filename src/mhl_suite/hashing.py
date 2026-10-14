@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     import io
@@ -82,9 +82,9 @@ HASH_CHUNK_SIZE = 1024 * 1024
 # a shared budget allows: READ_AHEAD_BUDGET split across the pool's workers,
 # clamped to [4, 64] - 4 or 8 workers still get 64 each, 16 get 32, never more
 # than 512 MiB in flight. The policy lives in a thread-local so callers' jobs
-# need not know which path the controller took: _hash_batch sets it on its
-# pool threads, everything else (the main thread, the sequential warm-up
-# thread) is deep.
+# need not know which path the controller took: _Pool sets it on its worker
+# threads, everything else (the main thread, the sequential warm-up thread) is
+# deep.
 READ_AHEAD_DEEP = 64
 READ_AHEAD_SHALLOW = 4
 READ_AHEAD_BUDGET = 512
@@ -278,7 +278,7 @@ def _hash_through_reader(
 #      the warm-up window has closed and while its last job is still hashing:
 #      that job IS one of the streams (its bytes count, one stream fewer is
 #      started, and a lane is held back to take its place should it end
-#      mid-probe), so the volume sees exactly a parallel window's N streams. The
+#      mid-probe), so the volume sees exactly the parallel pool's N streams. The
 #      others read through the production read path (get_hashes' reader ring, no
 #      hasher), each walking its own lane of adjacent files from the MIDDLE of
 #      the remaining job. The rate is the watch's estimate (see _RateWatch) -
@@ -306,16 +306,24 @@ def _hash_through_reader(
 # a 100 GB first file still overlaps with the rest; and a job the warm-up gets
 # through inside its window is never probed at all.
 #
+# The pool (_Pool) takes every remaining job up front, so `workers` files are in
+# flight until the jobs run out. The pool's rate is read off the progress feed
+# between results, over at least _AUTO_RECHECK_BYTES of progress, so every
+# figure is a true N-stream rate; one under the collapse line demotes to
+# sequential at once. Stopping the pool - demotion, re-measure - cancels its
+# queue and lets the files in flight finish.
+#
 # Conditions drift over a long run so every _AUTO_REMEASURE_SECONDS, at the next
-# window or job boundary and while enough work remains to be worth it, the
-# controller measures again and decides again with the same gates: running
-# parallel, the next job alone on the warm-up thread gives a fresh seq_bw to
-# hold the pool's own rate over the stretch against; running sequential, the
-# start-up measurement runs again on the files ahead - warm-up on the next job,
-# probe over the files after it. Nothing is thrown away either way, the pool is
-# never re-sized, and the measurement repeats at most once per interval. A warm
-# page cache can still fake the aggregate probe; the false-positive is harmless
-# on real solid-state storage and self-corrects on a spinning disk.
+# measurement (parallel) or job boundary (sequential) and while enough work
+# remains to be worth it, the controller measures again and decides again with
+# the same gates: running parallel, the next job alone on the warm-up thread
+# gives a fresh seq_bw to hold the pool's own rate over the stretch against;
+# running sequential, the start-up measurement runs again on the files ahead -
+# warm-up on the next job, probe over the files after it. Nothing is thrown away
+# either way, the pool is never re-sized, and the measurement repeats at most
+# once per interval. A warm page cache can still fake the aggregate probe; the
+# false-positive is harmless on real solid-state storage and self-corrects on a
+# spinning disk.
 
 # Below this total size, parallelism saves too little wall-time to bother probing.
 _AUTO_MIN_BYTES = 2 * 1024 * 1024 * 1024
@@ -357,7 +365,7 @@ _AUTO_WARMUP_MAX_SECONDS = 6.0
 # rate by more than this means the volume is seek-bound (a spinning disk):
 # genuine collapse is drastic (2-4x), so 0.9 keeps probe noise from ever reading
 # as collapse while still firing long before parallelism could win. The same
-# line demotes a running parallel window (see _AUTO_RECHECK_BYTES).
+# line demotes a running pool (see _AUTO_RECHECK_BYTES).
 _AUTO_SEEK_COLLAPSE = 0.9
 # Parallel throughput must beat the measured sequential rate by this factor
 # before it's worth spinning up threads. Deliberately small: past the
@@ -366,12 +374,16 @@ _AUTO_SEEK_COLLAPSE = 0.9
 # bus-capped USB SSD models ~1.14x and delivers ~1.2-1.3x - the probe's min()
 # bound is conservative).
 _AUTO_PARALLEL_MARGIN = 1.10
-# Parallel hashing runs in windows of this many bytes; each window's rate is
-# held against the sequential baseline so a volume that goes cold mid-run (warm
-# cache exhausted) is caught and demoted within one window.
+# The pool's rate is measured over stretches of at least this many bytes of
+# progress and each is held against the sequential baseline, so a volume that
+# goes cold mid-run (warm cache exhausted) is caught and demoted within one
+# measurement. The floor is what makes every figure a many-file, N-stream rate:
+# a run of sidecars between clips, or one file's slow stretch, can't close one
+# alone.
 _AUTO_RECHECK_BYTES = 8 * 1024 * 1024 * 1024
-# Every this many seconds of run time, at the next window or job boundary, the
-# controller measures again on the files ahead and decides again.
+# Every this many seconds of run time, at the next measurement (parallel) or
+# job boundary (sequential), the controller measures again on the files ahead
+# and decides again.
 _AUTO_REMEASURE_SECONDS = 300.0
 _AUTO_REMEASURE_MIN_REMAINING_SECONDS = 120.0
 # Never spin up more than this many workers regardless of core count.
@@ -385,8 +397,8 @@ class _Cancelled(BaseException):
     """
     Raised by a cancelled run's progress callback: the job unwinds at its next
     chunk. A BaseException so a job's per-file `except OSError` can't swallow
-    it. Never reaches a caller - the controller cancels only while unwinding
-    on an exception of its own.
+    it. Never reaches a caller - the run is cancelled only while unwinding on
+    an exception of its own, by the controller or by a pool job that raised.
     """
 
 
@@ -395,8 +407,8 @@ class _Progress:
     Thread-safe byte counter every job feeds per chunk (via its progress
     callback).
 
-    The controller reads deltas off it to time the sequential warm-up and each
-    parallel window - measurement rides on the real hashing work instead of
+    The controller reads deltas off it to time the sequential warm-up and the
+    pool's stretches - measurement rides on the real hashing work instead of
     separate throwaway reads.
 
     Also the run's stop signal: after cancel(), add() raises _Cancelled, so
@@ -460,34 +472,80 @@ def _warmup_seq_bw(watch: "_RateWatch", nbytes: int, elapsed: float) -> float:
     return watch.estimate(nbytes, elapsed)
 
 
-def _hash_batch(jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) -> "list[_T]":
+class _Pool(Generic[_T]):
     """
-    Run `jobs` and return their results in input order, up to `workers` at once.
+    The parallel stretch's handle: every remaining job submitted up front to
+    `workers` threads, results in input order.
 
-    ThreadPoolExecutor.map preserves order, so the manifest / report stays
-    deterministic regardless of which finishes first. `progress` (the
-    controller's byte counter) is handed to every job. An interrupt cancels the
-    run before the pool is joined, so it surfaces within a chunk rather than
-    after every running file has been hashed to its end.
+    The executor's FIFO queue keeps `workers` files in flight until the jobs run
+    out. `results()` hands over each job's result in input order as the earliest
+    unfinished one completes (at most `workers` results wait behind a slow file)
+    and is resumable. `close()` cancels the queue: nothing else starts, the
+    files in flight finish and are yielded, and `taken` becomes the resume index.
+
+    A job that raises cancels the run at once - every other job in flight, the
+    pool's and the warm-up runner's, stops within a chunk and nothing queued
+    starts - and `failure` keeps that exception for the controller, which may be
+    woken by a _Cancelled from the runner's job before it reaches the raising
+    future, and raises the failure in its place.
     """
-    if workers <= 1 or len(jobs) <= 1:
-        return [job(progress.add) for job in jobs]
 
-    pool = min(workers, len(jobs))
-    depth = _worker_read_ahead(pool)
+    __slots__ = ("_ex", "_futs", "_yielded", "closed", "failure", "taken")
 
-    def run(job: "HashJob[_T]") -> _T:
-        _read_ahead.depth = depth  # the pool's share of READ_AHEAD_BUDGET
-        return job(progress.add)
+    def __init__(self, jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) -> None:
+        self.closed = False
+        self.failure: BaseException | None = None
+        self._yielded = 0
+        size = max(1, min(workers, len(jobs)))
+        depth = _worker_read_ahead(size)
+        self._ex = ThreadPoolExecutor(max_workers=size)
 
-    with ThreadPoolExecutor(max_workers=pool) as ex:
-        try:
-            return list(ex.map(run, jobs))
-        except BaseException:
-            # In-flight jobs stop at their next chunk, queued ones never start.
-            progress.cancel()
-            ex.shutdown(cancel_futures=True)
-            raise
+        def run(job: "HashJob[_T]") -> _T:
+            _read_ahead.depth = depth  # the pool's share of READ_AHEAD_BUDGET
+            try:
+                return job(progress.add)
+            except BaseException as e:
+                if self.failure is None and not isinstance(e, _Cancelled):
+                    self.failure = e
+                progress.cancel()  # every job in flight stops at its next chunk
+                self._ex.shutdown(wait=False, cancel_futures=True)  # nothing queued starts
+                raise
+
+        self._futs: list[Future[_T]] = []
+        for job in jobs:
+            try:
+                self._futs.append(self._ex.submit(run, job))
+            except RuntimeError:
+                break  # a job has already failed and shut the queue: the run is unwinding
+        self.taken = len(self._futs)
+
+    def close(self) -> int:
+        """Start nothing more and return the resume index."""
+        self._ex.shutdown(wait=False, cancel_futures=True)
+        self.closed = True
+        # Workers take the queue in order, so the cancelled futures are a suffix.
+        self.taken = next((i for i, fut in enumerate(self._futs) if fut.cancelled()), len(self._futs))
+        return self.taken
+
+    def results(self) -> "Iterator[_T]":
+        """
+        Yield the results not handed over yet, in input order, waiting on the
+        earliest unfinished job.
+        """
+        while self._yielded < self.taken:
+            result = self._futs[self._yielded].result()
+            self._yielded += 1
+            yield result
+
+    def join(self) -> None:
+        """
+        Release the threads; prompt once every result has been handed over.
+        """
+        self._ex.shutdown(wait=True)
+
+    def abort(self) -> None:
+        """Unwinding on an exception, the run already cancelled."""
+        self._ex.shutdown(wait=True, cancel_futures=True)
 
 
 def calibrate_hash_bandwidth(factories: "list[Callable[[], Hasher]]") -> float:
@@ -555,8 +613,8 @@ def _probe_lanes(
     (the first from the lane's byte offset).
 
     Lane k is every N-th file from the MIDDLE onwards, so the N streams always
-    read N ADJACENT files at once - exactly the access pattern of a parallel
-    window, whose workers take consecutive jobs - and every stream owns about
+    read N ADJACENT files at once - exactly the access pattern of the parallel
+    pool, whose workers take consecutive jobs - and every stream owns about
     1/N of the job and never runs dry. Only files of at least
     _AUTO_PROBE_LANE_BYTES take part when the job has enough of them, so a card
     of clips with sidecars probes the clips; a job of small files probes them
@@ -921,6 +979,19 @@ def _measure(
     return warm, seq_bw, workers, parallel
 
 
+def _unwind(pool: "_Pool | None", e: BaseException) -> BaseException:
+    """
+    Unwinding on `e` with the run cancelled: join the pool, if any, and pick the
+    exception to raise.
+    """
+    if pool is None:
+        return e
+    pool.abort()
+    if isinstance(e, _Cancelled) and pool.failure is not None:
+        return pool.failure
+    return e
+
+
 def run_hash_jobs(
     paths: list[str], sizes: list[int], jobs: "list[HashJob[_T]]", calibrate: "Callable[[], float]"
 ) -> "Iterator[_T]":
@@ -929,10 +1000,10 @@ def run_hash_jobs(
     order, auto-tuning concurrency to the storage (see section comment).
 
     `paths[i]`/`sizes[i]` describe the file job `i` will read - they drive the
-    aggregate probe and carve the recheck windows - and `jobs[i]` does the
-    hashing (typically via get_hashes), reporting per-chunk bytes to the
-    progress callback it is handed (that feed is both the sequential warm-up
-    measurement and each window's re-check). `calibrate` is a zero-arg callable
+    aggregate probe and size the job - and `jobs[i]` does the hashing
+    (typically via get_hashes), reporting per-chunk bytes to the progress
+    callback it is handed (that feed is both the sequential warm-up
+    measurement and the pool's re-checks). `calibrate` is a zero-arg callable
     returning the in-RAM hash bandwidth (bytes/sec) the job loop sustains -
     usually calibrate_hash_bandwidth(factories) - invoked lazily, only past the
     small-job early-returns. Jobs may run on worker threads; a job that raises
@@ -959,6 +1030,7 @@ def run_hash_jobs(
     # keeps running while the probe, then the parallel pool (if any), work on
     # the rest. cap >= 2 past the early-return, so the probe always measures.
     warm_ex = ThreadPoolExecutor(max_workers=1)
+    pool: _Pool[_T] | None = None
     try:
         warm, seq_bw, workers, parallel = _measure(
             paths, sizes, jobs, 0, warm_ex, progress, hash_bw, cap, probe_n, front=False
@@ -971,47 +1043,32 @@ def run_hash_jobs(
         # is always the latest runner whose results go out.
         while pos < n:
             if parallel:
-                # Hash in windows so each can be held against the baseline: a
-                # window whose parallel throughput falls below the collapse line
-                # means the volume has gone cold/seek-bound - demote at once,
-                # until the next re-measure. The margin under the baseline is
-                # for noise: files differ ±20 % in read rate and a window's tail
-                # runs on fewer streams, while real collapse is 2-4x. Each
-                # window takes at least `workers` files so every worker has
-                # something to do even when files are large. Window rates come
-                # off the progress feed, so bytes a still-running runner job
-                # contributes during a window are counted rather than mistaken
-                # for parallel slowdown.
-                stretch_t, stretch_b = time.perf_counter(), progress.bytes
-                while pos < n:
-                    stop = pos
-                    acc = 0
-                    while stop < n and (acc < _AUTO_RECHECK_BYTES or (stop - pos) < workers):
-                        acc += sizes[stop]
-                        stop += 1
-                    mark = progress.bytes
-                    t0 = time.perf_counter()
-                    results = _hash_batch(jobs[pos:stop], workers, progress)
-                    elapsed = time.perf_counter() - t0
-                    yield from warm.results()  # the runner's last job ran alongside this window
-                    yield from results
-                    pos = stop
-                    got = progress.bytes - mark
-                    rate = got / elapsed if elapsed > 0 else float("inf")
-                    if got >= _AUTO_WARMUP_MIN_BYTES and rate < _AUTO_SEEK_COLLAPSE * seq_bw:
+                pool = _Pool(jobs[pos:], workers, progress)
+                stretch_t = mark_t = time.perf_counter()
+                stretch_b = mark_b = progress.bytes
+                par_recent: float | None = None  # set when a re-measure is due
+                yield from warm.results()  # the runner's last job ran alongside the pool's first files
+                for result in pool.results():
+                    yield result
+                    pos += 1
+                    got = progress.bytes - mark_b
+                    if pool.closed or got < _AUTO_RECHECK_BYTES:
+                        continue
+                    now = time.perf_counter()
+                    rate = got / (now - mark_t) if now > mark_t else float("inf")
+                    mark_t, mark_b = now, mark_b + got
+                    if rate < _AUTO_SEEK_COLLAPSE * seq_bw:
                         parallel = False
-                        break
-                    if pos < n and _remeasure_due(measured_at, total - progress.bytes, rate):
-                        # Re-measure the sequential side exactly as the warm-up
-                        # did and hold the pool's own rate over this stretch
-                        # against it.
-                        now = time.perf_counter()
+                        pool.close()
+                    elif _remeasure_due(measured_at, total - progress.bytes, rate):
                         par_recent = (progress.bytes - stretch_b) / (now - stretch_t) if now > stretch_t else rate
-                        warm, seq_bw = _warmup(jobs[pos:], warm_ex, progress)
-                        pos += warm.taken
-                        parallel = par_recent >= _AUTO_PARALLEL_MARGIN * seq_bw
-                        measured_at = time.perf_counter()
-                        break
+                        pool.close()
+                pool.join()
+                if par_recent is not None and pos < n:
+                    warm, seq_bw = _warmup(jobs[pos:], warm_ex, progress)
+                    pos += warm.taken
+                    parallel = par_recent >= _AUTO_PARALLEL_MARGIN * seq_bw
+                    measured_at = time.perf_counter()
             else:
                 # Sequential: the runner's in-flight job IS the pass, so drain it
                 # before carrying on here.
@@ -1033,12 +1090,15 @@ def run_hash_jobs(
                         measured_at = time.perf_counter()
                         break
         yield from warm.results()  # a re-measure's runner that took the last jobs
-    except BaseException:
-        # Ctrl+C, a job raising, or GeneratorExit from the consumer: stop the
-        # runner's job at its next chunk and join it.
+    except BaseException as e:
+        # Ctrl+C, a job raising, or GeneratorExit from the consumer: stop every
+        # in-flight job at its next chunk, start nothing more, join the threads.
         progress.cancel()
         warm_ex.shutdown(cancel_futures=True)
-        raise
+        failure = _unwind(pool, e)
+        if failure is e:
+            raise
+        raise failure from None
     finally:
         # Never blocks: any in-flight runner job finishes on its own thread and
         # its result is drained above.
@@ -1062,9 +1122,9 @@ def hash_files(
     constructors, xxhash constructors, or any third-party hasher such as
     blake3.blake3 - so callers are NOT limited to the suite's algorithm
     registry. `sizes[i]` is the byte size of `paths[i]` (callers usually already
-    have it from their own walk); the sizes drive the storage probe and the
-    recheck windows. `on_progress`, if given, receives per-chunk byte counts and
-    may be called from worker threads, so it must be thread-safe.
+    have it from their own walk); the sizes drive the storage probe and size the
+    job. `on_progress`, if given, receives per-chunk byte counts and may be
+    called from worker threads, so it must be thread-safe.
 
     An OSError from an unreadable file propagates to whoever consumes the
     iterator; files after the failed one are not hashed. To hash the good files
