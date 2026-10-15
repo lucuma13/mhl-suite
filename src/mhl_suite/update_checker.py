@@ -25,6 +25,9 @@ Features:
   - stdout/stderr are forced to UTF-8 on Windows, so non-ASCII paths survive
     redirection to a file, a pipe, or a CI log
   - opt out with <PACKAGE>_NO_UPDATE_CHECK=1, NO_UPDATE_CHECK=1, or in CI
+
+Self-contained by design: stdlib only (plus ``packaging``), no imports from the
+host package, so the file can be dropped into any project as-is.
 """
 # Copyright (c) 2026 Luis Gómez Gutiérrez. License: MIT.
 

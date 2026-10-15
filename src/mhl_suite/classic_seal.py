@@ -16,7 +16,7 @@ import contextlib
 import os
 import re
 import shlex
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import BinaryIO
@@ -367,7 +367,7 @@ def _claim_manifest(output_dir: str, base_name: str, moment: datetime) -> tuple[
 
 
 @contextlib.contextmanager
-def _writing(mhl_path: str) -> Iterator[None]:
+def _writing(mhl_path: str) -> Generator[None]:
     """
     Raise an OSError from writing the manifest as the SealError the CLI renders.
     """
@@ -551,13 +551,14 @@ def seal_classic(
     return SealResult(manifest_path=mhl_path, records=written, skipped=skipped, unreadable=unreadable)
 
 
-def _context_log(root: str, extra: str = "") -> str:
+def _context_log(root: str, extra: str = "", context: "Mapping[str, str] | None" = None) -> str:
     """
     The <log> text: seal context (OS, kernel, source filesystem/driver) - the
     recorded byte form of a name is only as meaningful as the filesystem that
-    reported it - followed by any caller provenance.
+    reported it - followed by any caller provenance. `context` stands in for
+    `root`'s own when the records describe another medium.
     """
-    parts = [f"{key}={value}" for key, value in seal_context(root).items()]
+    parts = [f"{key}={value}" for key, value in (context or seal_context(root)).items()]
     if extra:
         parts.append(extra)
     return "; ".join(parts)
@@ -574,13 +575,16 @@ def seal_classic_records(
     *,
     log: str = "",
     output_dir: "str | None" = None,
+    seal_context: "Mapping[str, str] | None" = None,
     on_line: "OnLine | None" = None,
 ) -> SealResult:
     """
     Write an MHL manifest for `root` from pre-computed records (paths relative
     to `root`, sizes and modification dates filled, entries in classic-
     representable formats with their hashdate). Returns the SealResult; raises
-    SealError when the seal cannot proceed. `on_line` as for seal_classic.
+    SealError when the seal cannot proceed. `seal_context` replaces `root`'s own
+    in the <log> when the records describe another medium. `on_line` as for
+    seal_classic.
     """
     root = _sealable_root(root)
     output_dir = _resolve_output_dir(root, output_dir)
@@ -594,7 +598,9 @@ def seal_classic_records(
     # The manifest's paths are relative to its own directory, which may be an
     # ancestor of `root`.
     placed = (replace(r, path=relative_posix(os.path.join(root, r.path), output_dir)) for r in records)
-    written = _write_manifest(fd, mhl_path, iso_timestamp(op_start), _context_log(root, log), placed, on_line)
+    written = _write_manifest(
+        fd, mhl_path, iso_timestamp(op_start), _context_log(root, log, seal_context), placed, on_line
+    )
     if on_line is not None:
         on_line(f"Created MHL: {mhl_path}")
     return SealResult(manifest_path=mhl_path, records=written)

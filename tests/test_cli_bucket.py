@@ -1,0 +1,243 @@
+"""
+`mhl verify gs://…` and `mhl generate gs://…` through the CLI, over the fake
+gcloud on PATH: the rendering, the exit codes, the refusals of every other verb
+and of the options a bucket has no use for, and the prerequisite errors.
+"""
+
+import os
+import re
+
+import pytest
+
+from mhl_suite.classic_seal import seal_classic
+from tests.helpers import make_tree, sealed_tree, upload_tree
+
+CARD = {"Clips/a.mov": b"aaaa", "Clips/b.mov": b"bbbbbb", "notes.txt": b"n"}
+URL = "gs://bkt/show/A001"
+
+
+@pytest.fixture
+def bucket(fake_gcloud, tmp_path):
+    """CARD sealed with md5 and uploaded under URL in the fake bucket `bkt`."""
+    bucket = fake_gcloud.bucket("bkt")
+    upload_tree(bucket, sealed_tree(tmp_path / "local" / "A001", CARD), "show/A001")
+    return bucket
+
+
+class TestVerifyBucket:
+    def test_a_clean_prefix_reads_as_a_local_history(self, mhl, bucket):
+        rc, out, err = mhl(["verify", URL])
+        assert (rc, err) == (0, "")
+        assert out == f"✅ ASC MHL verified: {URL}\n✨️ All MHL manifests have been successfully verified.\n"
+        rc, out, _ = mhl(["verify", URL, "-v"])
+        assert rc == 0
+        assert "[OK] Clips/a.mov  md5: 74b87337454200d4d33f80c4663dc5e5" in out
+
+    def test_a_failure_renders_its_findings_and_exit_code(self, mhl, bucket):
+        bucket.put("show/A001/Clips/a.mov", b"AAAA")
+        rc, _, err = mhl(["verify", URL])
+        assert rc == 11
+        assert f"❌ ASC MHL verification failed: {URL}" in err
+        assert "[ERROR] hash mismatch: Clips/a.mov" in err
+        assert "❌ Verification failed for some of the MHL files." in err
+
+    def test_recursive_takes_every_history_under_the_prefix(self, mhl, fake_gcloud, tmp_path):
+        bucket = fake_gcloud.bucket("bkt")
+        upload_tree(bucket, sealed_tree(tmp_path / "local" / "A001", CARD), "show/day/A001")
+        upload_tree(bucket, sealed_tree(tmp_path / "local" / "B002", {"x.txt": b"x"}), "show/day/B002")
+        rc, out, _ = mhl(["verify", "-r", "gs://bkt/show/day"])
+        assert rc == 0
+        assert out.splitlines()[:2] == [
+            "✅ ASC MHL verified: gs://bkt/show/day/A001",
+            "✅ ASC MHL verified: gs://bkt/show/day/B002",
+        ]
+        rc, _, err = mhl(["verify", "gs://bkt/show/day"])  # without -r: the prefix itself holds no History
+        assert rc == 30
+        assert "'gs://bkt/show/day' has no ASC MHL history" in err
+
+    def test_an_unknown_prefix_is_not_found(self, mhl, bucket):
+        rc, _, err = mhl(["verify", "gs://bkt/show/Z999"])
+        assert (rc, err) == (2, "Error: 'gs://bkt/show/Z999' not found\n")
+
+
+class TestVerifyBucketClassic:
+    def test_a_classic_manifest_in_the_bucket_renders_as_a_local_one(self, mhl, fake_gcloud, tmp_path):
+        root = tmp_path / "local" / "A001"
+        make_tree(root, CARD)
+        assert seal_classic(os.fspath(root), ["md5"]).code == 0
+        (manifest,) = (p.name for p in root.glob("*.mhl"))
+        bucket = fake_gcloud.bucket("bkt")
+        upload_tree(bucket, root, "show/A001")
+        rc, out, err = mhl(["verify", URL])
+        assert (rc, err) == (0, "")
+        assert out == f"✅ MHL verified: {URL}/{manifest}\n✨️ All MHL manifests have been successfully verified.\n"
+        bucket.put("show/A001/Clips/a.mov", b"AAAA")
+        rc, _, err = mhl(["verify", URL])
+        assert rc == 11
+        assert f"❌ Verification failed: {URL}/{manifest}" in err
+        assert "[ERROR] hash mismatch: Clips/a.mov" in err
+
+
+class TestGenerateClassicBucket:
+    def test_writes_a_classic_mhl_at_the_prefix_that_verify_then_reads(self, mhl, fake_gcloud):
+        bucket = fake_gcloud.bucket("bkt")
+        for name, data in CARD.items():
+            bucket.put(f"show/RAW/{name}", data)
+        url = "gs://bkt/show/RAW"
+        rc, out, err = mhl(["generate", "classic", url, "-v"])
+        assert (rc, err) == (0, "")
+        assert "[OK] Clips/a.mov  md5: 74b87337454200d4d33f80c4663dc5e5" in out
+        assert re.search(rf"^Created MHL: {url}/RAW_\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}Z\.mhl$", out, re.MULTILINE)
+        (manifest,) = (n for n in bucket.names("show/RAW") if n.endswith(".mhl"))
+        rc, out, _ = mhl(["verify", url])
+        assert (rc, out.splitlines()[0]) == (0, f"✅ MHL verified: gs://bkt/{manifest}")
+        assert mhl(["generate", "classic", url])[1:] == ("", "")  # quiet on success, as on a drive
+
+    def test_output_goes_to_a_parent_prefix(self, mhl, fake_gcloud):
+        bucket = fake_gcloud.bucket("bkt")
+        for name, data in CARD.items():
+            bucket.put(f"show/RAW/{name}", data)
+        rc, out, err = mhl(["generate", "classic", "gs://bkt/show/RAW", "-o", "gs://bkt/show", "-v"])
+        assert (rc, err) == (0, "")
+        assert "[OK] RAW/Clips/a.mov  md5: 74b87337454200d4d33f80c4663dc5e5" in out
+        assert re.search(r"^Created MHL: gs://bkt/show/RAW_\S+\.mhl$", out, re.MULTILINE)
+        (manifest,) = (n for n in bucket.names("show") if n.endswith(".mhl"))
+        assert manifest.startswith("show/RAW_")
+        assert mhl(["verify", "gs://bkt/show"])[0] == 0
+
+    def test_the_seals_own_refusals_name_the_bucket(self, mhl, fake_gcloud):
+        bucket = fake_gcloud.bucket("bkt")
+        bucket.put("show/RAW/Clips/a.mov", b"aaaa")
+        bucket.put("show/RAW/empty.txt", b"")
+        rc, _, err = mhl(["generate", "classic", "gs://bkt/show/RAW"])
+        assert rc == 2
+        assert err == "Error: 'empty.txt' is empty and cannot be sealed\n  Exclude them with: -e /empty.txt\n"
+        assert mhl(["generate", "classic", "gs://bkt/show/RAW", "-e", "/empty.txt"])[0] == 0
+        rc, _, err = mhl(["generate", "classic", "gs://bkt/show/NOTHING"])
+        assert (rc, err) == (2, "Error: 'gs://bkt/show/NOTHING' not found\n")
+
+    def test_an_object_without_md5hash_aborts(self, mhl, fake_gcloud):
+        bucket = fake_gcloud.bucket("bkt")
+        bucket.put("show/RAW/Clips/a.mov", b"aaaa", composite=True)
+        rc, _, err = mhl(["generate", "classic", "gs://bkt/show/RAW"])
+        assert rc == 1
+        assert err.startswith("Error: 'gs://bkt/show/RAW/Clips/a.mov' carries no md5Hash\n")
+        assert bucket.names("show/RAW") == ["show/RAW/Clips/a.mov"]
+
+
+class TestGenerateBucket:
+    def test_appends_a_generation_and_names_it_under_verbose(self, mhl, bucket):
+        bucket.put("show/A001/Clips/new.mov", b"nn")
+        rc, out, err = mhl(["generate", URL, "-v"])
+        assert (rc, err) == (0, "")
+        assert "[NEW] Clips/new.mov" in out
+        assert "[OK] Clips/a.mov  md5: 74b87337454200d4d33f80c4663dc5e5" in out
+        assert re.search(rf"^Created new generation: {URL}/ascmhl/0002_A001_\S+\.mhl$", out, re.MULTILINE)
+        assert mhl(["verify", URL])[0] == 0
+        assert mhl(["generate", URL])[1:] == ("", "")  # quiet on success, as on a drive
+
+    def test_a_failure_is_reported_and_recorded(self, mhl, bucket):
+        bucket.put("show/A001/Clips/a.mov", b"AAAA")
+        rc, out, _ = mhl(["generate", URL])
+        assert rc == 11
+        assert "[ERROR] hash mismatch: Clips/a.mov" in out
+        assert len([n for n in bucket.names("show/A001/ascmhl") if n.endswith(".mhl")]) == 2
+
+    def test_an_object_without_md5hash_aborts(self, mhl, bucket):
+        bucket.put("show/A001/Clips/a.mov", b"aaaa", composite=True)
+        rc, _, err = mhl(["generate", URL])
+        assert rc == 1
+        assert err.startswith(
+            f"Error: '{URL}/Clips/a.mov' carries no md5Hash\n  GCS stores no md5 for a composite upload."
+        )
+        rc, _, err = mhl(["verify", URL])  # verify reports it per file instead
+        assert rc == 11
+        assert "[ERROR] cannot verify Clips/a.mov: object carries no md5Hash" in err
+
+
+class TestBucketArguments:
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["diff", "gs://bkt/x"],
+            ["xsd", "gs://bkt/x"],
+            ["flatten", "gs://bkt/x", "dest"],
+            ["flatten", ".", "gs://bkt/x"],
+            ["refactor", "gs://bkt/x"],
+            ["refactor", "classic", "report.txt", "--root", "gs://bkt/x"],
+            ["rename", "gs://bkt/a", "gs://bkt/b"],
+            ["verify", ".", "--root", "gs://bkt/x"],
+        ],
+    )
+    def test_every_other_verb_refuses_a_bucket_url_by_name(self, mhl, argv):
+        rc, _, err = mhl(argv)
+        assert rc == 2
+        assert "is a bucket URL; only `mhl verify` and `mhl generate` take one" in err
+
+    @pytest.mark.parametrize(
+        ("argv", "reason"),
+        [
+            (["verify", URL, "--report"], "--report writes the report into the verified directory"),
+            (["verify", URL, "--directory-hashes"], "--directory-hashes is not available for a bucket"),
+            (["verify", URL, "-a", "xxh64"], "a bucket can only be verified by md5"),
+            (["verify", URL, "-a", "all"], "a bucket can only be verified by md5"),
+            (["generate", URL, "-a", "xxh64"], "a bucket can only be verified by md5"),
+            (["generate", URL, "--directory-hashes"], "--directory-hashes is not available for a bucket"),
+            (["generate", "classic", URL, "-a", "xxh64"], "a bucket can only be sealed by md5"),
+            (["generate", "classic", URL, "-a", "md5,xxh64"], "a bucket can only be sealed by md5"),
+            (["generate", "classic", URL, "-a", "null"], "a bucket can only be sealed by md5"),
+            (
+                ["generate", "classic", URL, "-o", "."],
+                "-o '.' is a directory; a classic MHL of a bucket prefix goes to",
+            ),
+            (
+                ["generate", "classic", ".", "-o", "gs://bkt/x"],
+                "-o 'gs://bkt/x' names a bucket; a classic MHL of a dir",
+            ),
+            (
+                ["generate", "classic", URL, "-o", "gs://bkt/show/A001/Clips"],
+                "is not the sealed prefix or one of its parents",
+            ),
+            (["generate", "classic", URL, "-o", "gs://other/show"], "is not in the sealed prefix's bucket"),
+            (["verify", "gs://"], "names no bucket"),
+            (["generate", "gs://bkt/a/../b"], "is not a plain prefix"),
+        ],
+    )
+    def test_options_a_bucket_has_no_use_for_are_usage_errors(self, mhl, argv, reason):
+        rc, _, err = mhl(argv)
+        assert (rc, reason in err) == (2, True)
+
+    def test_md5_is_the_one_algorithm_accepted(self, mhl, bucket):
+        assert mhl(["verify", URL, "-a", "md5"])[0] == 0
+        assert mhl(["generate", URL, "-a", "md5"])[0] == 0
+        assert mhl(["generate", "classic", URL, "-a", "md5"])[0] == 0
+
+    def test_a_bare_bucket_url_names_the_verbs(self, mhl):
+        rc, _, err = mhl(["gs://bkt/x"])
+        assert rc == 2
+        assert "'gs://bkt/x' is a bucket prefix; name the verb:" in err
+        assert "mhl verify gs://bkt/x" in err
+        assert "mhl generate classic gs://bkt/x" in err
+
+    def test_without_gcloud_the_prerequisite_is_named(self, mhl, tmp_path, monkeypatch):
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        rc, _, err = mhl(["verify", URL])
+        assert (rc, err) == (
+            2,
+            f"Error: '{URL}' needs the gcloud CLI on PATH\n  Install it: https://cloud.google.com/sdk/docs/install\n",
+        )
+
+    def test_not_logged_in_is_said_with_the_login_hint(self, mhl, bucket, monkeypatch):
+        monkeypatch.setenv("MHL_FAKE_GCS_NO_ACCOUNT", "1")
+        rc, _, err = mhl(["generate", URL])
+        assert (rc, err) == (1, "Error: gcloud is not logged in\n  Run: gcloud auth login\n")
+
+
+class TestBucketProgress:
+    def test_a_terminal_shows_phase_labels_and_no_paced_bar(self, mhl_tty, live_bars, bucket):
+        """User, 2026-10-15: phase labels on the status line only - nothing to pace a bar with."""
+        assert mhl_tty(["verify", URL])[0] == 0
+        assert mhl_tty(["generate", URL])[0] == 0
+        verify_bar, generate_bar = live_bars
+        assert (verify_bar.paced, verify_bar._shown) == (False, ("comparing…", "dim"))
+        assert (generate_bar.paced, generate_bar._shown) == (False, ("appending generation 1/1…", "dim"))

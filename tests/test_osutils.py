@@ -114,6 +114,17 @@ class TestToTerminalSep:
         monkeypatch.setattr(osutils.os, "sep", "/")
         assert osutils.to_terminal_sep("[OK] sub/b.bin") == "[OK] sub/b.bin"
 
+    def test_a_bucket_url_keeps_its_slashes_on_windows(self, monkeypatch):
+        """
+        A line naming a bucket URL is no local path: left alone whatever the
+        separator.
+        """
+        monkeypatch.setattr(osutils.os, "sep", "\\")
+        assert (
+            osutils.to_terminal_sep("✅ ASC MHL verified: gs://bkt/show/A001")
+            == "✅ ASC MHL verified: gs://bkt/show/A001"
+        )
+
 
 class FakeStream:
     """A TerminalStream double: a TTY or not, with an optionally exploding isatty."""

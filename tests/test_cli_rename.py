@@ -2,7 +2,8 @@
 
 import shutil
 
-from tests.helpers import make_tree, seal_helper
+from mhl_suite.testing import seal_helper
+from tests.helpers import make_tree
 
 
 def generated_card(mhl, tmp_path, spec):

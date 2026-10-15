@@ -2,8 +2,7 @@
 Cross-platform OS / filesystem helpers.
 
 Portable wrappers over platform-specific quirks, shared by every engine and
-CLI of the suite so the tools cannot drift. Not part of the public API - the
-public surface of mhl-suite is its three CLIs.
+CLI of the suite so the tools cannot drift.
 
 The concerns that live here:
   * Host identity - friendly_hostname(): the human-facing machine name.
@@ -140,6 +139,22 @@ class DirNode:
                 yield from sorted(node.files, key=lambda f: sort_key(os.path.basename(f[1])))
 
 
+class TreeWalk(Protocol):
+    """
+    The walk seam of the ASC MHL engines: walk_tree's signature. verify and
+    generate take any callable of this shape in place of the filesystem walk.
+    """
+
+    def __call__(
+        self,
+        root: str,
+        *,
+        skip: "Callable[[str, str, bool], bool]",
+        stop_at: "Container[str]" = ...,
+        on_skip: "OnSkip | None" = ...,
+    ) -> DirNode: ...
+
+
 def walk_tree(
     root: str,
     *,
@@ -217,8 +232,13 @@ def _stat_or_none(path: str) -> "os.stat_result | None":
 
 
 def to_terminal_sep(text: str) -> str:
-    """Convert forward slashes to the platform separator for terminal display; a no-op where os.sep is already '/'."""
-    return text.replace("/", os.sep) if os.sep != "/" else text
+    """
+    Convert forward slashes to the platform separator for terminal display; a
+    no-op where os.sep is already '/' or for a cloud URL.
+    """
+    if os.sep == "/" or "gs://" in text:
+        return text
+    return text.replace("/", os.sep)
 
 
 def relative_posix(path: str, base: str) -> str:

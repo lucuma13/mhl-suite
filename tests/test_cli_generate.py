@@ -11,6 +11,7 @@ import pytest
 
 from mhl_suite.ascmhl_history import load_history
 from mhl_suite.cli import mhl as mhl_tool
+from mhl_suite.cli import toolkit
 from tests.helpers import make_tree
 
 
@@ -208,7 +209,7 @@ class TestGenerateProgress:
         out = io.StringIO()
         monkeypatch.setattr(sys, "stdout", out)
         before = (signal.getsignal(signal.SIGTSTP), signal.getsignal(signal.SIGCONT))
-        bar = mhl_tool._Bar(mhl_tool._GENERATE_ASC_HEADING)
+        bar = toolkit.Bar(mhl_tool._GENERATE_ASC_HEADING)
         while_stopped = []
 
         def stopped(pid, signum):  # what the terminal shows while the process is stopped

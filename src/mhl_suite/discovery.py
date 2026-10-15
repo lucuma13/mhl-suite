@@ -678,6 +678,25 @@ def _verify_ascmhl_item(
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
+# What a verify produced away from discovery stands for (mhl_suite.bucket):
+# an ASC MHL History, a classic manifest, or a standalone ASC MHL manifest met
+# where a classic one was expected - each with its discovered kind's table.
+VerifiedKind = Literal["asc", "classic", "standalone"]
+_KIND_TABLES: "dict[str, dict[int, tuple[str, str]]]" = {
+    "asc": _ASCMHL_VERIFY_RESULTS,
+    "classic": _CLASSICMHL_RESULTS,
+    "standalone": _STANDALONE_ASC_RESULTS,
+}
+
+
+def verify_status_line(report: VerifyReport, label: str, verbose: bool, kind: VerifiedKind = "asc") -> StatusLine:
+    """
+    The StatusLine of a verify whose report was produced away from discovery,
+    rendered exactly as a discovered item of `kind` is.
+    """
+    return StatusLine(_KIND_TABLES[kind], report.code, label, render_verify_tagged(report, verbose))
+
+
 # -----------------------------------------------------------------------------
 # diff_item - per-item dispatch
 # -----------------------------------------------------------------------------

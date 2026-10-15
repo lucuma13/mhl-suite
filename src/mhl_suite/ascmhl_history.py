@@ -66,6 +66,9 @@ from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_el
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
+    from mhl_suite.osutils import TreeWalk
+    from mhl_suite.verify import Digests
+
 ASCMHL_FOLDER = "ascmhl"
 CHAIN_FILENAME = "ascmhl_chain.xml"
 
@@ -775,14 +778,16 @@ class _DiskScan(DiskIndex):
     One scandir pass over the managed data set, shared by the hash and
     completeness phases so a verify walks (and stats) the tree exactly once.
     Lookups are verify.DiskIndex's (literal bytes, then an unambiguous NFC
-    match; a miss falls back to resolve_on_disk).
+    match; a miss falls back to resolve_on_disk). `walk` is the walk seam
+    (osutils.TreeWalk): the filesystem walk, or a bucket's listing.
     """
 
-    def __init__(self, root: Path, ignore: IgnoreMatcher) -> None:
+    def __init__(self, root: Path, ignore: IgnoreMatcher, walk: "TreeWalk | None" = None) -> None:
         super().__init__()
-        self.tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=self.on_skip)
+        self.tree = (walk or walk_tree)(os.fspath(root), skip=_ignored_by(ignore), on_skip=self.on_skip)
         for abs_path, rel, stat_result in self.tree.ordered_files():
             self.add(rel, abs_path, stat_result.st_size)
+        self.dirs = {node.rel for node in self.tree.walk() if node.rel}
 
 
 def _completeness_entries(
@@ -813,10 +818,12 @@ def _completeness_entries(
         if r.path in verifiable_paths:
             continue
         allow_fallback = recorded_identities[unicodedata.normalize("NFC", r.path)] == 1
-        # Directories never appear in the file scan, and a differently-cased
-        # recorded spelling can miss it - resolve_on_disk settles both.
+        # Directories never appear in the file scan, so the walked directories
+        # are consulted first; a differently-cased recorded spelling can miss
+        # either, which resolve_on_disk settles.
         if (
-            disk.resolve(r.path, allow_fallback) is None
+            not (r.is_directory and r.path in disk.dirs)
+            and disk.resolve(r.path, allow_fallback) is None
             and resolve_on_disk(str(root), r.path.replace("/", os.sep), dir_index, allow_fallback) is None
         ):
             entries.append(VerifyEntry(path=r.path, status=Status.MISSING, is_directory=r.is_directory))
@@ -866,6 +873,8 @@ def verify_ascmhl(
     history: "History | None" = None,
     manifest: "str | Path | None" = None,
     directory_hashes: bool = False,
+    walk: "TreeWalk | None" = None,
+    digests: "Digests | None" = None,
 ) -> VerifyReport:
     """
     Verify the managed data set rooted at `root_path` (the media directory,
@@ -918,13 +927,14 @@ def verify_ascmhl(
     # One disk scan feeds both phases: the hash phase resolves paths and sizes
     # from it instead of stat-ing each record, and the completeness pass reuses
     # it instead of walking again.
-    disk = _DiskScan(root, ignore)
+    disk = _DiskScan(root, ignore, walk)
     entries = verify_core.verify_records(
         root,
         file_records,
         selection=selection,
         on_progress=on_progress,
         resolved=disk.resolve,
+        digests=digests,
     )
 
     # --- ASC-only policy: completeness of the rest of the recorded set -------

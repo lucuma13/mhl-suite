@@ -767,7 +767,7 @@ class TestDiskScanIdentityAmbiguity:
 
     def _scan(self, monkeypatch, rows):
         stubbed = [("/vol/" + rel, rel, types.SimpleNamespace(st_size=size)) for rel, size in rows]
-        tree = types.SimpleNamespace(ordered_files=lambda: iter(stubbed))
+        tree = types.SimpleNamespace(ordered_files=lambda: iter(stubbed), walk=lambda: iter(()))
         monkeypatch.setattr(verify, "walk_tree", lambda root, skip, on_skip: tree)
         # A real (empty) matcher - the stub above never consults it.
         ignore = verify.IgnoreMatcher(verify.History(root=Path("/vol"), generations=[]))

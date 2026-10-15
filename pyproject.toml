@@ -4,7 +4,7 @@ requires = [ "hatchling" ]
 
 [project]
 name = "mhl-suite"
-version = "2.0.0.dev0"
+version = "2.0.0.dev1"
 description = "One tool to rule all MHL manifests"
 readme = "README.md"
 keywords = [
@@ -14,6 +14,8 @@ keywords = [
   "checksum",
   "classic-mhl",
   "flat-mhl",
+  "gcs",
+  "google-cloud-storage",
   "legacy-mhl",
   "md5",
   "media-hash-list",
@@ -41,7 +43,7 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-  "lxml>=6.1.2",
+  "lxml>=6.1.3",
   "packaging>=26.3",
   "pathspec>=1.1.1",
   "pyuca>=1.2",

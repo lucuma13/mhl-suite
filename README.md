@@ -52,6 +52,7 @@ Verify MHL files:
 mhl verify path/to/file.mhl
 mhl verify path/to/ascmhl/
 mhl verify -r path/to/directory/               # every manifest in the tree
+mhl verify -r gs://bucket/path/to/prefix/         # for GCS buckets
 ```
 
 Create a report after verification:
@@ -68,6 +69,7 @@ Create or extend an ASC MHL history (`generate` is `generate asc`):
 
 ```bash
 mhl generate path/to/directory/
+mhl generate gs://bucket/path/to/prefix/                      # for GCS buckets
 ```
 
 Write a classic MHL of a directory:
@@ -76,6 +78,7 @@ Write a classic MHL of a directory:
 mhl generate classic path/to/directory/
 mhl generate classic -a md5 -a xxh64 path/to/directory/         # use both MD5 and xxh64 algorithms
 mhl generate classic -o path/to/output/mhl path/to/directory/   # write the MHL into a parent directory
+mhl generate classic gs://bucket/path/to/prefix/                # for GCS buckets
 ```
 
 Build an MHL from a ShotPut Pro or OffShoot transfer report(s) (`refactor` is `refactor asc`):

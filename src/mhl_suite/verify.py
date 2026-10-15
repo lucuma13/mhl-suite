@@ -42,12 +42,17 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import HashCheck
 from mhl_suite.osutils import resolve_on_disk
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from mhl_suite.hashing import Hasher
 
 # -----------------------------------------------------------------------------
 # The semantic result model
@@ -310,12 +315,17 @@ def _null_entry(record: FileRecord, actual_size: "int | None") -> VerifyEntry:
     return VerifyEntry(path=record.path, status=Status.OK, existence_only=True)
 
 
+# The hash seam: what hands the engine a file's digests.
+Digests = Callable[[str, "list[Callable[[], Hasher]]"], list[str]]
+
+
 def _hash_job(
     record: FileRecord,
     candidate: str,
     checks: "list[HashCheck]",
     actual_size: "int | None",
     on_progress: "Callable[[int], None] | None",
+    digests: "Digests | None" = None,
 ) -> "hashing.HashJob[VerifyEntry]":
     """
     Build the controller job that hashes `candidate` once (read-once across all
@@ -323,17 +333,20 @@ def _hash_job(
     becomes an IO-error outcome so a thread-pool worker reports rather than
     tearing down the whole verify.
     """
+    factories = [c.algorithm.factory for c in checks]
 
     def job(mon: "Callable[[int], None]") -> VerifyEntry:
         try:
-            digests = hashing.get_hashes(
-                candidate, [c.algorithm.factory for c in checks], on_progress=hashing.chain_progress(on_progress, mon)
-            )
+            if digests is None:
+                progress = hashing.chain_progress(on_progress, mon)
+                computed = hashing.get_hashes(candidate, factories, on_progress=progress)
+            else:
+                computed = digests(candidate, factories)
         except (ValueError, OSError) as exc:
             return VerifyEntry(path=record.path, status=Status.ERROR, error=ErrorKind.IO, detail=str(exc))
         comparisons = [
             HashComparison(tag=c.tag, expected=c.expected, computed=d, ok=c.matches(d))
-            for c, d in zip(checks, digests, strict=True)
+            for c, d in zip(checks, computed, strict=True)
         ]
         status = Status.OK if all(c.ok for c in comparisons) else Status.MISMATCH
         return VerifyEntry(
@@ -355,6 +368,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     size_only: bool = False,
     on_progress: "Callable[[int], None] | None" = None,
     resolved: "Callable[[str, bool], tuple[str, int] | None] | None" = None,
+    digests: "Digests | None" = None,
 ) -> list[VerifyEntry]:
     """
     Verify `records` against the tree rooted at `base_dir` and return one
@@ -374,6 +388,9 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     e.g. ASC MHL's disk scan) - a hit skips this function's per-record resolve
     and stat; a None falls back to them, so lookups the walk can't answer
     (case-insensitive spellings) still resolve.
+
+    `digests` answers for each resolved path's digests in place of hashing its
+    bytes. The jobs then run in order on the calling thread.
 
     Path matching is byte-exact first, with an NFC-equivalence fallback that
     only fires when it cannot guess wrong: a record whose identity is shared by
@@ -476,7 +493,7 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
         results.append(None)
         deferred_paths.append(candidate)
         deferred_sizes.append(actual_size if actual_size is not None else 0)
-        deferred_jobs.append(_hash_job(record, candidate, checks, actual_size, on_progress))
+        deferred_jobs.append(_hash_job(record, candidate, checks, actual_size, on_progress, digests))
         if calibrate_factories is None:
             # Calibrate the storage probe against the first deferred job's
             # format set.
@@ -486,9 +503,13 @@ def verify_records(  # noqa: C901 - flat per-record classification ladder, not n
     # hashing.* resolved through the module object so test monkeypatches bite.
     if calibrate_factories is not None:
         factories = calibrate_factories
-        hashed = hashing.run_hash_jobs(
-            deferred_paths, deferred_sizes, deferred_jobs, lambda: hashing.calibrate_hash_bandwidth(factories)
-        )
+        hashed: Iterable[VerifyEntry]
+        if digests is not None:  # nothing to read: no storage to probe or pace
+            hashed = (job(lambda _n: None) for job in deferred_jobs)
+        else:
+            hashed = hashing.run_hash_jobs(
+                deferred_paths, deferred_sizes, deferred_jobs, lambda: hashing.calibrate_hash_bandwidth(factories)
+            )
         for slot, outcome in zip(deferred_slots, hashed, strict=True):
             results[slot] = outcome
 

@@ -29,8 +29,10 @@ from lxml import etree
 from mhl_suite import ascmhl_history, discovery, osutils
 from mhl_suite.ascmhl_ops import flatten_ascmhl
 from mhl_suite.cli import mhl as mhl_tool
+from mhl_suite.cli import toolkit
+from mhl_suite.testing import seal_helper
 from mhl_suite.verify import VERIFY_ALL, HashComparison, RenderedLine, Status, VerifyEntry, VerifyReport
-from tests.helpers import _sensitive_fs, get_hash, make_multi_hash_mhl, make_package, make_tree, seal_helper
+from tests.helpers import _sensitive_fs, get_hash, make_multi_hash_mhl, make_package, make_tree
 
 # -----------------------------------------------------------------------------
 # Module-level helpers
@@ -1772,14 +1774,14 @@ class TestClassicMhlVerifyDispatch:
 
 
 class TestTerminalOutput:
-    """Colour, stream routing and the per-manifest status line (_log, _render_status)."""
+    """Colour, stream routing and the per-manifest status line (log, _render_status)."""
 
     def test_log_routes_through_console(self, capsys):
         """
-        When a console object is passed, _log uses console.print, not print().
+        When a console object is passed, log uses console.print, not print().
         """
         console = FakeConsole()
-        mhl_tool._log("hello", colour="", stream=None, console=console)
+        toolkit.log("hello", colour="", stream=None, console=console)
         assert "hello" in console.getvalue()
         # Nothing should have leaked to the real stdout/stderr.
         captured = capsys.readouterr()
@@ -1788,14 +1790,14 @@ class TestTerminalOutput:
 
     def test_log_colours_a_stream_that_supports_it(self, monkeypatch, capsys):
         """Colour reaches a stream supports_color approves of - a TTY, or FORCE_COLOR."""
-        monkeypatch.setattr(mhl_tool, "supports_color", lambda stream: True)
-        mhl_tool.log_error("boom")
-        assert f"{mhl_tool.RED}boom{mhl_tool.RESET}" in capsys.readouterr().err
+        monkeypatch.setattr(toolkit, "supports_color", lambda stream: True)
+        toolkit.log_error("boom")
+        assert f"{toolkit.RED}boom{toolkit.RESET}" in capsys.readouterr().err
 
     def test_log_stays_plain_when_stream_lacks_colour(self, monkeypatch, capsys):
         """Piped output (or NO_COLOR) must not be littered with escape sequences."""
-        monkeypatch.setattr(mhl_tool, "supports_color", lambda stream: False)
-        mhl_tool.log_error("boom")
+        monkeypatch.setattr(toolkit, "supports_color", lambda stream: False)
+        toolkit.log_error("boom")
         err = capsys.readouterr().err
         assert "boom" in err
         assert "\033[" not in err
@@ -1804,7 +1806,7 @@ class TestTerminalOutput:
         """The env var reaches the write; nothing is frozen at import time."""
         monkeypatch.setenv("NO_COLOR", "1")
         monkeypatch.setattr(mhl_tool.sys.stderr, "isatty", lambda: True)
-        mhl_tool.log_warning("careful")
+        toolkit.log_warning("careful")
         assert "\033[" not in capsys.readouterr().err
 
     def test_status_success_goes_to_stdout(self, capsys):
@@ -1843,7 +1845,7 @@ class TestTerminalOutput:
         A passing item's notice is a finding, so stderr - but plain, even where
         colour is on.
         """
-        monkeypatch.setattr(mhl_tool, "supports_color", lambda stream: True)
+        monkeypatch.setattr(toolkit, "supports_color", lambda stream: True)
         mhl_tool._render_status(_status(0, _finding("Verified with size-only checks.")))
         assert capsys.readouterr() == ("✅ MHL verified: manifest.mhl\n", "Verified with size-only checks.\n")
 
@@ -1852,11 +1854,11 @@ class TestTerminalOutput:
         The positive control: a failing item's findings are red; its progress
         stays plain.
         """
-        monkeypatch.setattr(mhl_tool, "supports_color", lambda stream: True)
+        monkeypatch.setattr(toolkit, "supports_color", lambda stream: True)
         mhl_tool._render_status(_status(11, _progress("[OK] a.bin"), _finding("[ERROR] hash mismatch: b.bin")))
         captured = capsys.readouterr()
         assert captured.out == "[OK] a.bin\n"
-        assert f"{mhl_tool.RED}[ERROR] hash mismatch: b.bin{mhl_tool.RESET}\n" in captured.err
+        assert f"{toolkit.RED}[ERROR] hash mismatch: b.bin{toolkit.RESET}\n" in captured.err
 
     def test_combined_log_keeps_the_write_order(self, monkeypatch):
         """

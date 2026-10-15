@@ -19,6 +19,7 @@ from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite.algorithms import ALGORITHMS, asc_canonical_name
+from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
 from mhl_suite.hashing import get_hashes
 
 
@@ -62,11 +63,20 @@ def make_tree(root: Path, spec: dict):
             p.write_bytes(content)
 
 
-def seal_helper(mhl, path: Path, algo="md5"):
-    """Seal a directory and return the manifest path."""
-    rc, _, _ = mhl(["generate", "classic", str(path), "-a", algo])
-    assert rc == 0
-    return next(path.glob("*.mhl"))
+def sealed_tree(root: Path, spec: dict, *, algorithms=("md5",), **options) -> Path:
+    """`spec` under `root` with a History the real generate engine wrote."""
+    make_tree(root, spec)
+    assert generate_ascmhl(root, GenerateOptions(algorithms=algorithms, **options)).generate_code == 0
+    return root
+
+
+def upload_tree(bucket, root: Path, prefix: str) -> None:
+    """
+    Every file of `root` as an object of the fake `bucket` under `prefix`, its
+    mtime preserved as an upload does.
+    """
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        bucket.put(f"{prefix}/{path.relative_to(root).as_posix()}", path.read_bytes(), mtime=path.stat().st_mtime)
 
 
 def make_mhl_with_size(dest_dir: Path, filename: str, content: bytes, size_override: str | None = None) -> Path:
@@ -148,26 +158,6 @@ def make_asc_package(root: Path, generations: list[list[str]], ignore_patterns: 
     chain = '<?xml version="1.0" encoding="UTF-8"?>\n<ascmhlchain>\n' + "\n".join(chain_entries) + "\n</ascmhlchain>\n"
     (ascmhl_dir / "ascmhl_chain.xml").write_text(chain)
     return Path(root)
-
-
-def make_mhl(dest_dir: Path, entries: list[dict]) -> Path:
-    """
-    Write a minimal MHL referencing the given entries.
-
-    Each entry dict must contain 'file', 'size', and 'md5'. Used by symlink
-    tests that build manifests by hand.
-    """
-    root = etree.Element("hashlist", version="1.1")
-    for e in entries:
-        h = etree.SubElement(root, "hash")
-        etree.SubElement(h, "file").text = e["file"]
-        etree.SubElement(h, "size").text = e["size"]
-        etree.SubElement(h, "lastmodificationdate").text = "2025-01-01T00:00:00Z"
-        etree.SubElement(h, "md5").text = e["md5"]
-        etree.SubElement(h, "hashdate").text = "2025-01-01T00:00:00Z"
-    mhl = dest_dir / "manual.mhl"
-    etree.ElementTree(root).write(str(mhl), xml_declaration=True, encoding="UTF-8")
-    return mhl
 
 
 def make_multi_hash_mhl(dest_dir: Path, filename: str, content: bytes, hashes: dict[str, str]) -> Path:

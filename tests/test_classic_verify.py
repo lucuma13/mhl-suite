@@ -13,8 +13,9 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import classic_verify, hashing
+from mhl_suite.testing import seal_helper
 from mhl_suite.verify import ErrorKind, verify_records
-from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree, seal_helper
+from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree
 
 
 class TestVerify:

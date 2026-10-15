@@ -31,6 +31,8 @@ from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_el
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from mhl_suite.verify import Digests
+
 
 class UnreadableManifestError(MhlError):
     """
@@ -228,6 +230,8 @@ def verify_classic(
     algorithm: "str | list[str] | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     parsed: "ParsedManifest | None" = None,
+    resolved: "Callable[[str, bool], tuple[str, int] | None] | None" = None,
+    digests: "Digests | None" = None,
 ) -> VerifyReport:
     """
     Verify each file listed in `mhl_file` against its stored hash and return a
@@ -239,14 +243,17 @@ def verify_classic(
 
     `algorithm` selects which recorded hash(es) to check: None (the fastest
     recorded), "all" (every recorded hash), or a list of format names (see
-    _resolve_selection); a bad selection raises ValueError. `on_progress`
-    is forwarded to the engine (per-chunk byte counts; may fire from worker
+    _resolve_selection); a bad selection raises ValueError. `on_progress` is
+    forwarded to the engine (per-chunk byte counts; may fire from worker
     threads, so it must be thread-safe).
 
-    Report codes (see _exit_codes.ExitCode): 0 clean, 10
-    missing only, 11 hash-mismatch/error (wins over missing). Well-formed XML
-    that is not an MHL manifest raises NotManifestError for the caller to
-    present.
+    `resolved` and `digests` are the engine's media-side seams. The defaults
+    read the disk; mhl_suite.bucket answers both from a bucket listing, so a
+    classic manifest among the objects is verified by the same code.
+
+    Report codes (see _exit_codes.ExitCode): 0 clean, 10 missing only, 11
+    hash-mismatch/error (wins over missing). Well-formed XML that is not an MHL
+    manifest raises NotManifestError for the caller to present.
     """
     selection = _resolve_selection(algorithm)
 
@@ -260,6 +267,8 @@ def verify_classic(
         parsed.records,
         selection=selection,
         on_progress=on_progress,
+        resolved=resolved,
+        digests=digests,
     )
 
     notices = _weak_check_notices(parsed.records, entries)

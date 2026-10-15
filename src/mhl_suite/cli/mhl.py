@@ -26,23 +26,16 @@ code is the first non-zero one across the manifests verified; diff's likewise.
 import argparse
 import contextlib
 import os
-import signal
 import sys
 from datetime import datetime
-from functools import partial
 from importlib.metadata import metadata
 from itertools import groupby
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Protocol, TextIO
-
-from rich.console import Console, Group
-from rich.live import Live
-from rich.progress import BarColumn, Progress, TextColumn
-from rich.text import Text
+from typing import TYPE_CHECKING, NamedTuple
 
 from mhl_suite import __version__
-from mhl_suite._exit_codes import WARNINGS, ExitCode, SignalExit
+from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.algorithms import (
     ASC_NAMES,
     CLASSIC_NAMES,
@@ -53,8 +46,25 @@ from mhl_suite.algorithms import (
 from mhl_suite.ascmhl_generate import DEFAULT_ALGORITHM, GenerateOptions, generate_ascmhl
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER
 from mhl_suite.ascmhl_ops import flatten_ascmhl
+from mhl_suite.bucket import MD5, generate_bucket, seal_bucket, verify_bucket
 from mhl_suite.classic_seal import DEFAULT_ALGORITHM as CLASSIC_DEFAULT_ALGORITHM
 from mhl_suite.classic_seal import seal_classic
+from mhl_suite.cli.toolkit import (
+    ORANGE,
+    RED,
+    add_exclude_arguments,
+    existing,
+    fail,
+    gather_exclude_patterns,
+    install_signal_handlers,
+    interrupted,
+    live_bar,
+    log,
+    log_error,
+    log_success,
+    log_warning,
+    make_parser,
+)
 from mhl_suite.discovery import (
     AscmhlHistory,
     DiscoveredItem,
@@ -69,9 +79,11 @@ from mhl_suite.discovery import (
     schema_check_file,
     schema_targets,
     verify_item,
+    verify_status_line,
 )
 from mhl_suite.errors import MhlError
-from mhl_suite.osutils import not_found_message, supports_color, to_terminal_sep, unreadable_message
+from mhl_suite.gcloud import BucketUrl, GcloudStore, is_bucket_url
+from mhl_suite.osutils import not_found_message, to_terminal_sep
 from mhl_suite.refactor_mhl import (
     REPORT,
     ResolvedSources,
@@ -108,153 +120,13 @@ from mhl_suite.verify import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
-    from types import FrameType
+    from collections.abc import Callable, Generator, Iterable
 
-    # What signal.getsignal hands back and signal.signal takes: a handler, a
-    # SIG_* constant, or None for one not installed from Python.
-    _SignalHandler = Callable[[int, FrameType | None], object] | int | None
+    from mhl_suite.cli.toolkit import Bar, ConsoleLike, NullBar
 
 # -----------------------------------------------------------------------------
-# Terminal colours
+# Report lines
 # -----------------------------------------------------------------------------
-# The codes are unconditional; whether they are actually emitted is decided per
-# write by osutils.supports_color(), which suppresses colour when the stream is
-# not a TTY and honours NO_COLOR / FORCE_COLOR.
-
-RED = "\033[0;31m"
-ORANGE = "\033[38;5;208m"
-RESET = "\033[0m"
-
-
-# -----------------------------------------------------------------------------
-# Logging helpers
-# -----------------------------------------------------------------------------
-# When a rich Progress bar is active, bare print()/sys.stderr.write() calls
-# would tear through the live display. Callers that hold a Progress instance
-# pass its console here via the `console` parameter so all terminal output is
-# routed through rich's rendering pipeline instead.
-
-
-class _ConsoleLike(Protocol):
-    """
-    Structural type for the `console` argument threaded through this module.
-
-    Output is routed through a rich Console when a progress bar is live, but the
-    only method ever used is .print(). Typing against this minimal Protocol
-    rather than the concrete rich Console keeps the annotation honest about what
-    is required and lets the test doubles (e.g. FakeConsole) satisfy it without
-    an `Any` escape hatch or a cast. markup/highlight/soft_wrap are declared
-    keyword-only so their call sites stay type-checked; msg is positional-only
-    so a single-positional double like FakeConsole conforms.
-    """
-
-    def print(self, msg: object, /, *, markup: bool = ..., highlight: bool = ..., soft_wrap: bool = ...) -> None: ...
-
-
-def _log(
-    msg: str,
-    *,
-    colour: str,
-    stream: TextIO | None,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    """
-    Print to a stream with colour, or route through a rich Console.
-
-    If `console` is a rich Console instance, output is routed through it so the
-    live progress bar is not disrupted. A write to stderr flushes stdout first:
-    stdout is block-buffered when it is not a terminal, and the flush keeps a
-    combined log (2>&1) in the order the lines were written.
-    """
-    if console is not None:
-        # markup=False: filenames contain bracket sequences (e.g. "[26_163234]")
-        # that rich would misinterpret as markup tags. highlight=False: prevents
-        # rich auto-colouring numbers/paths. soft_wrap=True: rich would
-        # otherwise break a long path at the console width with real newlines,
-        # splitting it on copy.
-        console.print(msg, markup=False, highlight=False, soft_wrap=True)
-        return
-    if stream is sys.stderr:
-        sys.stdout.flush()
-    if colour and stream is not None and supports_color(stream):
-        print(f"{colour}{msg}{RESET}", file=stream)
-    else:
-        print(msg, file=stream)
-
-
-def log_success(
-    msg: str,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    _log(msg, colour="", stream=sys.stdout, console=console)
-
-
-def log_warning(
-    msg: str,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    _log(msg, colour=ORANGE, stream=sys.stderr, console=console)
-
-
-def log_error(
-    msg: str,
-    console: "_ConsoleLike | None" = None,
-) -> None:
-    _log(msg, colour=RED, stream=sys.stderr, console=console)
-
-
-# -----------------------------------------------------------------------------
-# Errors and report lines
-# -----------------------------------------------------------------------------
-
-
-def fail(error: "Exception | str") -> int:
-    """
-    Present an engine error and return the exit code to end with: the error's
-    own for an MhlError, else USAGE. The caller exits with it.
-    """
-    sys.stderr.write(f"Error: {error}\n")
-    return int(error.code) if isinstance(error, MhlError) else int(ExitCode.USAGE)
-
-
-class Signalled(KeyboardInterrupt):
-    """
-    SIGTERM, raised in the main thread by the handler install_signal_handlers()
-    sets. A KeyboardInterrupt, so the one `except` for Ctrl+C unwinds both the
-    same way; `code` is the SignalExit to end with.
-    """
-
-    def __init__(self, code: SignalExit) -> None:
-        super().__init__(code.name)
-        self.code = code
-
-
-_SIGNAL_WORDS = {SignalExit.SIGINT: "interrupted", SignalExit.SIGTERM: "terminated"}
-
-
-def install_signal_handlers() -> None:
-    """
-    Make SIGTERM unwind like Ctrl+C (Signalled). A signal the parent ignores
-    stays ignored.
-    """
-    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
-        signal.signal(signal.SIGTERM, _raise_signalled)
-
-
-def _raise_signalled(*_: object) -> None:
-    raise Signalled(SignalExit.SIGTERM)
-
-
-def interrupted(exc: BaseException, note: str = "", console: "_ConsoleLike | None" = None) -> int:
-    """
-    Present the signal `exc` stands for and return the exit code to end with.
-    The caller exits with it.
-    """
-    code = exc.code if isinstance(exc, Signalled) else SignalExit.SIGINT
-    word = _SIGNAL_WORDS[code]
-    log_error(f"{word}: {note}" if note else word, console=console)
-    return int(code)
 
 
 def print_lines(lines: "Iterable[str]") -> None:
@@ -266,14 +138,14 @@ def print_lines(lines: "Iterable[str]") -> None:
         print(to_terminal_sep(line))
 
 
-def line_sink(verbose: bool, console: "_ConsoleLike | None" = None) -> "OnLine | None":
+def line_sink(verbose: bool, console: "ConsoleLike | None" = None) -> "OnLine | None":
     """
     Where an engine that streams sends each entry's line as it happens: stdout
     under -v - through `console` while a progress bar is live - else None.
     """
     if not verbose:
         return None
-    return lambda line: _log(to_terminal_sep(line), colour="", stream=sys.stdout, console=console)
+    return lambda line: log(to_terminal_sep(line), colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
@@ -288,7 +160,7 @@ def line_sink(verbose: bool, console: "_ConsoleLike | None" = None) -> "OnLine |
 _LOGGERS = {"success": log_success, "warning": log_warning}  # anything else is an error
 
 
-def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> None:
+def _render_status(sl: StatusLine, console: "ConsoleLike | None" = None) -> None:
     """
     Render one orchestrator StatusLine to the terminal. The lines under it go by
     their own kind, not by the manifest's outcome: findings to stderr - in the
@@ -301,229 +173,20 @@ def _render_status(sl: StatusLine, console: "_ConsoleLike | None" = None) -> Non
     for finding, run in groupby(sl.lines, key=attrgetter("finding")):
         text = to_terminal_sep("\n".join(line.text for line in run))
         if finding:
-            _log(text, colour=colour, stream=sys.stderr, console=console)
+            log(text, colour=colour, stream=sys.stderr, console=console)
         else:
-            _log(text, colour="", stream=sys.stdout, console=console)
+            log(text, colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
-# Progress bar helpers
+# Progress bar hooks
 # -----------------------------------------------------------------------------
-# One byte-paced bar per run, for every verb that hashes, and only on a
-# terminal: off one, _live_bar yields a _NullBar whose methods do nothing and
-# whose console is None, so callers run one code path.
+# One byte-paced bar per run, named by the verb.
 
 
 _VERIFY_HEADING = "🔎 Verifying… "
 _GENERATE_ASC_HEADING = "📝 Generating… "
 _GENERATE_CLASSIC_HEADING = "🔏 Generating… "
-
-# Frames that stand in for the heading's emoji until the total arrives: the
-# lens tilting right then left. Both glyphs are two cells wide, so the text
-# after them holds still.
-_SCAN_FRAMES = ("🔎", "🔍")
-_SCAN_INTERVAL = 0.35  # seconds per frame
-_PAUSED = "paused"
-_RESUME_HINT = "type 'fg' to resume"
-_ORANGE_STYLE = "color(208)"  # ORANGE, as rich spells it
-
-
-def _verdict_style(code: int) -> str:
-    """The colour a finished bar takes from the run's exit code."""
-    if code == 0:
-        return "green"
-    return _ORANGE_STYLE if code in WARNINGS else "red"
-
-
-def _signal_of(exc: BaseException) -> SignalExit:
-    """The signal a KeyboardInterrupt stands for."""
-    return exc.code if isinstance(exc, Signalled) else SignalExit.SIGINT
-
-
-class _Bar:
-    """
-    A rich Live display: a label over a byte-paced bar. Until given a total, the
-    heading's emoji wiggles as a magnifier and the bar sits empty. `finish`
-    fixes the frame that stays when the run ends.
-
-    Live + Group(Text, Progress) rather than two Progress tasks because rich
-    renders all columns on every task row - there is no per-task column
-    visibility. This keeps the label line and the bar line clean.
-    """
-
-    def __init__(self, heading: str) -> None:
-        # no_color is passed explicitly so the display answers to the same
-        # predicate as our own ANSI writes; rich's built-in NO_COLOR handling
-        # keys off the variable merely being present.
-        self.console = Console(file=sys.stdout, force_terminal=True, no_color=not supports_color(sys.stdout))
-        self.heading = heading
-        self.label = Text()
-        self._status = Text()
-        self._shown = ("scanning…", "dim")  # the running label, put back after a pause
-        self._scanning = True
-        self._finished = False
-        self._paused = False
-        self._previous: dict[int, _SignalHandler] = {}  # the signal handlers in place before start()
-        self._bar = BarColumn(bar_width=None, complete_style="green", finished_style="green")
-        self.progress = Progress(self._bar, TextColumn("{task.percentage:>5.1f}%"), console=self.console)
-        # A placeholder total of 1 keeps the bar still and empty; rich pulses
-        # a task whose total is None.
-        self._task = self.progress.add_task(" ", total=1)
-        self.live = self._live()
-        self.show(*self._shown)
-
-    def _live(self) -> Live:
-        # transient is decided when the display ends.
-        return Live(console=self.console, refresh_per_second=20, transient=True, get_renderable=self._render)
-
-    def _render(self) -> Group:
-        line = self.label
-        if self._scanning:
-            frame = _SCAN_FRAMES[int(self.console.get_time() / _SCAN_INTERVAL) % len(_SCAN_FRAMES)]
-            _, _, rest = self.heading.partition(" ")
-            line = Text.assemble((f"{frame} {rest}", "bold"), self._status)
-        return Group(line, self.progress)
-
-    # -- lifecycle -------------------------------------------------------------
-
-    def start(self) -> None:
-        """Begin the display and take over SIGTSTP/SIGCONT while it is live."""
-        if hasattr(signal, "SIGTSTP"):
-            self._previous = {s: signal.getsignal(s) for s in (signal.SIGTSTP, signal.SIGCONT)}
-            signal.signal(signal.SIGTSTP, self._on_stop)
-            signal.signal(signal.SIGCONT, self._on_continue)
-        self.live.start()
-
-    def stop(self) -> None:
-        """
-        End the display, giving the signals back. The last frame stays when the
-        bar ever paced work; a bar that never got a total is cleared instead.
-        """
-        for signum, handler in self._previous.items():
-            if handler is not None:
-                signal.signal(signum, handler)
-        self._previous = {}
-        if self.paced and not self._finished:
-            self.finish(0)
-        self.live.transient = not self.paced
-        self.live.stop()
-
-    @property
-    def paced(self) -> bool:
-        """Whether the bar was ever given a total."""
-        return not self._scanning
-
-    # -- the label -------------------------------------------------------------
-
-    def _set_label(self, text: str, style: str) -> None:
-        self._status = Text(text, style=style)
-        self.label = Text.assemble((self.heading, "bold"), self._status)
-
-    def show(self, text: str, style: str = "cyan") -> None:
-        """Rewrite the label line: the heading, then `text` in `style`."""
-        self._shown = (text, style)
-        self._set_label(text, style)
-
-    def finish(self, code: int = 0, label: str = "done") -> None:
-        """
-        Fix the frame that stays: `label` in place of the item, the bar in the
-        colour of `code`'s severity.
-        """
-        if self._finished:
-            return
-        self._finished = True
-        style = _verdict_style(code)
-        self._bar.complete_style = self._bar.finished_style = style
-        self._set_label(label, style)
-
-    def interrupted(self, exc: BaseException) -> None:
-        """The frame of a run a signal stopped."""
-        code = _signal_of(exc)
-        self.finish(int(code), _SIGNAL_WORDS[code])
-
-    # -- pause / resume (SIGTSTP, SIGCONT) -------------------------------------
-
-    def _on_stop(self, _signum: int, _frame: object) -> None:
-        """SIGTSTP: leave the frame, a line under it saying how to come back, then stop for real."""
-        self._paused = True
-        self._set_label(_PAUSED, _ORANGE_STYLE)
-        self.live.transient = False
-        self.live.stop()
-        self.console.print(Text(_RESUME_HINT, style=_ORANGE_STYLE))
-        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTSTP)
-        # Back here on SIGCONT (fg) - or at once where the kernel discards a stop
-        # (an orphaned process group, say under a script runner): the display
-        # comes back either way, SIGCONT's own handler then has nothing to do.
-        self._on_continue(signal.SIGCONT, None)
-
-    def _on_continue(self, _signum: int, _frame: object) -> None:
-        """SIGCONT (fg): a fresh bar below the shell's lines, the label as it was."""
-        if not self._paused:
-            return
-        self._paused = False
-        signal.signal(signal.SIGTSTP, self._on_stop)
-        self._set_label(*self._shown)
-        self.live = self._live()
-        self.live.start()
-
-    # -- progress --------------------------------------------------------------
-
-    def total(self, n: int) -> None:
-        """
-        Pace the bar against `n` bytes and stop the wiggle. Zero keeps it
-        wiggling.
-        """
-        if n:
-            self._scanning = False
-            self.progress.update(self._task, total=n)
-
-    def advance(self, n: int) -> None:
-        """Add `n` bytes read; thread-safe, so hashing workers call it."""
-        self.progress.advance(self._task, n)
-
-    def reach(self, n: int) -> None:
-        """Set the bytes done outright."""
-        self.progress.update(self._task, completed=n)
-
-
-class _NullBar:
-    """_Bar's stand-in off a terminal."""
-
-    console = None
-
-    def show(self, text: str, style: str = "cyan") -> None: ...
-    def finish(self, code: int = 0, label: str = "done") -> None: ...
-    def interrupted(self, exc: BaseException) -> None: ...
-    def total(self, n: int) -> None: ...
-    def advance(self, n: int) -> None: ...
-    def reach(self, n: int) -> None: ...
-
-
-@contextlib.contextmanager
-def _live_bar(heading: str) -> "Iterator[_Bar | _NullBar]":
-    """
-    A live _Bar for the duration of the block on a terminal. Its last frame
-    stays on screen afterwards, since a run that takes hours is read long after
-    it ended: the caller's `finish(code)` verdict, else "done"; the signal's
-    word when one stopped the run part way; "failed" when an error did. A bar
-    that never got a total is cleared.
-    """
-    if not sys.stdout.isatty():
-        yield _NullBar()
-        return
-    bar = _Bar(heading)
-    bar.start()
-    try:
-        yield bar
-    except KeyboardInterrupt as exc:
-        bar.interrupted(exc)
-        raise
-    except BaseException:
-        bar.finish(int(ExitCode.ERROR), "failed")
-        raise
-    finally:
-        bar.stop()
 
 
 class _HashingHooks(NamedTuple):
@@ -536,15 +199,15 @@ class _HashingHooks(NamedTuple):
 
 
 @contextlib.contextmanager
-def _hashing_progress(heading: str, path: str, verbose: bool) -> "Iterator[_HashingHooks]":
+def _hashing_progress(heading: str, path: str, verbose: bool) -> "Generator[_HashingHooks]":
     """
-    The hooks for one generate run under a _live_bar: pulsing while the engine
+    The hooks for one generate run under a live_bar: pulsing while the engine
     walks the tree, then named after the root and byte-paced from the moment it
     reports the volume it is about to hash (on_total). -v lines go through the
     bar's console, so they print above it.
     """
     name = os.path.basename(os.path.abspath(path))
-    with _live_bar(heading) as bar:
+    with live_bar(heading) as bar:
 
         def on_total(n: int) -> None:
             bar.total(n)
@@ -558,29 +221,19 @@ def _hashing_progress(heading: str, path: str, verbose: bool) -> "Iterator[_Hash
 # -----------------------------------------------------------------------------
 
 
-def _existing(value: str) -> Path:
-    """
-    `value` resolved absolute, or the usage error for a path that does not
-    exist.
-    """
-    src = Path(value).resolve()
-    if not src.exists():
-        raise argparse.ArgumentTypeError(not_found_message(str(src)))
-    return src
-
-
 def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
     """
     argparse type= for the path verify, diff and xsd walk, resolved absolute. A
     usage error when it does not exist or when it is a file that is not one of
     the accepted types. argparse applies the type to the string default too, so
-    `.` goes through the same check.
+    `.` goes through the same check. A cloud URL is refused here.
     """
     accepted = (".mhl", ".xml") if schema else (".mhl",)
     what = "a .mhl or .xml file" if schema else "a .mhl file"
 
     def vet(value: str) -> Path:
-        src = _existing(value)
+        _no_bucket(value)
+        src = existing(value)
         if src.is_file() and src.suffix.lower() not in accepted and not is_chain_file(src):
             raise argparse.ArgumentTypeError(f"'{src}' is not {what}")
         return src
@@ -593,7 +246,8 @@ def root_path(value: str) -> Path:
     argparse type= for --root (verify, diff): an existing directory, resolved
     absolute - the media a standalone ASC MHL manifest describes.
     """
-    src = _existing(value)
+    _no_bucket(value)
+    src = existing(value)
     if not src.is_dir():
         raise argparse.ArgumentTypeError(f"'{src}' is not a directory")
     return src
@@ -606,11 +260,12 @@ def history_path(verb: str) -> "Callable[[str], str]":
     files. A directory is left to the engine, except that flatten refuses one
     holding classic MHLs and no history; a classic manifest is refused by name.
     generate asc takes a directory, so a file that is no manifest is reported as
-    not one.
+    not one. A cloud URL is refused here.
     """
     only_asc = f"{verb} works on ASC MHL histories only"
 
     def vet(value: str) -> str:
+        _no_bucket(value)
         if not os.path.exists(value):
             raise argparse.ArgumentTypeError(not_found_message(value))
         if not os.path.isfile(value):
@@ -638,6 +293,52 @@ def history_path(verb: str) -> "Callable[[str], str]":
         )
 
     return vet
+
+
+# -----------------------------------------------------------------------------
+# GCS bucket targets
+# -----------------------------------------------------------------------------
+# verify and generate take a bucket prefix.
+
+
+def _bucket_refusal(value: str) -> str:
+    return f"'{value}' is a bucket URL; only `mhl verify` and `mhl generate` take one"
+
+
+def _no_bucket(value: str) -> None:
+    """The usage error of an argparse type= that does not take a bucket URL."""
+    if is_bucket_url(value):
+        raise argparse.ArgumentTypeError(_bucket_refusal(value))
+
+
+def _refuse_buckets(parser: argparse.ArgumentParser, *values: "str | None") -> None:
+    """The usage error of a verb whose plain-string arguments do not take a bucket URL."""
+    for value in values:
+        if value is not None and is_bucket_url(value):
+            parser.error(_bucket_refusal(value))
+
+
+def bucket_url(value: str) -> BucketUrl:
+    """argparse type= core for a bucket URL: the parsed URL, or the usage error for a malformed one."""
+    try:
+        return BucketUrl.parse(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def verify_target(value: str) -> "Path | BucketUrl":
+    """argparse type= for verify's path: a bucket prefix, else walk_path's local path."""
+    return bucket_url(value) if is_bucket_url(value) else walk_path()(value)
+
+
+def generate_target(value: str) -> "str | BucketUrl":
+    """argparse type= for generate asc's path: a bucket prefix, else history_path's local one."""
+    return bucket_url(value) if is_bucket_url(value) else history_path("generate asc")(value)
+
+
+def classic_target(value: str) -> "str | BucketUrl":
+    """argparse type= for generate classic's path: a bucket prefix, else the directory as given (the engine vets it)."""
+    return bucket_url(value) if is_bucket_url(value) else value
 
 
 # -----------------------------------------------------------------------------
@@ -801,18 +502,88 @@ def generate_asc(
     sys.exit(int(result.generate_code))
 
 
-def gather_exclude_patterns(patterns: "list[str] | None", spec_file: "str | None") -> tuple[str, ...]:
+# -----------------------------------------------------------------------------
+# gs:// runs
+# -----------------------------------------------------------------------------
+# A bucket run reads metadata, not media, so there is nothing to pace a bar
+# with: on a terminal the live bar's status line names the phase (listing,
+# reading the History, comparing, appending) and the frame is cleared at the
+# end; off one, nothing. The outcome prints as a local run's.
+
+
+def _phase_label(bar: "Bar | NullBar") -> "Callable[[str], None]":
+    return lambda text: bar.show(text, "dim")
+
+
+def generate_asc_bucket(url: BucketUrl, algorithms: tuple[str, ...], patterns: tuple[str, ...], verbose: bool) -> None:
     """
-    `-e` patterns plus the non-empty lines of an `--exclude-from` file, in order.
+    generate asc on a bucket prefix: the History there verified from the
+    objects' md5 metadata and a generation appended per History folder.
     """
-    out = list(patterns or [])
-    if spec_file is not None:
-        try:
-            with open(spec_file, encoding="utf-8") as fh:
-                out.extend(line.rstrip("\n") for line in fh if line.strip())
-        except OSError as exc:
-            sys.exit(fail(unreadable_message(spec_file, exc)))
-    return tuple(out)
+    options = GenerateOptions(algorithms=algorithms, ignore_patterns=patterns)
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_GENERATE_ASC_HEADING) as bar:
+            outcome = generate_bucket(
+                store, url, options, on_phase=_phase_label(bar), on_line=line_sink(verbose, bar.console)
+            )
+            bar.finish(int(outcome.result.generate_code))
+    except MhlError as e:
+        sys.exit(fail(e))
+    print_lines(render_generate_lines(outcome.result.report, verbose, streamed=outcome.result.streamed))
+    if verbose:
+        for generation in outcome.generations:
+            print(f"Created new generation: {generation}")
+    sys.exit(int(outcome.result.generate_code))
+
+
+def generate_classic_bucket(
+    url: BucketUrl, output: "BucketUrl | None", patterns: tuple[str, ...], verbose: bool
+) -> None:
+    """
+    generate classic on a bucket prefix: a classic MHL of the objects under it
+    written from their md5 metadata and put at the prefix - or at `output`, a
+    parent prefix, as -o places one on a drive.
+    """
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_GENERATE_CLASSIC_HEADING) as bar:
+            outcome = seal_bucket(
+                store,
+                url,
+                output=output,
+                exclude_patterns=patterns,
+                on_phase=_phase_label(bar),
+                on_line=line_sink(verbose, bar.console),
+            )
+            bar.finish(int(outcome.result.code))
+    except MhlError as e:
+        sys.exit(fail(e))
+    for line in outcome.result.findings():
+        sys.stderr.write(line + "\n")
+    sys.exit(int(outcome.result.code))
+
+
+def verify_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool) -> None:
+    """
+    verify on a bucket prefix: the manifests there - the History and the
+    classic manifests directly under it; every one beneath it with `recursive`
+    - verified from the objects' md5 metadata (mhl_suite.bucket.verify_bucket),
+    each rendered as a local one is, the pass closed by the same summary line
+    and exit-code rule.
+    """
+    exit_status = 0
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_VERIFY_HEADING) as bar:
+            for label, kind, report in verify_bucket(store, url, recursive=recursive, on_phase=_phase_label(bar)):
+                _render_status(verify_status_line(report, label, verbose, kind), bar.console)
+                exit_status = _pass_code(exit_status, report.code)
+            bar.finish(exit_status)
+    except MhlError as e:
+        sys.exit(fail(e))
+    _log_summary(exit_status, [])
+    sys.exit(exit_status)
 
 
 # -----------------------------------------------------------------------------
@@ -903,7 +674,7 @@ def _run(
 
     exit_status = 0
     manifest_results: list[ManifestResult] = []
-    with _live_bar(_VERIFY_HEADING) as bar:
+    with live_bar(_VERIFY_HEADING) as bar:
         # Byte weights pace the bar; they come from the items' own parsed
         # manifests (XML parse only, no hashing). Classic MHL requires a <size>
         # on every entry, so a zero weight there means a malformed manifest. ASC
@@ -1351,10 +1122,6 @@ _DIALECTS = ("asc", "classic")
 _DEFAULT_DIALECT = "asc"
 
 
-# Every parser: help is `--help` only (global_opts), no -h.
-_parser = partial(argparse.ArgumentParser, add_help=False)
-
-
 def build_parser(
     prog: str, description: str
 ) -> "tuple[argparse.ArgumentParser, argparse._SubParsersAction, argparse.ArgumentParser]":
@@ -1362,14 +1129,14 @@ def build_parser(
     The tool's top-level parser: a global --help and -v, --version, and a
     required verb. Returns (parser, subparsers, global_opts).
     """
-    global_opts = _parser()
+    global_opts = make_parser()
     global_opts.add_argument("--help", action="help", help="show this help message and exit")
     global_opts.add_argument(
         "-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="display detailed logs"
     )
-    parser = _parser(prog=prog, description=description, parents=[global_opts])
+    parser = make_parser(prog=prog, description=description, parents=[global_opts])
     parser.add_argument("--version", action="version", version=__version__)
-    subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_parser)
+    subparsers = parser.add_subparsers(dest="command", required=True, parser_class=make_parser)
     return parser, subparsers, global_opts
 
 
@@ -1384,15 +1151,22 @@ def parse_and_run(parser: argparse.ArgumentParser) -> None:
 def dispatch_bare_argument(parser: argparse.ArgumentParser) -> None:
     """
     The bare-invocation rule: with no verb, a .mhl file is verified, and a
-    directory is refused. Leading global flags are looked past, so `mhl -v
-    <file>` works like `mhl <file> -v`.
+    directory - or a bucket prefix - is refused. Leading global flags are
+    looked past, so `mhl -v <file>` works like `mhl <file> -v`.
     """
     raw = sys.argv[1:]
     at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
     if at == len(raw) or raw[at] in _SUBCOMMANDS or raw[at].startswith("-"):
         return
     target = raw[at]
-    if os.path.isdir(target):
+    if is_bucket_url(target):
+        parser.error(
+            f"'{target}' is a bucket prefix; name the verb:\n"
+            f"  mhl generate {target}           verify its ASC MHL History from metadata and append a generation\n"
+            f"  mhl generate classic {target}   write a classic MHL of its objects from metadata\n"
+            f"  mhl verify {target}             verify its MHLs (-r: every MHL under it)"
+        )
+    elif os.path.isdir(target):
         parser.error(
             f"'{target}' is a directory; name the verb:\n"
             f"  mhl generate {target}           create or extend an ASC MHL history\n"
@@ -1469,13 +1243,15 @@ def _add_parsers(
         description="Write an MHL of a directory; the dialect defaults to asc.",
         parents=[global_opts],
     )
-    generate_dialects = generate_p.add_subparsers(dest="dialect", required=True, parser_class=_parser)
+    generate_dialects = generate_p.add_subparsers(dest="dialect", required=True, parser_class=make_parser)
 
     generate_asc_p = generate_dialects.add_parser(
         "asc", help="verify data and write a new ASC MHL history generation (default)", parents=[global_opts]
     )
     generate_asc_p.add_argument(
-        "path", type=history_path("generate asc"), help="directory to generate a generation for, or a generation .mhl"
+        "path",
+        type=generate_target,
+        help="directory to generate a generation for, a generation .mhl, or a bucket prefix (gs://bucket/prefix)",
     )
     generate_asc_p.add_argument(
         "-a",
@@ -1484,28 +1260,24 @@ def _add_parsers(
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM})",
+        help=f"hash algorithm: {', '.join(ASC_NAMES)} (default: pre-existing, or {DEFAULT_ALGORITHM}; a bucket: md5)",
     )
     generate_asc_p.add_argument(
         "--directory-hashes",
         action="store_true",
         help="record directory hashes and compare them against the history's",
     )
-    _add_exclude_arguments(generate_asc_p, help_suffix=" relative to PATH, recorded in the history from here on")
-    generate_asc_p.set_defaults(
-        func=lambda a: generate_asc(
-            a.path,
-            combine_asc_algorithms(a.algorithm),
-            a.directory_hashes,
-            gather_exclude_patterns(a.exclude, a.exclude_from),
-            a.verbose,
-        )
-    )
+    add_exclude_arguments(generate_asc_p, help_suffix=" relative to PATH, recorded in the history from here on")
+    generate_asc_p.set_defaults(func=lambda a: _generate_asc_args(generate_asc_p, a))
 
     generate_classic_p = generate_dialects.add_parser(
-        "classic", help="write a classic MHL of a directory, nothing verified first", parents=[global_opts]
+        "classic",
+        help="write a classic MHL of a directory or bucket prefix, nothing verified first",
+        parents=[global_opts],
     )
-    generate_classic_p.add_argument("path", help="directory to write a classic MHL of")
+    generate_classic_p.add_argument(
+        "path", type=classic_target, help="directory, or gs://bucket/prefix, to write a classic MHL of"
+    )
     generate_classic_p.add_argument(
         "-a",
         "--algorithm",
@@ -1513,7 +1285,10 @@ def _add_parsers(
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"hash algorithm: {', '.join([*CLASSIC_NAMES, NULL_TAG])} (default: {CLASSIC_DEFAULT_ALGORITHM})",
+        help=(
+            f"hash algorithm: {', '.join([*CLASSIC_NAMES, NULL_TAG])} "
+            f"(default: {CLASSIC_DEFAULT_ALGORITHM}; a bucket: md5)"
+        ),
     )
     generate_classic_p.add_argument(
         "-o",
@@ -1521,21 +1296,32 @@ def _add_parsers(
         dest="output_dir",
         default=None,
         metavar="DIR",
-        help="directory to write the MHL into (default: directory root)",
+        help="directory - or, for a bucket, parent prefix - to write the MHL into (default: the root itself)",
     )
-    _add_exclude_arguments(generate_classic_p)
-    generate_classic_p.set_defaults(
-        func=lambda a: generate_classic(
+    add_exclude_arguments(generate_classic_p)
+
+    def run_generate_classic(a: argparse.Namespace) -> None:
+        if isinstance(a.path, BucketUrl):
+            _generate_classic_bucket_args(generate_classic_p, a)
+            return
+        if a.output_dir is not None and is_bucket_url(a.output_dir):
+            generate_classic_p.error(
+                f"-o '{a.output_dir}' names a bucket; a classic MHL of a directory goes to a directory"
+            )
+        generate_classic(
             a.path,
             combine_classic_algorithms(a.algorithm),
             a.verbose,
             a.output_dir,
             gather_exclude_patterns(a.exclude, a.exclude_from),
         )
-    )
+
+    generate_classic_p.set_defaults(func=run_generate_classic)
 
     verify_p = subparsers.add_parser("verify", help="verify MHLs, read-only (both dialects)", parents=[global_opts])
-    _add_walk_arguments(verify_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes")
+    _add_walk_arguments(
+        verify_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes", buckets=True
+    )
     verify_p.add_argument(
         "-a",
         "--algorithm",
@@ -1543,7 +1329,7 @@ def _add_parsers(
         action="append",
         default=None,
         metavar="ALGO[,ALGO...]",
-        help=f"hash algorithm: {', '.join([*ASC_NAMES, VERIFY_ALL])} (default: fastest recorded)",
+        help=f"hash algorithm: {', '.join([*ASC_NAMES, VERIFY_ALL])} (default: fastest recorded; a bucket: md5)",
     )
     verify_p.add_argument(
         "--directory-hashes",
@@ -1559,7 +1345,7 @@ def _add_parsers(
         parents=[global_opts],
     )
     _add_walk_arguments(diff_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes")
-    _add_exclude_arguments(diff_p, help_suffix=", as given to generate classic (classic MHLs only)")
+    add_exclude_arguments(diff_p, help_suffix=", as given to generate classic (classic MHLs only)")
     diff_p.set_defaults(func=lambda a: _diff_args(diff_p, a))
 
     flatten_p = subparsers.add_parser(
@@ -1569,7 +1355,12 @@ def _add_parsers(
         "path", type=history_path("flatten"), help="directory carrying an ascmhl history, or a generation .mhl"
     )
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
-    flatten_p.set_defaults(func=lambda a: flatten(a.path, a.destination, a.verbose))
+
+    def run_flatten(a: argparse.Namespace) -> None:
+        _refuse_buckets(flatten_p, a.destination)
+        flatten(a.path, a.destination, a.verbose)
+
+    flatten_p.set_defaults(func=run_flatten)
 
     refactor_p = subparsers.add_parser(
         "refactor",
@@ -1577,7 +1368,7 @@ def _add_parsers(
         description="Refactor reports or MHLs into another MHL; the dialect defaults to asc.",
         parents=[global_opts],
     )
-    dialects = refactor_p.add_subparsers(dest="dialect", required=True, parser_class=_parser)
+    dialects = refactor_p.add_subparsers(dest="dialect", required=True, parser_class=make_parser)
     for dialect, help_text, source_help in (
         (
             "asc",
@@ -1615,7 +1406,7 @@ def _add_parsers(
                 metavar="DIR",
                 help="directory to write the MHL into (default: directory root)",
             )
-            _add_exclude_arguments(dialect_p)
+            add_exclude_arguments(dialect_p)
         dialect_p.set_defaults(func=lambda a, p=dialect_p: _refactor_args(p, a))
 
     rename_p = subparsers.add_parser(
@@ -1623,7 +1414,12 @@ def _add_parsers(
     )
     rename_p.add_argument("old", help="current path")
     rename_p.add_argument("new", help="new path")
-    rename_p.set_defaults(func=lambda a: rename(a.old, a.new, a.verbose))
+
+    def run_rename(a: argparse.Namespace) -> None:
+        _refuse_buckets(rename_p, a.old, a.new)
+        rename(a.old, a.new, a.verbose)
+
+    rename_p.set_defaults(func=run_rename)
 
     xsd_p = subparsers.add_parser("xsd", help="validate against the XML Schema Definition", parents=[global_opts])
     _add_walk_arguments(xsd_p, schema=True)
@@ -1632,37 +1428,30 @@ def _add_parsers(
     return {"generate asc": generate_asc_p, "generate classic": generate_classic_p, "verify": verify_p}
 
 
-def _add_exclude_arguments(parser: argparse.ArgumentParser, *, help_suffix: str = "") -> None:
-    """The path-exclusion options shared by `generate asc|classic`, `diff` and `refactor classic`."""
-    parser.add_argument(
-        "-e",
-        "--exclude",
-        action="append",
-        default=None,
-        metavar="PATTERN",
-        help=f"exclude pattern (gitignore syntax){help_suffix}",
-    )
-    parser.add_argument(
-        "--exclude-from",
-        dest="exclude_from",
-        default=None,
-        metavar="FILE",
-        help="file of exclude patterns, one per line",
-    )
-
-
-def _add_walk_arguments(parser: argparse.ArgumentParser, *, schema: bool, root_help: "str | None" = None) -> None:
+def _add_walk_arguments(
+    parser: argparse.ArgumentParser, *, schema: bool, root_help: "str | None" = None, buckets: bool = False
+) -> None:
     """
     The path and discovery options of verify, diff and xsd: a named
     file is that file, a directory the MHLs whose scope it is, and --recursive
     every one under it. --root (verify, diff) names the media a standalone ASC
-    MHL manifest describes.
+    MHL manifest describes. With `buckets` (verify) the path may be a
+    gs://bucket/prefix.
     """
     if schema:
         parser.add_argument(
             "path",
             type=walk_path(schema=True),
             help="a .mhl manifest or ascmhl_chain/collection .xml, or a directory whose MHL files to check",
+        )
+    elif buckets:
+        parser.add_argument(
+            "path",
+            nargs="?",
+            default=".",
+            type=verify_target,
+            help="an MHL file, a directory whose MHLs to take (default: current directory), "
+            "or a bucket prefix (gs://bucket/prefix) whose ASC MHL History to verify from object metadata",
         )
     else:
         parser.add_argument(
@@ -1693,9 +1482,52 @@ def _standalone_pair(parser: argparse.ArgumentParser, a: argparse.Namespace) -> 
     return a.root, a.path
 
 
+_BUCKET_MD5_ONLY = "a bucket can only be verified by md5, the one MHL format GCS computes"
+_BUCKET_SEAL_MD5_ONLY = "a bucket can only be sealed by md5, the one MHL format GCS computes"
+
+
+def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    """
+    generate classic on a bucket: -o names a prefix of the same bucket (the
+    engine vets which), -a may name md5 or nothing.
+    """
+    output = None
+    if a.output_dir is not None:
+        if not is_bucket_url(a.output_dir):
+            parser.error(f"-o '{a.output_dir}' is a directory; a classic MHL of a bucket prefix goes to a prefix of it")
+        output = bucket_url(a.output_dir)
+    if a.algorithm and combine_classic_algorithms(a.algorithm) != [MD5]:
+        parser.error(_BUCKET_SEAL_MD5_ONLY)
+    generate_classic_bucket(a.path, output, gather_exclude_patterns(a.exclude, a.exclude_from), a.verbose)
+
+
 def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    if isinstance(a.path, BucketUrl):
+        if a.root is not None:
+            parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
+        if a.report:
+            parser.error("--report writes the report into the verified directory; a bucket has none")
+        if a.directory_hashes:
+            parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
+        if combine_selection(a.algorithm) not in (None, [MD5]):
+            parser.error(_BUCKET_MD5_ONLY)
+        verify_bucket_prefix(a.path, a.verbose, a.recursive)
+        return
     src, manifest = _standalone_pair(parser, a)
     verify(src, a.verbose, combine_selection(a.algorithm), manifest, a.report, a.recursive, a.directory_hashes)
+
+
+def _generate_asc_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    algorithms = combine_asc_algorithms(a.algorithm)
+    patterns = gather_exclude_patterns(a.exclude, a.exclude_from)
+    if isinstance(a.path, BucketUrl):
+        if a.directory_hashes:
+            parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
+        if algorithms not in ((), (MD5,)):
+            parser.error(_BUCKET_MD5_ONLY)
+        generate_asc_bucket(a.path, algorithms, patterns, a.verbose)
+        return
+    generate_asc(a.path, algorithms, a.directory_hashes, patterns, a.verbose)
 
 
 def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
@@ -1704,6 +1536,7 @@ def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
 
 
 def _refactor_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    _refuse_buckets(parser, *a.source, a.root, getattr(a, "output_dir", None))
     patterns = gather_exclude_patterns(a.exclude, a.exclude_from) if a.dialect == "classic" else ()
     try:
         kinds = [source_kind(source).kind for source in a.source]

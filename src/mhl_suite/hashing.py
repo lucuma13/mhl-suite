@@ -1056,16 +1056,15 @@ def hash_files(
     file's digests - one per factory, aligned to `factories`, each file read
     once - auto-tuning concurrency to the storage (see section comment).
 
-    This is the entry point for external consumers (e.g. triplecheck) as well
-    as any future in-suite caller that doesn't need seal's hashdates.
-    `factories` are hasher constructors satisfying the Hasher protocol
-    (update/hexdigest) - hashlib constructors, xxhash constructors, or any
-    third-party hasher such as blake3.blake3 - so callers are NOT limited to
-    the suite's algorithm registry. `sizes[i]` is the byte size of
-    `paths[i]` (callers usually already have it from their own walk); the
-    sizes drive the storage probe and the recheck windows. `on_progress`, if
-    given, receives per-chunk byte counts and may be called from worker
-    threads, so it must be thread-safe.
+    This is the entry point for external consumers as well as any future
+    in-suite caller that doesn't need seal's hashdates. `factories` are hasher
+    constructors satisfying the Hasher protocol (update/hexdigest) - hashlib
+    constructors, xxhash constructors, or any third-party hasher such as
+    blake3.blake3 - so callers are NOT limited to the suite's algorithm
+    registry. `sizes[i]` is the byte size of `paths[i]` (callers usually already
+    have it from their own walk); the sizes drive the storage probe and the
+    recheck windows. `on_progress`, if given, receives per-chunk byte counts and
+    may be called from worker threads, so it must be thread-safe.
 
     An OSError from an unreadable file propagates to whoever consumes the
     iterator; files after the failed one are not hashed. To hash the good files

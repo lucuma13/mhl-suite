@@ -1,0 +1,688 @@
+"""
+`mhl verify` and `mhl generate` on a bucket prefix: the manifests under
+`gs://bucket/prefix` verified against the objects beneath them from their
+metadata alone, (generate asc) a generation appended to the History recording
+what was compared, and (generate classic) a classic MHL of the objects written
+at the prefix. No media byte is ever moved.
+
+How it maps onto the engines - two seams, no second verify:
+
+  1. Mirror. The store fetches every `ascmhl/` folder and `.mhl` object under
+     the prefix into a temp directory at its relative place; discovery and
+     load_history() then see the manifests as on disk, nested Histories
+     included, and the chain gate (spec 5.4) runs first exactly as it does for a
+     drive.
+  2. The walk seam. BucketTree builds, from the listing, the same DirNode tree
+     osutils.walk_tree builds from a directory - files with synthesised stats
+     (size, mtime), listing prefixes as directories - rooted at the mirror, so
+     the resolver, the ignore rules and the completeness pass run untouched.
+  3. The hash seam. BucketTree.digests answers each resolved path with the
+     object's md5 (the only MHL algorithm GCS computes); an object with no
+     md5Hash raises OSError there.
+  4. generate_ascmhl(precomputed=…, complete=True) over the same tree labels
+     each object's md5 against the History (verified / failed; `original` for an
+     object no record covers, or that no record holds an md5 for), writes the
+     new generation and chain into the mirror, and the store pushes them: the
+     manifest must not exist yet, the chain must still be the one read
+     (`--if-generation-match`); a refused chain takes the manifest back and
+     reports that the History changed under the run. An object with no md5Hash
+     aborts a generate.
+  5. seal_classic_records over the same tree writes a classic MHL from the
+     objects' md5 - every object but OS junk and the exclude patterns' matches,
+     nothing verified first, as `generate classic` does on a directory - and the
+     store puts the one manifest at the prefix (it must not exist yet). The
+     same md5-only and no-md5Hash rules apply.
+"""
+
+import contextlib
+import os
+import re
+import stat
+import tempfile
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+
+from mhl_suite._exit_codes import ExitCode
+from mhl_suite.algorithms import ALGORITHMS
+from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, GenerateResult, generate_ascmhl
+from mhl_suite.ascmhl_history import ASCMHL_FOLDER, CHAIN_FILENAME, verify_ascmhl
+from mhl_suite.classic_seal import SealError, SealResult, exclude_spec, exclusion_note, seal_classic_records
+from mhl_suite.classic_verify import (
+    AscManifestError,
+    MalformedManifestError,
+    NotManifestError,
+    UnreadableManifestError,
+    verify_classic,
+)
+from mhl_suite.discovery import AscmhlHistory, discover
+from mhl_suite.errors import MhlError
+from mhl_suite.gcloud import BucketEntry, BucketUrl, PreconditionFailed
+from mhl_suite.ignorelist import is_os_junk
+from mhl_suite.osutils import DirNode, relative_posix, seal_context
+from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
+from mhl_suite.verify import DiskIndex, VerifyReport
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Container, Generator, Sequence
+
+    from mhl_suite.discovery import VerifiedKind
+    from mhl_suite.gcloud import Store
+    from mhl_suite.hashing import Hasher
+    from mhl_suite.osutils import OnSkip
+    from mhl_suite.verify import OnLine
+
+MD5 = "md5"
+_MD5_FACTORY = ALGORITHMS[MD5].factory
+
+
+def _phase(on_phase: "Callable[[str], None] | None", text: str) -> None:
+    """
+    Tell the operator which phase the run is in: a short label, no byte pacing -
+    a bucket run is seconds.
+    """
+    if on_phase is not None:
+        on_phase(text)
+
+
+def _n(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+# -----------------------------------------------------------------------------
+# The listing as a tree
+# -----------------------------------------------------------------------------
+
+
+def _irregular(rel: str) -> bool:
+    """
+    An object name no local tree could hold at a relative path: an empty, `.` or
+    `..` component, a NUL, the platform's own separator inside a component.
+    """
+    return any(part in ("", ".", "..") or "\0" in part or (os.sep != "/" and os.sep in part) for part in rel.split("/"))
+
+
+class _Nodes:
+    """
+    The DirNodes of one walk, built on demand from the top down: a directory is
+    created the first time something beneath it is placed, and once `skip` rules
+    it out or `stop_at` names it, nothing beneath it is built - exactly what
+    walk_tree does by not entering it.
+    """
+
+    def __init__(self, top: DirNode, skip: "Callable[[str, str, bool], bool]", stop_at: "Container[str]") -> None:
+        self.top = top
+        self._skip = skip
+        self._stop_at = stop_at
+        self._nodes: dict[str, DirNode] = {"": top}
+        self._dead: set[str] = set()
+
+    def node_for(self, rel_dir: str) -> "DirNode | None":
+        """
+        The node of `rel_dir` ('' for the root), or None when the walk does not
+        enter it.
+        """
+        node = self._nodes.get(rel_dir)
+        if node is not None:
+            return node
+        parent = self.top
+        current = ""
+        for part in rel_dir.split("/"):
+            current = f"{current}/{part}" if current else part
+            child = self._nodes.get(current)
+            if child is None:
+                child = self._enter(parent, current)
+                if child is None:
+                    return None
+            parent = child
+        return parent
+
+    def _enter(self, parent: DirNode, rel_dir: str) -> "DirNode | None":
+        if rel_dir in self._dead:
+            return None
+        abs_path = os.path.join(self.top.abs_path, *rel_dir.split("/"))
+        if self._skip(abs_path, rel_dir, True):
+            self._dead.add(rel_dir)
+            return None
+        child = DirNode(abs_path, rel_dir, None)
+        parent.subdirs.append(child)
+        if abs_path in self._stop_at:
+            child.stopped = True
+            self._dead.add(rel_dir)
+            return None
+        self._nodes[rel_dir] = child
+        return child
+
+
+class BucketTree:
+    """
+    The objects under a prefix as the tree the engines walk, rooted at the
+    mirror directory `root` as if they were on disk there: `walk` is an
+    osutils.TreeWalk over them, `digests` a verify.Digests answering with their
+    md5 metadata, `precomputed` the same for generate.
+
+    `require_md5` is generate's contract: the walk raises for an object in scope
+    that carries no md5Hash.
+    """
+
+    def __init__(
+        self, root: "str | Path", url: BucketUrl, entries: "Sequence[BucketEntry]", *, require_md5: bool = False
+    ) -> None:
+        self.root = os.path.abspath(os.fspath(root))
+        self.url = url
+        self.require_md5 = require_md5
+        self._files: dict[str, BucketEntry] = {}  # rel under the prefix → object
+        self._folders: set[str] = set()  # rel of every listed folder
+        self._irregular: list[str] = []
+        self._chains: dict[str, int] = {}  # 'ascmhl' / 'A/ascmhl' → the chain object's generation
+        self._index = DiskIndex()  # record-path resolution: literal bytes, then an unambiguous NFC match
+        self.history_folders: set[str] = set()
+        self.manifests: set[str] = set()  # rel of every `.mhl` object outside an ascmhl/ folder
+        for entry in entries:
+            rel = url.relative(entry.name)
+            if rel is None:
+                continue
+            if entry.is_folder:
+                rel = rel.rstrip("/")
+                if rel and not _irregular(rel):
+                    self._folders.add(rel)
+                continue
+            if not rel or _irregular(rel):  # the prefix itself as an object, or a name no tree can hold
+                self._irregular.append(rel or entry.name.rpartition("/")[2])
+                continue
+            self._files[rel] = entry
+            self._index.add(rel, os.path.join(self.root, *rel.split("/")), entry.size)
+            folder, _, name = rel.rpartition("/")
+            if folder.rpartition("/")[2] == ASCMHL_FOLDER:
+                self.history_folders.add(folder)
+                if name == CHAIN_FILENAME:
+                    self._chains[folder] = entry.generation
+            elif name.lower().endswith(".mhl"):
+                self.manifests.add(rel)
+
+    @property
+    def manifest_count(self) -> int:
+        """
+        How many manifests the fetch brings: History folders and loose `.mhl`
+        objects.
+        """
+        return len(self.history_folders) + len(self.manifests)
+
+    # -- the walk seam -----------------------------------------------------------
+
+    def walk(
+        self,
+        root: str,
+        *,
+        skip: "Callable[[str, str, bool], bool]",
+        stop_at: "Container[str]" = frozenset(),
+        on_skip: "OnSkip | None" = None,
+    ) -> DirNode:
+        """
+        osutils.walk_tree over the objects: `root` is the mirror root or a
+        directory under it (a nested History's root), paths relative to it.
+        """
+        root_abs = os.path.abspath(root)
+        base = relative_posix(root_abs, self.root)
+        base = "" if base == "." else base
+        top = DirNode(root_abs, "", None)
+        if base.startswith(".."):
+            return top  # not under the mirror: nothing there
+        nodes = _Nodes(top, skip, stop_at)
+        for rel in sorted(self._folders):
+            local = self._under(base, rel)
+            if local:
+                nodes.node_for(local)
+        for rel, entry in self._files.items():
+            local = self._under(base, rel)
+            if local is None:
+                continue
+            node = nodes.node_for(local.rpartition("/")[0])
+            if node is None:
+                continue
+            abs_path = os.path.join(root_abs, *local.split("/"))
+            if skip(abs_path, local, False):
+                continue
+            if self.require_md5 and entry.md5 is None:
+                raise _no_md5(self.url.object_url(rel))
+            node.files.append((abs_path, local, self._stat(entry)))
+        if on_skip is not None:
+            for name in self._irregular:
+                on_skip(name, "irregular object name", False)
+        return top
+
+    @staticmethod
+    def _under(base: str, rel: str) -> "str | None":
+        if not base:
+            return rel
+        return rel[len(base) + 1 :] if rel.startswith(base + "/") else None
+
+    @staticmethod
+    def _stat(entry: BucketEntry) -> os.stat_result:
+        """
+        A regular file's stat as the engines read it: size and mtime; no birth
+        time.
+        """
+        mtime = entry.mtime
+        return os.stat_result((stat.S_IFREG | 0o444, 0, 0, 1, 0, 0, entry.size, mtime, mtime, mtime))
+
+    # -- the resolve seam ---------------------------------------------------------
+
+    def resolver(self, base: "str | Path") -> "Callable[[str, bool], tuple[str, int] | None]":
+        """
+        verify_records' `resolved` for records relative to `base`: the object's
+        mirror path and size, by literal bytes first, then an unambiguous NFC
+        match (verify.DiskIndex) - None for a path no object answers to, which
+        the engine reports missing.
+        """
+        base_abs = os.path.abspath(os.fspath(base))
+
+        def resolve(rel: str, allow_fallback: bool) -> "tuple[str, int] | None":
+            key = relative_posix(os.path.normpath(os.path.join(base_abs, *rel.split("/"))), self.root)
+            if key.startswith(".."):
+                return None
+            return self._index.resolve(key, allow_fallback)
+
+        return resolve
+
+    # -- the hash seam -----------------------------------------------------------
+
+    def _entry_at(self, path: str) -> BucketEntry:
+        entry = self._files.get(relative_posix(os.path.abspath(path), self.root))
+        if entry is None:
+            raise OSError("no such object")
+        return entry
+
+    def digests(self, path: str, factories: "list[Callable[[], Hasher]]") -> list[str]:
+        """
+        verify.Digests over the objects: the md5 metadata of the object at the
+        mirror path `path`. OSError for an object that carries none, ValueError
+        for any format but md5.
+        """
+        if any(factory is not _MD5_FACTORY for factory in factories):
+            raise ValueError("a bucket can only be verified by md5")
+        entry = self._entry_at(path)
+        if entry.md5 is None:
+            raise OSError("object carries no md5Hash")
+        return [entry.md5] * len(factories)
+
+    def precomputed(self) -> "dict[str, list[HashEntry]]":
+        """
+        generate_ascmhl's `precomputed`: every object's md5, by path relative to
+        the prefix, stamped with the object's `timeCreated` as hashdate.
+        """
+        return {
+            rel: [HashEntry(MD5, entry.md5, hashdate=_hashdate(entry.time_created))]
+            for rel, entry in self._files.items()
+            if entry.md5 is not None
+        }
+
+    def chain_generation(self, folder: str) -> int:
+        """
+        The generation of `folder`'s chain object as listed; 0 when the History
+        had none.
+        """
+        return self._chains.get(folder, 0)
+
+
+def _hashdate(time_created: "str | None") -> "str | None":
+    if not time_created:
+        return None
+    try:
+        return iso_timestamp(datetime.fromisoformat(time_created))
+    except ValueError:
+        return None
+
+
+def _no_md5(object_url: str) -> MhlError:
+    return MhlError(
+        "carries no md5Hash",
+        subject=object_url,
+        hint="GCS stores no md5 for a composite upload. Re-upload the object in one piece, or exclude it with -e.",
+        code=ExitCode.ERROR,
+    )
+
+
+# -----------------------------------------------------------------------------
+# The mirror
+# -----------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _mirror(
+    store: "Store",
+    url: BucketUrl,
+    on_phase: "Callable[[str], None] | None",
+    *,
+    require_md5: bool = False,
+    below: str = "",
+) -> "Generator[tuple[Path, BucketTree]]":
+    """
+    The prefix listed and its manifests fetched: a temp directory named after
+    the prefix holding every `ascmhl/` folder and `.mhl` object under it at its
+    relative place, and the BucketTree over the listing. Gone when the block
+    ends. `below` sets the mirror's path under the temp directory - a seal
+    writing to a parent prefix needs that parent's place to exist above the
+    mirror.
+    """
+    _phase(on_phase, f"listing {url}…")
+    entries = store.list(url)
+    with tempfile.TemporaryDirectory(prefix="mhl-bucket-") as tmp:
+        root = Path(tmp).joinpath(*(below or url.name).split("/"))
+        root.mkdir(parents=True)
+        tree = BucketTree(root, url, entries, require_md5=require_md5)
+        _phase(on_phase, f"reading bucket manifests ({_n(tree.manifest_count, 'item')})…")
+        store.fetch(url, root)
+        yield root, tree
+
+
+def _rebase(text: str, root: Path, url: BucketUrl) -> str:
+    """`text` with every mirror path spelt as the bucket URL it stands for."""
+    pattern = re.compile(re.escape(os.fspath(root)) + r"([^'\"\s]*)")
+    return pattern.sub(lambda m: str(url.join(m.group(1).replace(os.sep, "/"))), text)
+
+
+def _rebase_error(err: MhlError, root: Path, url: BucketUrl) -> None:
+    """An engine error about the mirror, re-addressed to the bucket."""
+    err.message = _rebase(err.message, root, url)
+    if err.subject is not None:
+        err.subject = _rebase(err.subject, root, url)
+    if err.hint is not None:
+        err.hint = _rebase(err.hint, root, url)
+
+
+# -----------------------------------------------------------------------------
+# verify
+# -----------------------------------------------------------------------------
+
+
+class BucketVerification(NamedTuple):
+    """
+    One manifest of a bucket verified: what it is called, what kind it is, and
+    the report.
+    """
+
+    label: str  # the bucket URL of the History's root, or of the classic manifest object
+    kind: "VerifiedKind"
+    report: VerifyReport
+
+
+def verify_bucket(
+    store: "Store",
+    url: BucketUrl,
+    *,
+    recursive: bool = False,
+    on_phase: "Callable[[str], None] | None" = None,
+) -> "Generator[BucketVerification]":
+    """
+    Verify the manifests at `url` against the objects under it - discovery's
+    rule over the mirror: the History rooted at the prefix and the classic
+    manifests directly under it, and with `recursive` every one beneath it
+    (nested Histories folded into their parent) - yielding one
+    BucketVerification per manifest, in path order. A prefix with no manifest
+    yields the engine's NO_HISTORY report (30). Reports read as a drive's: paths
+    relative to the manifest, notices naming the bucket.
+
+    A classic manifest is verified by the same engine through the resolve and
+    digest seams (classic_verify.verify_classic): its records found among the
+    objects, its md5 compared with theirs. One that cannot be read as a manifest
+    is reported as discovery reports it on a drive.
+    """
+    with _mirror(store, url, on_phase) as (root, tree):
+        items = discover(root, recursive=recursive)
+        _phase(on_phase, "comparing…")
+        if not items:
+            report = verify_ascmhl(root, selection=[MD5], walk=tree.walk, digests=tree.digests)
+            report.notices = [_rebase(notice, root, url) for notice in report.notices]
+            yield BucketVerification(str(url), "asc", report)
+            return
+        for item in items:
+            if isinstance(item, AscmhlHistory):
+                report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests)
+                label, kind = str(url.join(relative_posix(os.fspath(item.root), os.fspath(root)))), "asc"
+            else:
+                report, kind = _verify_classic_object(tree, item.path)
+                label = url.object_url(relative_posix(os.fspath(item.path), os.fspath(root)))
+            report.notices = [_rebase(notice, root, url) for notice in report.notices]
+            yield BucketVerification(label, kind, report)
+
+
+def _verify_classic_object(tree: BucketTree, manifest: Path) -> "tuple[VerifyReport, VerifiedKind]":
+    """
+    One classic manifest of the mirror verified against the objects, or the
+    report that says why it could not be: not a manifest / unreadable (1),
+    malformed XML (40), a standalone ASC MHL manifest (1, with the --root hint
+    a drive gets - not available for a bucket, so the kind says what it is).
+    """
+    try:
+        report = verify_classic(
+            os.fspath(manifest), algorithm=[MD5], resolved=tree.resolver(manifest.parent), digests=tree.digests
+        )
+    except AscManifestError:
+        return VerifyReport(code=ExitCode.ERROR), "standalone"
+    except MalformedManifestError as exc:
+        return VerifyReport(code=ExitCode.MALFORMED_XML, notices=[exc.reason]), "classic"
+    except NotManifestError:
+        return VerifyReport(code=ExitCode.ERROR), "classic"
+    except UnreadableManifestError as exc:
+        return VerifyReport(code=ExitCode.ERROR, notices=[str(exc)]), "classic"
+    return report, "classic"
+
+
+# -----------------------------------------------------------------------------
+# generate
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class BucketGeneration:
+    """
+    The outcome of one generate on a bucket: the engine's result (its
+    `manifests_written` name the mirror, gone by now) and the `gs://` URLs of
+    the generations appended, children first.
+    """
+
+    result: GenerateResult
+    generations: "list[str]"
+
+
+def _bucket_context(root: Path) -> dict[str, str]:
+    """The sealcontext of a bucket generation: this machine's OS and kernel, the medium named as gcs."""
+    context = {key: value for key, value in seal_context(os.fspath(root)).items() if key in ("os", "kernel")}
+    context["filesystem"] = "gcs"
+    return context
+
+
+def generate_bucket(
+    store: "Store",
+    url: BucketUrl,
+    options: "GenerateOptions | None" = None,
+    *,
+    on_phase: "Callable[[str], None] | None" = None,
+    on_line: "OnLine | None" = None,
+) -> BucketGeneration:
+    """
+    Verify the History rooted at `url` from the objects' md5 metadata and
+    append a generation per History folder recording the comparison (spec
+    5.6.4/5.6.5) - initiating one when the prefix has no History. Only md5 is
+    ever recorded; `options.algorithms` may name it or nothing. Directory
+    hashes are not computed for a bucket. Raises MhlError for an object with
+    no md5Hash in scope, a History that changed between reading and writing,
+    and whatever the store cannot do; ascmhl_history.HistoryError for a
+    broken History, as on a drive.
+    """
+    options = options or GenerateOptions()
+    if options.directory_hashes:
+        raise AscmhlGenerateError("directory hashes are not computed for a bucket")
+    if options.algorithms not in ((), (MD5,)):
+        raise AscmhlGenerateError("a bucket can only be verified by md5")
+    with _mirror(store, url, on_phase, require_md5=True) as (root, tree):
+        options = replace(
+            options,
+            algorithms=(MD5,),
+            comment=options.comment or f"md5 from the object metadata of {url}",
+            seal_context=_bucket_context(root),
+        )
+        _phase(on_phase, "comparing…")
+        try:
+            result = generate_ascmhl(
+                root, options, precomputed=tree.precomputed(), complete=True, walk=tree.walk, on_line=on_line
+            )
+        except MhlError as err:
+            _rebase_error(err, root, url)
+            raise
+        result.report.notices = [_rebase(notice, root, url) for notice in result.report.notices]
+        generations = _push(store, url, root, tree, result.manifests_written, on_phase)
+    return BucketGeneration(result, generations)
+
+
+def _push(
+    store: "Store",
+    url: BucketUrl,
+    root: Path,
+    tree: BucketTree,
+    written: "list[Path]",
+    on_phase: "Callable[[str], None] | None",
+) -> list[str]:
+    """
+    Push each generation the engine wrote into the mirror - the manifest, which
+    must not exist yet, then the chain, which must still be the one listed. A
+    refused chain takes the manifest back: a generation its chain does not list
+    would fail the gate (unchained, 34).
+    """
+    pushed: list[str] = []
+    for number, manifest_path in enumerate(written, start=1):
+        _phase(on_phase, f"appending generation {number}/{len(written)}…")
+        folder = relative_posix(os.fspath(manifest_path.parent), os.fspath(root))
+        scope = url.join(folder.rpartition("/")[0])
+        manifest_url = url.object_url(f"{folder}/{manifest_path.name}")
+        chain_url = url.object_url(f"{folder}/{CHAIN_FILENAME}")
+        try:
+            store.put(manifest_path, manifest_url, if_generation_match=0)
+        except PreconditionFailed as exc:
+            raise _changed(scope) from exc
+        try:
+            chain_path = manifest_path.parent / CHAIN_FILENAME
+            store.put(chain_path, chain_url, if_generation_match=tree.chain_generation(folder))
+        except MhlError as exc:
+            with contextlib.suppress(MhlError):
+                store.delete(manifest_url)
+            if isinstance(exc, PreconditionFailed):
+                raise _changed(scope) from exc
+            raise
+        pushed.append(manifest_url)
+    return pushed
+
+
+def _changed(scope: BucketUrl) -> MhlError:
+    return MhlError(
+        f"the History of {scope} changed while generating; run again",
+        hint="Another writer appended to it between this run's reading and writing.",
+        code=ExitCode.ERROR,
+    )
+
+
+# -----------------------------------------------------------------------------
+# generate classic
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class BucketSeal:
+    """
+    The outcome of one classic seal of a bucket: the engine's result (its
+    `manifest_path` names the mirror, gone by now) and the `gs://` URL of the
+    manifest written.
+    """
+
+    result: SealResult
+    manifest: str
+
+
+def seal_bucket(
+    store: "Store",
+    url: BucketUrl,
+    algorithms: "Sequence[str]" = (),
+    *,
+    output: "BucketUrl | None" = None,
+    exclude_patterns: "Sequence[str]" = (),
+    on_phase: "Callable[[str], None] | None" = None,
+    on_line: "OnLine | None" = None,
+) -> BucketSeal:
+    """
+    Write a classic MHL of the objects under `url` from their md5 metadata, as
+    `generate classic` writes one of a directory: every object but OS junk and
+    the matches of `exclude_patterns` (gitignore syntax), recorded with its
+    size, mtime and md5, the object's `timeCreated` as hashdate; nothing is
+    verified first. The manifest, named after the prefix, is put at the prefix -
+    or at `output`, the prefix itself or one of its parents in the same bucket,
+    the recorded paths then relative to it. Only md5 is ever recorded;
+    `algorithms` may name it or nothing. Raises MhlError for an object with no
+    md5Hash in scope, a classic seal's own refusals (nothing to record, empty
+    objects, colliding names, an `output` elsewhere), and whatever the store
+    cannot do.
+    """
+    if tuple(algorithms) not in ((), (MD5,)):
+        raise SealError("a bucket can only be sealed by md5")
+    output, below = _output_prefix(url, output)
+    spec = exclude_spec(exclude_patterns)
+
+    def _skip(abs_path: str, rel: str, is_dir: bool) -> bool:
+        return is_os_junk(os.path.basename(abs_path)) or (
+            spec is not None and spec.match_file(rel + "/" if is_dir else rel)
+        )
+
+    with _mirror(store, url, on_phase, require_md5=True, below=below) as (root, tree):
+        out_dir = root.parents[below.count("/")] if below else root
+        _phase(on_phase, "reading object metadata…")
+        digests = tree.precomputed()
+        records = [
+            MediaRecord(path=rel, size=st.st_size, last_modification_date=file_dates(st)[1], entries=digests[rel])
+            for node in tree.walk(os.fspath(root), skip=_skip).walk()
+            for _abs_path, rel, st in node.files
+        ]
+        provenance = "; ".join(
+            p for p in (f"md5 from the object metadata of {url}", exclusion_note(exclude_patterns)) if p
+        )
+        rebased_line = None if on_line is None else (lambda line: on_line(_rebase(line, out_dir, output)))
+        try:
+            result = seal_classic_records(
+                os.fspath(root),
+                records,
+                log=provenance,
+                output_dir=os.fspath(out_dir),
+                seal_context=_bucket_context(root),
+                on_line=rebased_line,
+            )
+        except MhlError as err:
+            _rebase_error(err, out_dir, output)
+            raise
+        target = output.object_url(os.path.basename(result.manifest_path))
+        _phase(on_phase, "writing manifest…")
+        try:
+            store.put(Path(result.manifest_path), target, if_generation_match=0)
+        except PreconditionFailed as exc:
+            raise MhlError(
+                f"'{target}' appeared while sealing; run again",
+                hint="Another writer put a manifest of that name between this run's listing and writing.",
+                code=ExitCode.ERROR,
+            ) from exc
+    return BucketSeal(result, target)
+
+
+def _output_prefix(url: BucketUrl, output: "BucketUrl | None") -> tuple[BucketUrl, str]:
+    """
+    Where a bucket seal's manifest goes and the mirror's path below it: `url`
+    itself when `output` is None; else `output`, which must be `url` or one of
+    its parents in the same bucket - verify resolves each <file> entry relative
+    to the manifest's own place and blocks any '..' escape.
+    """
+    if output is None:
+        return url, ""
+    if output.bucket != url.bucket:
+        raise SealError("is not in the sealed prefix's bucket", subject=str(output))
+    rel = output.relative(url.prefix)
+    if rel is None:
+        raise SealError("is not the sealed prefix or one of its parents", subject=str(output))
+    return output, rel

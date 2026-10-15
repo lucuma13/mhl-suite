@@ -1,0 +1,464 @@
+[
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/.daily_folder#1791810069195586",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/octet-stream",
+    "crc32c": "AAAAAA==",
+    "etag": "CMLWt9XEtJcDEAE=",
+    "generation": "1791810069195586",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/.daily_folder/1791810069195586",
+    "kind": "storage#object",
+    "md5Hash": "1B2M2Y8AsgTpgAmY7PhCfg==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F.daily_folder?generation=1791810069195586&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789689838"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/.daily_folder",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F.daily_folder",
+    "size": "0",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:01:09.291000+00:00",
+    "timeFinalized": "2026-10-12T13:01:09.291000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:01:09.291000+00:00",
+    "updated": "2026-10-12T13:01:09.291000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/091826_26Y09M18_1.CSV#1791810069420941",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "text/csv",
+    "crc32c": "7IvOOw==",
+    "etag": "CI23xdXEtJcDEAE=",
+    "generation": "1791810069420941",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/091826_26Y09M18_1.CSV/1791810069420941",
+    "kind": "storage#object",
+    "md5Hash": "vE/p9Ykn59fAj+sdbSXA+w==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F091826_26Y09M18_1.CSV?generation=1791810069420941&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789713784"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/091826_26Y09M18_1.CSV",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F091826_26Y09M18_1.CSV",
+    "size": "630",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:01:09.509000+00:00",
+    "timeFinalized": "2026-10-12T13:01:09.509000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:01:09.509000+00:00",
+    "updated": "2026-10-12T13:01:09.509000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/.take_folder#1791810006718990",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/octet-stream",
+    "crc32c": "AAAAAA==",
+    "etag": "CI600rfEtJcDEAE=",
+    "generation": "1791810006718990",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/.take_folder/1791810006718990",
+    "kind": "storage#object",
+    "md5Hash": "1B2M2Y8AsgTpgAmY7PhCfg==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F.take_folder?generation=1791810006718990&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789690350"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/.take_folder",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F.take_folder",
+    "size": "0",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:06.814000+00:00",
+    "timeFinalized": "2026-10-12T13:00:06.814000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:06.814000+00:00",
+    "updated": "2026-10-12T13:00:06.814000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_ISO.wav#1791810009330906",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "fCmbhg==",
+    "etag": "CNrp8bjEtJcDEAE=",
+    "generation": "1791810009330906",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_ISO.wav/1791810009330906",
+    "kind": "storage#object",
+    "md5Hash": "ro2Zr5ek3ebN8+ubNZya7A==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F18SEP26T01_ISO.wav?generation=1791810009330906&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789690382"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_ISO.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F18SEP26T01_ISO.wav",
+    "size": "78708768",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:09.418000+00:00",
+    "timeFinalized": "2026-10-12T13:00:09.418000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:09.418000+00:00",
+    "updated": "2026-10-12T13:00:09.418000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_LR.wav#1791810010743041",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "bYQWiA==",
+    "etag": "CIGCyLnEtJcDEAE=",
+    "generation": "1791810010743041",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_LR.wav/1791810010743041",
+    "kind": "storage#object",
+    "md5Hash": "ZNBRfX/pJqFD7C0HinieUA==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F18SEP26T01_LR.wav?generation=1791810010743041&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789690382"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T01/18SEP26T01_LR.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T01%2F18SEP26T01_LR.wav",
+    "size": "78708768",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:10.830000+00:00",
+    "timeFinalized": "2026-10-12T13:00:10.830000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:10.830000+00:00",
+    "updated": "2026-10-12T13:00:10.830000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/.take_folder#1791810009531703",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/octet-stream",
+    "crc32c": "AAAAAA==",
+    "etag": "CLeK/rjEtJcDEAE=",
+    "generation": "1791810009531703",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/.take_folder/1791810009531703",
+    "kind": "storage#object",
+    "md5Hash": "1B2M2Y8AsgTpgAmY7PhCfg==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F.take_folder?generation=1791810009531703&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789699458"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/.take_folder",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F.take_folder",
+    "size": "0",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:09.624000+00:00",
+    "timeFinalized": "2026-10-12T13:00:09.624000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:09.624000+00:00",
+    "updated": "2026-10-12T13:00:09.624000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_ISO.wav#1791810068659373",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "m1VIWg==",
+    "etag": "CK35ltXEtJcDEAE=",
+    "generation": "1791810068659373",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_ISO.wav/1791810068659373",
+    "kind": "storage#object",
+    "md5Hash": "+k4i9MK0jMf3BTNnxSs48Q==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F18SEP26T02_ISO.wav?generation=1791810068659373&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789699458"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_ISO.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F18SEP26T02_ISO.wav",
+    "size": "2651967132",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:01:08.749000+00:00",
+    "timeFinalized": "2026-10-12T13:01:08.749000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:01:08.749000+00:00",
+    "updated": "2026-10-12T13:01:08.749000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_LR.wav#1791810069939352",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "t3FDlA==",
+    "etag": "CJiJ5dXEtJcDEAE=",
+    "generation": "1791810069939352",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_LR.wav/1791810069939352",
+    "kind": "storage#object",
+    "md5Hash": "Ev0wnkVaNOEirnyvDzMvbw==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F18SEP26T02_LR.wav?generation=1791810069939352&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789699458"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T02/18SEP26T02_LR.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T02%2F18SEP26T02_LR.wav",
+    "size": "2651967132",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:01:10.024000+00:00",
+    "timeFinalized": "2026-10-12T13:01:10.024000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:01:10.024000+00:00",
+    "updated": "2026-10-12T13:01:10.024000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/.take_folder#1791810039166697",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/octet-stream",
+    "crc32c": "AAAAAA==",
+    "etag": "COntjsfEtJcDEAE=",
+    "generation": "1791810039166697",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/.take_folder/1791810039166697",
+    "kind": "storage#object",
+    "md5Hash": "1B2M2Y8AsgTpgAmY7PhCfg==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F.take_folder?generation=1791810039166697&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789704288"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/.take_folder",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F.take_folder",
+    "size": "0",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:39.259000+00:00",
+    "timeFinalized": "2026-10-12T13:00:39.259000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:39.259000+00:00",
+    "updated": "2026-10-12T13:00:39.259000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_ISO.wav#1791810124266968",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "2CwQHw==",
+    "etag": "CNj72O/EtJcDEAE=",
+    "generation": "1791810124266968",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_ISO.wav/1791810124266968",
+    "kind": "storage#object",
+    "md5Hash": "7xlY45rzBTO8hFvV5TRn7Q==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F18SEP26T03_ISO.wav?generation=1791810124266968&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789713702"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_ISO.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F18SEP26T03_ISO.wav",
+    "size": "2704435524",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:02:04.358000+00:00",
+    "timeFinalized": "2026-10-12T13:02:04.358000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:02:04.358000+00:00",
+    "updated": "2026-10-12T13:02:04.358000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_LR.wav#1791810148898860",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "eVs4xg==",
+    "etag": "CKywuPvEtJcDEAE=",
+    "generation": "1791810148898860",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_LR.wav/1791810148898860",
+    "kind": "storage#object",
+    "md5Hash": "q0gFuCE42slFLnChGciuZA==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F18SEP26T03_LR.wav?generation=1791810148898860&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1789713702"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/X016/26Y09M18/18SEP26T03/18SEP26T03_LR.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FX016%2F26Y09M18%2F18SEP26T03%2F18SEP26T03_LR.wav",
+    "size": "2704435512",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:02:28.990000+00:00",
+    "timeFinalized": "2026-10-12T13:02:28.990000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:02:28.990000+00:00",
+    "updated": "2026-10-12T13:02:28.990000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0001.wav#1791810152215112",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "posKtQ==",
+    "etag": "CMjkgv3EtJcDEAE=",
+    "generation": "1791810152215112",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0001.wav/1791810152215112",
+    "kind": "storage#object",
+    "md5Hash": "1wizXvyYe2EmkMv1twhvFA==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FXA016%2F0918Boom%2F0918Boom_0001.wav?generation=1791810152215112&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "946785470"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0001.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FXA016%2F0918Boom%2F0918Boom_0001.wav",
+    "size": "2728215804",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:02:32.309000+00:00",
+    "timeFinalized": "2026-10-12T13:02:32.309000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:02:32.309000+00:00",
+    "updated": "2026-10-12T13:02:32.309000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0002.wav#1791810131401328",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "audio/x-wav",
+    "crc32c": "IXnFdA==",
+    "etag": "CPC0jPPEtJcDEAE=",
+    "generation": "1791810131401328",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0002.wav/1791810131401328",
+    "kind": "storage#object",
+    "md5Hash": "nc2UbqQcLNRcdTdyQzUjmQ==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FXA016%2F0918Boom%2F0918Boom_0002.wav?generation=1791810131401328&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "946795376"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/XA016/0918Boom/0918Boom_0002.wav",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2FXA016%2F0918Boom%2F0918Boom_0002.wav",
+    "size": "1888714620",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:02:11.504000+00:00",
+    "timeFinalized": "2026-10-12T13:02:11.504000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:02:11.504000+00:00",
+    "updated": "2026-10-12T13:02:11.504000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/",
+  "type": "prefix"
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0001_AUDIO_2026-10-12_111852Z.mhl#1791810005417272",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/xml",
+    "crc32c": "D/2K1A==",
+    "etag": "CLj6grfEtJcDEAE=",
+    "generation": "1791810005417272",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0001_AUDIO_2026-10-12_111852Z.mhl/1791810005417272",
+    "kind": "storage#object",
+    "md5Hash": "HFXSahZdSf+sDzfBPO7NKg==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2F0001_AUDIO_2026-10-12_111852Z.mhl?generation=1791810005417272&alt=media",
+    "metadata": {
+      "goog-reserved-file-mtime": "1791803953"
+    },
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0001_AUDIO_2026-10-12_111852Z.mhl",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2F0001_AUDIO_2026-10-12_111852Z.mhl",
+    "size": "8034",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T13:00:05.510000+00:00",
+    "timeFinalized": "2026-10-12T13:00:05.510000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T13:00:05.510000+00:00",
+    "updated": "2026-10-12T13:00:05.510000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0002_AUDIO_2026-10-12_130004Z.mhl#1791819560527404",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/xml",
+    "crc32c": "tjO6ug==",
+    "etag": "CKzMoIPotJcDEAE=",
+    "generation": "1791819560527404",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0002_AUDIO_2026-10-12_130004Z.mhl/1791819560527404",
+    "kind": "storage#object",
+    "md5Hash": "TGW7WSNBaRKEimuuBGFoiA==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2F0002_AUDIO_2026-10-12_130004Z.mhl?generation=1791819560527404&alt=media",
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/0002_AUDIO_2026-10-12_130004Z.mhl",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2F0002_AUDIO_2026-10-12_130004Z.mhl",
+    "size": "5586",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T15:39:20.617000+00:00",
+    "timeFinalized": "2026-10-12T15:39:20.617000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T15:39:20.617000+00:00",
+    "updated": "2026-10-12T15:39:20.617000+00:00"
+  }
+},
+{
+  "url": "gs://example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/ascmhl_chain.xml#1791819560712768",
+  "type": "cloud_object",
+  "metadata": {
+    "bucket": "example-media",
+    "contentType": "application/xml",
+    "crc32c": "H9Oksg==",
+    "etag": "CMD0q4PotJcDEAE=",
+    "generation": "1791819560712768",
+    "id": "example-media/SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/ascmhl_chain.xml/1791819560712768",
+    "kind": "storage#object",
+    "md5Hash": "c1+ebBqsCTqLLeMbR1Q8lw==",
+    "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2Fascmhl_chain.xml?generation=1791819560712768&alt=media",
+    "metageneration": "1",
+    "name": "SHOW-00001_EXAMPLE/20260918_EXAMPLE_DAY01/AUDIO/ascmhl/ascmhl_chain.xml",
+    "selfLink": "https://www.googleapis.com/storage/v1/b/example-media/o/SHOW-00001_EXAMPLE%2F20260918_EXAMPLE_DAY01%2FAUDIO%2Fascmhl%2Fascmhl_chain.xml",
+    "size": "505",
+    "storageClass": "STANDARD",
+    "timeCreated": "2026-10-12T15:39:20.837000+00:00",
+    "timeFinalized": "2026-10-12T15:39:20.837000+00:00",
+    "timeStorageClassUpdated": "2026-10-12T15:39:20.837000+00:00",
+    "updated": "2026-10-12T15:39:20.837000+00:00"
+  }
+}
+]

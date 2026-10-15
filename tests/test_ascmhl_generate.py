@@ -281,10 +281,10 @@ class TestSealAppend:
         assert 'action="verified"' in text
 
     def test_unqualified_generate_continues_in_the_recorded_format(self, tmp_path):
-        # A xxh64 history (Silverstack, the reference tool) appended to without
-        # naming a format: the recorded file is verified in xxh64 and a new file
-        # is recorded in xxh64 too - the default xxh128 is for fresh histories
-        # only, so a bare generate never forks the lineage by format.
+        # A xxh64 history appended to without naming a format: the recorded
+        # file is verified in xxh64 and a new file is recorded in xxh64 too -
+        # the default xxh128 is for fresh histories only, so a bare generate
+        # never forks the lineage by format.
         root = tmp_path / "card"
         make_tree(root, {"a.txt": b"x"})
         generate(root, algorithms=("xxh64",))

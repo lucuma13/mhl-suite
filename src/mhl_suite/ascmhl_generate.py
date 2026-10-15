@@ -41,7 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING
 
 from lxml import etree
 
@@ -108,7 +108,9 @@ from mhl_suite.verify import (
 from mhl_suite.xmlutil import serialize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+    from mhl_suite.osutils import TreeWalk
 
 
 class AscmhlGenerateError(MhlError):
@@ -257,28 +259,12 @@ def write_manifest(file_path: "str | Path", manifest: ManifestOut) -> None:
     """
     Stream one generation manifest to `file_path` (opened exclusively - a
     pre-existing file raises FileExistsError rather than being clobbered).
-    Records are interleaved in path order inside <hashes>; hash-format children
-    follow the XSD sequence order.
     """
     created = False
     try:
         with open(file_path, "xb") as fh:
             created = True
-            fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">\n')
-            fh.write(serialize(_creatorinfo_element(manifest.creation_date, manifest.comment)))
-            fh.write(serialize(_processinfo_element(manifest)))
-            _write_hashes(fh, manifest)
-            if manifest.seal_context:
-                fh.write(serialize(_metadata_element(manifest.seal_context)))
-            if manifest.references:
-                fh.write(b"  <references>\n")
-                for rel_path, c4_digest in manifest.references:
-                    ref = etree.Element("hashlistreference")
-                    etree.SubElement(ref, "path").text = rel_path
-                    etree.SubElement(ref, "c4").text = c4_digest
-                    fh.write(serialize(ref, "    "))
-                fh.write(b"  </references>\n")
-            fh.write(b"</hashlist>\n")
+            fh.writelines(_manifest_parts(manifest))
             sync_to_disk(fh)
     except BaseException:
         if created:  # never remove a file this call did not create
@@ -286,7 +272,34 @@ def write_manifest(file_path: "str | Path", manifest: ManifestOut) -> None:
         raise
 
 
-def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
+def manifest_bytes(manifest: ManifestOut) -> bytes:
+    """One generation manifest as bytes, exactly as write_manifest writes it."""
+    return b"".join(_manifest_parts(manifest))
+
+
+def _manifest_parts(manifest: ManifestOut) -> "Iterator[bytes]":
+    """
+    The manifest document piece by piece. Records are interleaved in path order
+    inside <hashes>; hash-format children follow the XSD sequence order.
+    """
+    yield b'<?xml version="1.0" encoding="UTF-8"?>\n<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">\n'
+    yield serialize(_creatorinfo_element(manifest.creation_date, manifest.comment))
+    yield serialize(_processinfo_element(manifest))
+    yield from _hashes_parts(manifest)
+    if manifest.seal_context:
+        yield serialize(_metadata_element(manifest.seal_context))
+    if manifest.references:
+        yield b"  <references>\n"
+        for rel_path, c4_digest in manifest.references:
+            ref = etree.Element("hashlistreference")
+            etree.SubElement(ref, "path").text = rel_path
+            etree.SubElement(ref, "c4").text = c4_digest
+            yield serialize(ref, "    ")
+        yield b"  </references>\n"
+    yield b"</hashlist>\n"
+
+
+def _hashes_parts(manifest: ManifestOut) -> "Iterator[bytes]":
     """
     The <hashes> block, omitted entirely when there is nothing to record.
 
@@ -297,9 +310,9 @@ def _write_hashes(fh: BinaryIO, manifest: ManifestOut) -> None:
     if not manifest.records:
         return
     ordered = sorted(manifest.records, key=lambda r: sort_key(r.path, is_dir=r.is_directory))
-    fh.write(b"  <hashes>\n")
-    fh.writelines(serialize(_record_element(record), "    ") for record in ordered)
-    fh.write(b"  </hashes>\n")
+    yield b"  <hashes>\n"
+    yield from (serialize(_record_element(record), "    ") for record in ordered)
+    yield b"  </hashes>\n"
 
 
 def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str, str]]") -> None:
@@ -310,6 +323,11 @@ def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str,
     The document indexes a whole history or collection, so it is replaced
     atomically.
     """
+    replace_file(file_path, directory_file_bytes(entries))
+
+
+def directory_file_bytes(entries: "list[tuple[str, str, str]]") -> bytes:
+    """The directory document write_directory_file writes, as bytes."""
     parts = [b'<?xml version="1.0" encoding="UTF-8"?>\n<ascmhldirectory xmlns="urn:ASC:MHL:DIRECTORY:v2.0">\n']
     for number, (rel_path, fmt, digest) in enumerate(entries, start=1):
         element = etree.Element("hashlist")
@@ -318,7 +336,7 @@ def write_directory_file(file_path: "str | Path", entries: "list[tuple[str, str,
         etree.SubElement(element, fmt).text = digest
         parts.append(serialize(element))
     parts.append(b"</ascmhldirectory>\n")
-    replace_file(file_path, b"".join(parts))
+    return b"".join(parts)
 
 
 def append_directory_entry(file_path: Path, rel_path: str, fmt: str, digest: str) -> None:
@@ -372,12 +390,21 @@ class GenerateOptions:
     """
     What a generate/verify-append operation computes and records. Empty
     `algorithms` means the history's own. `directory_hashes` records directory
-    hashes and compares them against the history's.
+    hashes and compares them against the history's. `process` is the
+    generation's processinfo (spec 5.6.2; `transfer` when a transfer tool
+    records what it read back at the destination), `comment` its creatorinfo
+    comment. `seal_context`, when given, is recorded as the manifest's
+    sealcontext instead of the root's own volume facts (osutils.seal_context) -
+    for a tree that is not on the volume it is read from, e.g. a bucket's
+    objects compared through a mirror of their History.
     """
 
     algorithms: "tuple[str, ...]" = ()
     directory_hashes: bool = False
     ignore_patterns: "tuple[str, ...]" = ()
+    process: str = "in-place"
+    comment: "str | None" = None
+    seal_context: "Mapping[str, str] | None" = None
 
 
 @dataclass
@@ -558,14 +585,22 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
     raise AscmhlGenerateError("\n".join(lines), hint="Rename the files so no two names are equivalent, and retry.")
 
 
-def _scan_level(prefix: str, history: History, options: GenerateOptions, propagated: "Sequence[str]") -> _Level:
+def _scan_level(
+    prefix: str,
+    history: History,
+    options: GenerateOptions,
+    propagated: "Sequence[str]",
+    precomputed: "Mapping[str, Sequence[HashEntry]] | None" = None,
+    walk: "TreeWalk | None" = None,
+) -> _Level:
     """
     Walk one level's scope (stopping at nested history roots) and collect its
     recorded set. `propagated` are the patterns this level receives from above:
     the operation's own at the top, and at a nested level the parent's effective
     list rebased into the child's scope - so a pattern naming a path inside the
     child means that path in the child's manifest too, and one naming a path
-    outside it does not reach the child at all.
+    outside it does not reach the child at all. `walk` is the walk seam
+    (osutils.TreeWalk), handed down to every nested level.
     """
     inherited = _inherited_ignores(history)
     effective = merged_ignore_patterns(inherited, propagated)
@@ -588,6 +623,8 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions, propaga
     def to_item(node: DirNode) -> _DirItem:
         item = _DirItem(rel=node.rel, stat=node.stat, child_history=child_roots.get(node.abs_path))
         for abs_path, rel, entry_stat in node.files:
+            if precomputed is not None and scope_path(prefix, rel) not in precomputed:
+                continue
             created, modified = file_dates(entry_stat)
             record = MediaRecord(rel, size=entry_stat.st_size, creation_date=created, last_modification_date=modified)
             file_item = _FileItem(abs_path=abs_path, record=record)
@@ -596,7 +633,8 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions, propaga
         item.subdirs = [to_item(sub) for sub in node.subdirs]
         return item
 
-    tree = to_item(walk_tree(root_abs, skip=skip, stop_at=child_roots, on_skip=on_skip))
+    # walk_tree resolved at call time (module global) so test monkeypatches bite.
+    tree = to_item((walk or walk_tree)(root_abs, skip=skip, stop_at=child_roots, on_skip=on_skip))
 
     # The walk runs in filesystem order and stays that way: _hash_and_label
     # orders every level's files together, which is what fixes hashing, manifest
@@ -621,6 +659,10 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions, propaga
         item.recorded = recorded_by_path.get(item.rel)
         if item.recorded is None:
             item.recorded = recorded_by_identity.get(unicodedata.normalize("NFC", item.rel))
+        if precomputed is not None:  # checked elsewhere against the bytes read: nothing to hash
+            item.hashed = [replace(e, action=None) for e in precomputed[scope_path(prefix, item.rel)]]
+            item.formats = [e.fmt for e in item.hashed]
+            continue
         # A recorded file must be verified against a recorded digest. When none
         # of the requested formats is recorded for it, the original's format has
         # computed as well to be compared.
@@ -642,7 +684,14 @@ def _scan_level(prefix: str, history: History, options: GenerateOptions, propaga
             continue
         child_rels.append(child_rel)
         children.append(
-            _scan_level(scope_path(prefix, child_rel), child, options, rebase_ignore_patterns(effective, child_rel))
+            _scan_level(
+                scope_path(prefix, child_rel),
+                child,
+                options,
+                rebase_ignore_patterns(effective, child_rel),
+                precomputed,
+                walk,
+            )
         )
     kept = [p for p in propagated if not any(anchored_within(p, rel) for rel in child_rels)]
     recorded_patterns = merged_ignore_patterns(inherited, kept)
@@ -678,6 +727,7 @@ def _hash_and_label(
     options: GenerateOptions,
     entries: "list[VerifyEntry]",
     *,
+    precomputed: "Mapping[str, Sequence[HashEntry]] | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     on_total: "Callable[[int], None] | None" = None,
     on_line: "OnLine | None" = None,
@@ -699,6 +749,10 @@ def _hash_and_label(
         key=lambda pair: sort_key(scope_path(pair[0].prefix, pair[1].rel)),
     )
     if not items:
+        return
+    if precomputed is not None:
+        for level, item in items:
+            _label(level, item, entries, on_line)
         return
     sizes = [item.record.size or 0 for _level, item in items]
     if on_total is not None:
@@ -746,19 +800,21 @@ def _label_file(prefix: str, item: _FileItem) -> "tuple[VerifyEntry, MediaRecord
         return unusable_hash_entry(item_path), None
 
     actions: dict[str, str] = {}
-    if recorded is None:  # unrecorded (a recorded file with nothing usable returned above)
+    comparisons = []
+    expected_by_format = dict(recorded.usable) if recorded is not None else {}
+    for fmt, computed in item.digests.items():
+        expected = expected_by_format.get(fmt)
+        if expected is None:
+            continue
+        ok = asc_check(fmt, expected).matches(computed)
+        comparisons.append(HashComparison(tag=fmt, expected=expected, computed=computed, ok=ok))
+        actions[fmt] = "verified" if ok else "failed"
+    if recorded is None or not comparisons:
+        # Unrecorded - or, with precomputed digests only, recorded in none of
+        # the formats checked (a recorded file above always gets one computed).
         verdict = "original"
         entry = VerifyEntry(path=item_path, status=Status.NEW, actual_size=item.record.size)
     else:
-        expected_by_format = dict(recorded.usable)
-        comparisons = []
-        for fmt, computed in item.digests.items():
-            expected = expected_by_format.get(fmt)
-            if expected is None:
-                continue
-            ok = asc_check(fmt, expected).matches(computed)
-            comparisons.append(HashComparison(tag=fmt, expected=expected, computed=computed, ok=ok))
-            actions[fmt] = "verified" if ok else "failed"
         matched = all(c.ok for c in comparisons)
         verdict = "verified" if matched else "failed"
         entry = VerifyEntry(
@@ -898,7 +954,7 @@ def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, 
     except OSError as exc:
         # A manifest written but not chained would load as unchained (34):
         # leave nothing behind.
-        manifest_path.unlink(missing_ok=True)
+        discard(manifest_path)
         result.write_failures.append(f"cannot write new generation {manifest_path}: {exc.strerror or exc}")
         return
     level.manifest_path = manifest_path
@@ -907,14 +963,21 @@ def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, 
 
 
 def _assemble_level(
-    level: _Level, options: GenerateOptions, op_start: datetime, result: GenerateResult, entries: "list[VerifyEntry]"
+    level: _Level,
+    options: GenerateOptions,
+    op_start: datetime,
+    result: GenerateResult,
+    entries: "list[VerifyEntry]",
+    *,
+    partial: bool = False,
 ) -> None:
     """Generate one level bottom-up (children first)."""
     for child in level.children:
-        _assemble_level(child, options, op_start, result, entries)
+        _assemble_level(child, options, op_start, result, entries, partial=partial)
 
     records = level.records  # labelled as each file was hashed
-    _completeness(level, entries)
+    if not partial:
+        _completeness(level, entries)
 
     root_hash = None
     if options.directory_hashes:
@@ -927,17 +990,24 @@ def _assemble_level(
             rel = child.manifest_path.relative_to(level.history.root).as_posix()
             references.append((rel, child.manifest_c4))
 
-    if not level.records_something:
-        result.report.notices.append(f"[NOTICE] {level.prefix or '.'}: nothing to record, no generation written")
+    if not level.records_something or (partial and not records and not references):
+        if not partial:  # a partial generation leaves untouched levels alone, quietly
+            result.report.notices.append(f"[NOTICE] {level.prefix or '.'}: nothing to record, no generation written")
         return
+
     manifest = ManifestOut(
         creation_date=iso_timestamp(op_start),
-        process="in-place",
+        process=options.process,
         ignore_patterns=level.merged_ignores,
         root_hash=root_hash,
         records=records,
         references=references,
-        seal_context=seal_context(os.fspath(level.history.root)),
+        seal_context=(
+            dict(options.seal_context)
+            if options.seal_context is not None
+            else seal_context(os.fspath(level.history.root))
+        ),
+        comment=options.comment,
     )
     _write_generation(level, manifest, op_start, result)
 
@@ -946,6 +1016,9 @@ def generate_ascmhl(
     root: "str | Path",
     options: "GenerateOptions | None" = None,
     *,
+    precomputed: "Mapping[str, Sequence[HashEntry]] | None" = None,
+    complete: bool = False,
+    walk: "TreeWalk | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     on_total: "Callable[[int], None] | None" = None,
     on_line: "OnLine | None" = None,
@@ -962,6 +1035,18 @@ def generate_ascmhl(
     read-only volume, Implementation Guidelines 2.7) are reported in
     `write_failures` while the verification outcome stands.
 
+    `precomputed`, if given, holds digests already checked against the files'
+    bytes elsewhere (a transfer's read), by path relative to `root` as walked:
+    only those files are recorded, nothing is read, and absent files are not
+    reported missing. Such a partial generation takes no directory hashes.
+    With `complete`, the precomputed digests stand for the whole scope - every
+    file the walk finds has one (a bucket's objects and their md5 metadata) -
+    so the run keeps generate's full contract: recorded files the walk did not
+    find are missing, and a level with nothing to record says so.
+
+    `walk` is the walk seam (osutils.TreeWalk) every level is scanned with;
+    the default reads the filesystem.
+
     `on_progress` receives per-chunk byte counts as files hash; `on_total`, if
     given, receives the total byte volume to be hashed once, before hashing.
     `on_line`, if given, receives each file's line as it is labelled, so a long
@@ -970,6 +1055,8 @@ def generate_ascmhl(
     """
     options = options or GenerateOptions()
     algorithms = tuple(dict.fromkeys(options.algorithms))
+    if precomputed is not None and options.directory_hashes:
+        raise AscmhlGenerateError("directory hashes need every file of the tree hashed, not precomputed digests")
 
     root = Path(os.path.abspath(os.fspath(root)))
     if not root.is_dir():
@@ -980,8 +1067,8 @@ def generate_ascmhl(
     if not algorithms:
         algorithms = _recorded_algorithms(history) or (DEFAULT_ALGORITHM,)
     patterns = tuple(normalize_ignore_pattern(p) for p in options.ignore_patterns)
-    options = GenerateOptions(algorithms, options.directory_hashes, patterns)
-    top = _scan_level("", history, options, patterns)
+    options = replace(options, algorithms=algorithms, ignore_patterns=patterns)
+    top = _scan_level("", history, options, patterns, precomputed, walk)
     levels = _flatten_levels(top)
     # An existing history is never refused for emptiness: the run reports its
     # verdict and appends only when there is something to append.
@@ -1004,8 +1091,10 @@ def generate_ascmhl(
             on_line(f"[SKIP] {rel} ({reason})")
 
     entries: list[VerifyEntry] = []
-    _hash_and_label(levels, options, entries, on_progress=on_progress, on_total=on_total, on_line=on_line)
-    _assemble_level(top, options, op_start, result, entries)
+    _hash_and_label(
+        levels, options, entries, precomputed=precomputed, on_progress=on_progress, on_total=on_total, on_line=on_line
+    )
+    _assemble_level(top, options, op_start, result, entries, partial=precomputed is not None and not complete)
 
     entries.sort(key=lambda e: sort_key(e.path, is_dir=e.is_directory))
     result.report.entries = entries

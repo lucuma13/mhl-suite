@@ -9,7 +9,7 @@ labels/parentheticals come from the shared renderer (mhl_suite.verify), so the r
 terminal cannot drift.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -84,7 +84,7 @@ class ManifestResult:
 
 
 @contextmanager
-def open_report(src: Path) -> Iterator[tuple[TextIO, Path]]:
+def open_report(src: Path) -> Generator[tuple[TextIO, Path]]:
     """
     Open a timestamped report log next to `src` and yield (file, path).
 
