@@ -12,15 +12,16 @@ import pytest
 
 SURFACE = {
     "mhl_suite": ["__version__", "Hasher", "hash_files"],
-    "mhl_suite._exit_codes": ["ExitCode", "SignalExit"],
     "mhl_suite.algorithms": ["ASC_FORMATS", "HashCheck", "asc_check"],
     "mhl_suite.ascmhl_generate": [
         "GenerateOptions",
         "ManifestOut",
+        "NextGeneration",
         "directory_file_bytes",
         "generate_ascmhl",
         "manifest_bytes",
         "manifest_filename",
+        "next_generation",
         "write_directory_file",
     ],
     "mhl_suite.ascmhl_history": [
@@ -33,15 +34,16 @@ SURFACE = {
         "ResolvedFile",
         "collect_recorded",
         "load_history",
+        "load_history_from",
         "merged_ignore_patterns",
         "parse_chain",
         "parse_generation_manifest",
         "scope_path",
     ],
     "mhl_suite.classic_seal": ["exclude_spec"],  # the -e matcher
-    "mhl_suite.classic_verify": ["AscManifestError", "parse_classic_manifest"],
-    "mhl_suite.discovery": ["AscmhlHistory", "ClassicManifest", "DiscoveredItem", "discover"],
-    "mhl_suite.errors": ["MhlError"],
+    "mhl_suite.classic_verify": ["AscManifestError", "parse_classic_bytes", "parse_classic_manifest"],
+    "mhl_suite.discovery": ["AscmhlHistory", "ClassicManifest", "DiscoveredItem", "discover", "hashlist_dialect"],
+    "mhl_suite.errors": ["ExitCode", "MhlError"],
     "mhl_suite.hashing": ["Hasher", "get_hashes"],
     "mhl_suite.ignorelist": ["OS_JUNK_PATTERNS"],
     "mhl_suite.osutils": [
@@ -65,6 +67,7 @@ SURFACE = {
         "ORANGE",
         "RED",
         "RESET",
+        "SignalExit",
         "Signalled",
         "add_exclude_arguments",
         "existing",
@@ -84,6 +87,9 @@ SURFACE = {
 SIGNATURES = {
     ("mhl_suite.ascmhl_generate", "generate_ascmhl"): {"precomputed", "on_line", "on_total", "on_progress"},
     ("mhl_suite.ascmhl_generate", "GenerateOptions"): {"algorithms", "ignore_patterns", "process", "comment"},
+    ("mhl_suite.ascmhl_generate", "next_generation"): {"history", "manifest", "op_start", "folder_name"},
+    ("mhl_suite.ascmhl_history", "load_history_from"): {"files", "root_label"},
+    ("mhl_suite.ascmhl_history", "History"): {"root", "generations", "children", "chain"},
     ("mhl_suite.hashing", "get_hashes"): {"on_progress"},
     ("mhl_suite.cli.toolkit", "interrupted"): {"note", "console"},
     ("mhl_suite.cli.toolkit", "add_exclude_arguments"): {"help_suffix"},

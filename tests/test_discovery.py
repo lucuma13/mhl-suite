@@ -6,6 +6,7 @@ every manifest under a tree once into typed items (ASC MHL generations
 deduplicated to one package item) and route each to the right dialect engine.
 """
 
+import io
 import tempfile
 import unicodedata
 from collections import Counter
@@ -15,7 +16,7 @@ from hypothesis import HealthCheck, assume, given, settings, strategies
 
 from mhl_suite import discovery
 from mhl_suite.ascmhl_ops import flatten_ascmhl
-from mhl_suite.discovery import AscmhlHistory, ClassicManifest, StandaloneManifest
+from mhl_suite.discovery import AscmhlHistory, ClassicManifest, StandaloneManifest, hashlist_dialect
 from mhl_suite.verify import RenderedLine, VerifyReport
 from tests.helpers import make_mhl_with_size, make_package, make_tree
 
@@ -503,3 +504,14 @@ class TestItemWeights:
         pkg = make_package(tmp_path / "pkg", {"a.bin": b"x" * 30, "sub/b.bin": b"y" * 20})
         item = discovery.classify(next((pkg / "ascmhl").glob("*.mhl")))
         assert item.weight() == 50
+
+
+def test_hashlist_dialect_sniffs_a_stream_as_it_sniffs_a_file(tmp_path):
+    """A manifest fetched into memory is classified by the same root-tag peek."""
+    classic = b'<?xml version="1.0"?><hashlist version="1.1"><hash><file>a</file></hash></hashlist>'
+    asc = b'<?xml version="1.0"?><hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"></hashlist>'
+    (tmp_path / "c.mhl").write_bytes(classic)
+    assert hashlist_dialect(tmp_path / "c.mhl") == hashlist_dialect(io.BytesIO(classic)) == "classic"
+    assert hashlist_dialect(io.BytesIO(asc)) == "asc"
+    assert hashlist_dialect(io.BytesIO(b"<x/>")) is None
+    assert hashlist_dialect(io.BytesIO(b"<hashlist")) is None

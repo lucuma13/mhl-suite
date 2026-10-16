@@ -355,13 +355,46 @@ def record_in_directory_file(directory_file: Path, manifest_path: Path) -> str:
     return c4_digest
 
 
+def _next_number(history: History) -> int:
+    return history.generations[-1].number + 1 if history.generations else 1
+
+
 def next_generation_path(history: History, op_start: datetime) -> Path:
     """
     Where `history`'s next generation manifest goes: its ascmhl/ folder, next
     sequence number, spec 6.3 naming.
     """
-    number = history.generations[-1].number + 1 if history.generations else 1
-    return history.root / ASCMHL_FOLDER / manifest_filename(number, history.root.name, op_start)
+    return history.root / ASCMHL_FOLDER / manifest_filename(_next_number(history), history.root.name, op_start)
+
+
+@dataclass(frozen=True)
+class NextGeneration:
+    """
+    The next generation of a History as bytes for a caller storing it elsewhere.
+    """
+
+    filename: str  # the manifest's name in ascmhl/
+    manifest: bytes
+    c4: str  # the manifest's digest, as the chain records it
+    chain: bytes  # the chain extended by the manifest
+
+
+def next_generation(
+    history: History, manifest: ManifestOut, op_start: datetime, *, folder_name: "str | None" = None
+) -> NextGeneration:
+    """
+    Assemble `history`'s next generation without writing it: the manifest named
+    by spec 6.3 (`folder_name` when the History's root does not carry the
+    folder's name), its C4, and the History's chain extended by it. Pure; the
+    caller stores both where its History lives.
+    """
+    number = _next_number(history)
+    filename = manifest_filename(number, history.root.name if folder_name is None else folder_name, op_start)
+    data = manifest_bytes(manifest)
+    hasher = ASC_FORMATS["c4"].factory()
+    hasher.update(data)
+    c4 = hasher.hexdigest()
+    return NextGeneration(filename, data, c4, directory_file_bytes([*history.chain, (filename, "c4", c4)]))
 
 
 def append_generation(history: History, manifest: ManifestOut, op_start: datetime) -> "tuple[Path, str]":

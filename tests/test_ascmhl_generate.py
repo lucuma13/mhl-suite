@@ -24,16 +24,18 @@ from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
     GenerateOptions,
     ManifestOut,
+    append_generation,
     generate_ascmhl,
     manifest_filename,
+    next_generation,
     write_directory_file,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import Generation, History
-from mhl_suite.record import HashEntry, MediaRecord
+from mhl_suite.record import HashEntry, MediaRecord, iso_timestamp
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
-from tests.helpers import asc_hash_record, make_asc_package, make_tree, statuses
+from tests.helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):
@@ -152,6 +154,42 @@ class TestWriters:
     def test_manifest_filename_follows_spec_naming(self):
         moment = datetime(2026, 1, 7, 8, 2, 28, tzinfo=UTC)
         assert manifest_filename(1, "A002R2EC", moment) == "0001_A002R2EC_2026-01-07_080228Z.mhl"
+
+
+class TestNextGeneration:
+    """
+    next_generation assembles what append_generation writes, byte for byte,
+    without writing.
+    """
+
+    def test_matches_append_generation(self, tmp_path):
+        root = tmp_path / "pkg"
+        make_package(root, {"a.txt": b"a\n"})
+        history = ascmhl_history.load_history(root)
+        now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        manifest = ManifestOut(creation_date=iso_timestamp(now), process="transfer", comment="bytes")
+        assembled = next_generation(history, manifest, now)
+        written, c4 = append_generation(history, manifest, now)
+        assert assembled.filename == written.name == manifest_filename(2, "pkg", now)
+        assert assembled.manifest == written.read_bytes()
+        assert assembled.c4 == c4
+        assert assembled.chain == (root / "ascmhl" / "ascmhl_chain.xml").read_bytes()
+        reloaded = ascmhl_history.load_history(root)
+        assert [g.number for g in reloaded.generations] == [1, 2]
+        assert reloaded.chain[-1] == (assembled.filename, "c4", assembled.c4)
+
+    def test_folder_name_for_a_history_without_one(self, tmp_path):
+        root = tmp_path / "pkg"
+        make_package(root, {"a.txt": b"a\n"})
+        files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        history = ascmhl_history.load_history_from(files, "gs://bkt/pkg")
+        now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        manifest = ManifestOut(creation_date=iso_timestamp(now), process="transfer")
+        assembled = next_generation(history, manifest, now, folder_name="pkg")
+        assert assembled.filename.startswith("0002_pkg_")
+        files[f"ascmhl/{assembled.filename}"] = assembled.manifest
+        files["ascmhl/ascmhl_chain.xml"] = assembled.chain
+        assert len(ascmhl_history.load_history_from(files, "gs://bkt/pkg").generations) == 2
 
 
 class TestSealInitiate:

@@ -13,6 +13,7 @@ a per-file outcome, not a manifest failure), and the CLIs render the
 returned VerifyReport via the shared renderer (mhl_suite.verify).
 """
 
+import io
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -30,6 +31,7 @@ from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_el
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from typing import BinaryIO
 
     from mhl_suite.verify import Digests
 
@@ -108,15 +110,30 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
     (corruption or tampering). Entries without a <file> child are silently
     skipped.
     """
+    return _parse_classic(mhl_file, lambda: mhl_file)
+
+
+def parse_classic_bytes(data: bytes, label: str) -> ParsedManifest:
+    """
+    parse_classic_manifest over bytes already in memory; errors name `label`.
+    """
+    return _parse_classic(label, lambda: io.BytesIO(data))
+
+
+def _parse_classic(label: str, source: "Callable[[], str | BinaryIO]") -> ParsedManifest:
+    """
+    The classic parser over `source()` (a path or a fresh stream, opened twice);
+    errors name `label`.
+    """
     records: list[FileRecord] = []
     hash_bytes = 0
     try:
-        root = root_element(mhl_file)
+        root = root_element(source())
         if localname(root.tag) != "hashlist":
-            raise NotManifestError(mhl_file)
+            raise NotManifestError(label)
         if is_asc_root(root):
-            raise AscManifestError(mhl_file)
-        for _, h in etree.iterparse(mhl_file, events=("end",), tag="{*}hash"):
+            raise AscManifestError(label)
+        for _, h in etree.iterparse(source(), events=("end",), tag="{*}hash"):
             file_el = h.find("{*}file")
             if file_el is None or file_el.text is None:
                 release_processed(h)
@@ -156,9 +173,9 @@ def parse_classic_manifest(mhl_file: str) -> ParsedManifest:
                 hash_bytes += recorded_size
             release_processed(h)
     except etree.XMLSyntaxError as exc:
-        raise MalformedManifestError(mhl_file, str(exc)) from exc
+        raise MalformedManifestError(label, str(exc)) from exc
     except OSError as exc:
-        raise UnreadableManifestError(mhl_file, exc) from exc
+        raise UnreadableManifestError(label, exc) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)
 
 

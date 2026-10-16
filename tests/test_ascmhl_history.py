@@ -153,6 +153,108 @@ class TestLoadHistory:
             verify.load_history(package)
 
 
+def _as_bytes(root: Path) -> dict[str, bytes]:
+    """
+    Every file under `root` as load_history_from takes it: root-relative posix
+    path -> bytes.
+    """
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+class TestLoadHistoryFrom:
+    """
+    The same gate over bytes in memory: what load_history reads off a folder,
+    load_history_from takes as bytes.
+    """
+
+    def test_reads_what_load_history_reads(self, package):
+        CliRunner().invoke(commands.create, [str(package), "-h", "md5"])
+        on_disk = verify.load_history(package)
+        in_memory = verify.load_history_from(_as_bytes(package), "gs://bkt/pkg")
+        assert [g.number for g in in_memory.generations] == [1, 2]
+        assert in_memory.chain == on_disk.chain
+        assert in_memory.chain[0][0] == on_disk.generations[0].file_path.name
+        assert in_memory.root == Path(".")
+        assert [g.file_path.as_posix() for g in in_memory.generations] == [
+            f"ascmhl/{g.file_path.name}" for g in on_disk.generations
+        ]
+        theirs = {r.path: r.size for g in on_disk.generations for r in g.records}
+        ours = {r.path: r.size for g in in_memory.generations for r in g.records}
+        assert ours == theirs
+
+    def test_nested_history_is_a_child_with_a_relative_root(self, tmp_path):
+        root = tmp_path / "pkg"
+        make_package(root / "sub", {"child.mov": b"child\n"})
+        make_package(root, {"top.txt": b"top\n"})
+        history = verify.load_history_from(_as_bytes(root), "gs://bkt/pkg")
+        (child,) = history.children
+        assert child.root == Path("sub")
+        assert child.children == []
+        assert [prefix for prefix, _ in history.walk()] == ["", "sub"]
+        recorded = verify.collect_recorded(history, verify.IgnoreMatcher(history))
+        assert {r.path for r in recorded if not r.is_directory} == {"top.txt", "sub/child.mov"}
+
+    def test_media_bytes_are_ignored(self, package):
+        files = _as_bytes(package)
+        files["top.txt"] = b"changed"  # a media file is none of the loader's business
+        files["ascmhl/notes/readme.txt"] = b"nor a file deeper than the folder"
+        assert len(verify.load_history_from(files, "x").generations) == 1
+
+    def test_no_history_names_the_root(self):
+        with pytest.raises(verify.NoHistoryError) as excinfo:
+            verify.load_history_from({"a.mov": b""}, "gs://bkt/pkg")
+        assert str(excinfo.value) == "'gs://bkt/pkg' has no ASC MHL history"
+
+    def test_missing_chain_is_exit_32_naming_the_folder(self, package):
+        files = {k: v for k, v in _as_bytes(package).items() if not k.endswith("ascmhl_chain.xml")}
+        with pytest.raises(verify.NoChainError) as excinfo:
+            verify.load_history_from(files, "gs://bkt/pkg")
+        assert str(excinfo.value) == "'gs://bkt/pkg/ascmhl' has no chain file"
+
+    def test_modified_manifest_is_exit_31_naming_the_object(self, package):
+        files = _as_bytes(package)
+        (name,) = [k for k in files if k.startswith("ascmhl/0001")]
+        files[name] = files[name].replace(b"original", b"verified")
+        with pytest.raises(verify.ModifiedManifestError) as excinfo:
+            verify.load_history_from(files, "gs://bkt/pkg")
+        assert excinfo.value.subject == f"gs://bkt/pkg/{name}"
+
+    def test_unlisted_generation_is_exit_34(self, package):
+        files = _as_bytes(package)
+        (name,) = [k for k in files if k.startswith("ascmhl/0001")]
+        files[name.replace("0001", "0002", 1)] = files[name]
+        with pytest.raises(verify.UnchainedManifestError):
+            verify.load_history_from(files, "x")
+
+    def test_missing_listed_manifest_is_exit_33(self, package):
+        files = _as_bytes(package)
+        (name,) = [k for k in files if k.startswith("ascmhl/0001")]
+        del files[name]
+        with pytest.raises(verify.MissingManifestError) as excinfo:
+            verify.load_history_from(files, "gs://bkt/pkg")
+        assert excinfo.value.subject == f"gs://bkt/pkg/{name}"
+
+    def test_malformed_manifest_is_exit_40_with_the_reason(self, package):
+        files = _as_bytes(package)
+        (name,) = [k for k in files if k.startswith("ascmhl/0001")]
+        files[name] = b"<hashlist><not closed"
+        c4 = ALGORITHMS["c4"].factory()
+        c4.update(files[name])
+        chain = files["ascmhl/ascmhl_chain.xml"].decode()
+        files["ascmhl/ascmhl_chain.xml"] = re.sub(r"<c4>[^<]+</c4>", f"<c4>{c4.hexdigest()}</c4>", chain).encode()
+        with pytest.raises(verify.MalformedHistoryError) as excinfo:
+            verify.load_history_from(files, "gs://bkt/pkg")
+        assert str(excinfo.value).startswith(f"'gs://bkt/pkg/{name}' is not well-formed XML: ")
+        assert "line 1, column" in str(excinfo.value)
+
+    def test_malformed_chain_is_exit_40_naming_the_chain(self, package):
+        files = _as_bytes(package)
+        files["ascmhl/ascmhl_chain.xml"] = b"<ascmhldirectory>"
+        with pytest.raises(verify.MalformedHistoryError) as excinfo:
+            verify.load_history_from(files, "gs://bkt/pkg")
+        assert excinfo.value.subject == "gs://bkt/pkg/ascmhl/ascmhl_chain.xml"
+
+
 class TestVerifyPackage:
     """verify_ascmhl returns the pinned exit codes and structured per-file outcomes."""
 

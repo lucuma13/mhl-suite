@@ -21,6 +21,8 @@ catches the base and never enumerates them.
 
 from mhl_suite._exit_codes import ExitCode
 
+__all__ = ["ExitCode", "MhlError"]
+
 
 class MhlError(Exception):
     """One engine failure, ready for the terminal."""

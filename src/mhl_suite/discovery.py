@@ -49,6 +49,7 @@ from mhl_suite.verify import RenderedLine, VerifyReport, render_verify_tagged
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+    from typing import BinaryIO
 
     from mhl_suite.ascmhl_history import History
     from mhl_suite.classic_verify import ParsedManifest
@@ -75,10 +76,11 @@ def is_ascmhl_v2(mhl_file: "str | Path") -> bool:
         return False
 
 
-def hashlist_dialect(path: "str | Path") -> "Literal['asc', 'classic'] | None":
+def hashlist_dialect(path: "str | Path | BinaryIO") -> "Literal['asc', 'classic'] | None":
     """
     The MHL dialect `path`'s root element declares: 'asc', 'classic', or None
-    when it is no <hashlist> (or cannot be read as XML).
+    when it is no <hashlist> (or cannot be read as XML). `path` may be an open
+    stream - a manifest fetched into memory is sniffed the same way.
     """
     try:
         top = xmlutil.root_element(path)

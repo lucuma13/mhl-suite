@@ -18,6 +18,7 @@ from lxml import etree
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
 
 ASC_NAMESPACE = "urn:ASC:MHL:v2.0"
 
@@ -52,7 +53,7 @@ def release_processed(element: "etree._Element") -> None:
         del parent[0]
 
 
-def root_element(file_path: "str | Path") -> "etree._Element":
+def root_element(file_path: "str | Path | BinaryIO") -> "etree._Element":
     """
     The document's root element from its start tag alone, for callers that only
     need to know what kind of manifest they hold.

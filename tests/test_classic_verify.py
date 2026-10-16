@@ -630,6 +630,37 @@ class TestVerifyManifestOutcomes:
             classic_verify.verify_classic(str(manifest))
 
 
+class TestParseClassicBytes:
+    """
+    parse_classic_bytes is the classic parser over bytes in memory; errors name
+    the label given.
+    """
+
+    def test_reads_what_the_file_parser_reads(self, tmp_path):
+        manifest = tmp_path / "m.mhl"
+        manifest.write_text(
+            '<?xml version="1.0"?><hashlist version="1.1">'
+            "<hash><file>a.bin</file><size>4</size><md5>0123456789abcdef0123456789abcdef</md5></hash></hashlist>"
+        )
+        from_file = classic_verify.parse_classic_manifest(str(manifest))
+        from_bytes = classic_verify.parse_classic_bytes(manifest.read_bytes(), "gs://bkt/m.mhl")
+        assert [(r.path, r.recorded_size) for r in from_bytes.records] == [("a.bin", 4)]
+        assert from_bytes == from_file
+
+    @pytest.mark.parametrize(
+        ("xml", "error"),
+        [
+            (b"<hashlist><hash><file>x</file>", classic_verify.MalformedManifestError),
+            (b"<x/>", classic_verify.NotManifestError),
+            (b'<hashlist version="2.0"><hash><path>a</path></hash></hashlist>', classic_verify.AscManifestError),
+        ],
+    )
+    def test_errors_name_the_label(self, xml, error):
+        with pytest.raises(error) as excinfo:
+            classic_verify.parse_classic_bytes(xml, "gs://bkt/m.mhl")
+        assert excinfo.value.subject == "gs://bkt/m.mhl"
+
+
 class TestVerifyNullAndHashEdgeCases:
     """
     Null-tag, hash-element, and uncomputable-hash edge cases for classic_verify.

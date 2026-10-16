@@ -61,7 +61,7 @@ class TestExitCodes:
         ("error", "code"),
         [
             (NoHistoryError("/c"), ExitCode.NO_HISTORY),
-            (NoChainError("/c/ascmhl/0001.mhl"), ExitCode.NO_CHAIN),
+            (NoChainError("/c/ascmhl"), ExitCode.NO_CHAIN),
             (ModifiedManifestError("/c"), ExitCode.MODIFIED_MANIFEST),
             (MissingManifestError("/c"), ExitCode.MISSING_MANIFEST),
             (UnchainedManifestError("/c"), ExitCode.UNCHAINED_MANIFEST),
@@ -85,7 +85,7 @@ class TestMessages:
         ("error", "expected"),
         [
             (NoHistoryError("/c"), "'/c' has no ASC MHL history"),
-            (NoChainError("/c/ascmhl/0001.mhl"), "'/c/ascmhl' has no chain file"),
+            (NoChainError("/c/ascmhl"), "'/c/ascmhl' has no chain file"),
             (ModifiedManifestError("/m"), "'/m' was modified after the chain recorded it"),
             (MissingManifestError("/m"), "'/m' is recorded in the chain but missing"),
             (UnchainedManifestError("/m"), "'/m' is not recorded in the chain"),

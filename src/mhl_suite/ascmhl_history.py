@@ -1,25 +1,26 @@
 """
 ASC MHL history reading: the native loader, the history model, and read-only
-verification. Everything here only ever *reads* a History - the manifest
-writers and the generation-appending engine live in mhl_suite.ascmhl_generate,
-the remaining operations in mhl_suite.ascmhl_ops.
+verification. Everything here only ever *reads* a History - the manifest writers
+and the generation-appending engine live in mhl_suite.ascmhl_generate, the
+remaining operations in mhl_suite.ascmhl_ops.
 
-The suite owns the parsing end-to-end: load_history() reads a media
-directory's `ascmhl/` folder - validating the chain file (each generation
-manifest's recorded hash is recomputed - the history integrity gate of spec
-5.4), parsing every generation manifest, and descending into nested child
-histories - and verify_ascmhl() reduces the loaded history to the shared
-engine's FileRecords (original-generation hash and size per file,
+The suite owns the parsing end-to-end: load_history() reads a media directory's
+`ascmhl/` folder - validating the chain file (each generation manifest's
+recorded hash is recomputed - the history integrity gate of spec 5.4), parsing
+every generation manifest, and descending into nested child histories;
+load_history_from() runs the same gate over manifests already in memory (a
+bucket's, mirrored as bytes) - and verify_ascmhl() reduces the loaded history to
+the shared engine's FileRecords (original-generation hash and size per file,
 `previousPath` renames resolved, ignore patterns applied) plus the ASC-only
 policy the engine doesn't know about: new-file detection and the exit-code
 precedence.
 
-The ASC MHL specification (v1.0) is the authority for what verifying means
-here, notably:
-  * previousPath chains are resolved across any number of generations -
-    files renamed "throughout the lifecycle" stay verifiable (5.3.3).
-  * A hash entry labeled `original` or `verified` can vouch for a file;
-    `failed` and unlabeled entries cannot (5.6.4).
+The ASC MHL specification (v1.0) is the authority for what verifying means here,
+notably:
+  * previousPath chains are resolved across any number of generations - files
+    renamed "throughout the lifecycle" stay verifiable (5.3.3).
+  * A hash entry labeled `original` or `verified` can vouch for a file; `failed`
+    and unlabeled entries cannot (5.6.4).
   * A recorded file whose entries are all unusable is an unsuccessful
     verification, never an "unknown file".
   * Every history's recorded ignore patterns govern its own subtree, and the
@@ -28,17 +29,19 @@ here, notably:
 Where the spec is silent, behaviour stays interoperable with the reference
 `ascmhl` tool: generation-file discovery, traversal/report order, and the
 10/11/20/21/30-33 exit codes. The test suite pins both - spec conformance on
-hand-written histories, interop on histories written by the reference library
-(a dev dependency only). Never prints, never exits.
+hand-written histories, interop on histories written by the reference library (a
+dev dependency only). Never prints, never exits.
 """
 
+import contextlib
+import io
 import os
 import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import pathspec
 from lxml import etree
@@ -64,8 +67,11 @@ from mhl_suite.verify import (
 from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+    from contextlib import AbstractContextManager
+    from typing import BinaryIO
 
+    from mhl_suite.hashing import Hasher
     from mhl_suite.osutils import TreeWalk
     from mhl_suite.verify import Digests
 
@@ -121,8 +127,8 @@ class NoHistoryError(HistoryError):
 class NoChainError(HistoryError):
     code = ExitCode.NO_CHAIN
 
-    def __init__(self, path: "str | Path") -> None:
-        super().__init__("has no chain file", subject=Path(path).parent)
+    def __init__(self, folder: "str | Path") -> None:
+        super().__init__("has no chain file", subject=folder)
 
 
 class ModifiedManifestError(HistoryError):
@@ -197,11 +203,16 @@ class Generation:
 
 @dataclass
 class History:
-    """A loaded ASC MHL History: its generations plus nested child histories."""
+    """
+    A loaded ASC MHL History: its generations plus nested child histories.
+    `root` is the media directory the manifests describe - absolute from
+    load_history, relative to the mapping's root from load_history_from.
+    """
 
     root: Path
     generations: list[Generation]
     children: "list[History]" = field(default_factory=list)
+    chain: "list[tuple[str, str, str]]" = field(default_factory=list)
 
     def walk(self) -> "Iterator[tuple[str, History]]":
         """Yield (posix path prefix relative to this root, history) for self and every descendant."""
@@ -233,11 +244,11 @@ def _hash_entries(container: "etree._Element") -> "list[HashEntry]":
 
 def _parse_media_element(element: "etree._Element", *, is_directory: bool) -> "MediaRecord | None":
     """
-    Reduce one <hash> / <directoryhash> element to a MediaRecord (None without
-    a <path>). Only direct children are read - a <metadata> block may contain
-    arbitrary XML, including elements that happen to share hash-format names.
-    A <directoryhash>'s content/structure entries are not verifiable file
-    content; they are kept for record copying (rename, roothash reuse).
+    Reduce one <hash> / <directoryhash> element to a MediaRecord (None without a
+    <path>). Only direct children are read - a <metadata> block may contain
+    arbitrary XML, including elements that happen to share hash-format names. A
+    <directoryhash>'s content/structure entries are not verifiable file content;
+    they are kept for record copying (rename, roothash reuse).
     """
     record = MediaRecord(path="", is_directory=is_directory)
     for child in element:
@@ -269,23 +280,31 @@ def parse_generation_manifest(file_path: Path, number: int) -> Generation:
     describes the root directory, not a file, and carries no <path> - it never
     becomes a record; its content/structure pair is kept on the Generation.
     """
+    with open(file_path, "rb") as fh:
+        return _parse_generation(fh, file_path, number)
+
+
+def _parse_generation(source: "BinaryIO", file_path: Path, number: int) -> Generation:
+    """
+    parse_generation_manifest over an open stream; `file_path` is what the
+    Generation records.
+    """
     records: list[MediaRecord] = []
     ignore_patterns: list[str] = []
     root_hash: tuple[list[HashEntry], list[HashEntry]] | None = None
     tags = ("{*}hash", "{*}directoryhash", "{*}ignore", "{*}roothash")
-    with open(file_path, "rb") as fh:
-        for _, element in etree.iterparse(fh, events=("end",), tag=tags):
-            name = localname(element.tag)
-            if name == "ignore":
-                ignore_patterns.extend(p.text.strip() for p in element.iterfind("{*}pattern") if p.text)
-            elif name == "roothash":
-                containers = {localname(child.tag): _hash_entries(child) for child in element}
-                root_hash = (containers.get("content", []), containers.get("structure", []))
-            else:
-                record = _parse_media_element(element, is_directory=(name == "directoryhash"))
-                if record is not None:
-                    records.append(record)
-            release_processed(element)
+    for _, element in etree.iterparse(source, events=("end",), tag=tags):
+        name = localname(element.tag)
+        if name == "ignore":
+            ignore_patterns.extend(p.text.strip() for p in element.iterfind("{*}pattern") if p.text)
+        elif name == "roothash":
+            containers = {localname(child.tag): _hash_entries(child) for child in element}
+            root_hash = (containers.get("content", []), containers.get("structure", []))
+        else:
+            record = _parse_media_element(element, is_directory=(name == "directoryhash"))
+            if record is not None:
+                records.append(record)
+        release_processed(element)
     return Generation(
         number=number, file_path=file_path, records=records, ignore_patterns=ignore_patterns, root_hash=root_hash
     )
@@ -299,47 +318,179 @@ def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
     """
     if not chain_path.exists():
         return []
-    entries: list[tuple[str, str, str]] = []
     with open(chain_path, "rb") as fh:
-        for _, element in etree.iterparse(fh, events=("end",), tag="{*}hashlist"):
-            filename = ""
-            hash_format = ""
-            digest = ""
-            for child in element:
-                name = localname(child.tag)
-                if name == "path" and child.text:
-                    filename = child.text.strip()
-                elif name in ASC_FORMATS and child.text:
-                    hash_format = name
-                    digest = child.text.strip()
-            if filename and hash_format:
-                entries.append((filename, hash_format, digest))
-            release_processed(element)
+        return _chain_entries(fh)
+
+
+def _chain_entries(source: "BinaryIO") -> "list[tuple[str, str, str]]":
+    """parse_chain over an open stream."""
+    entries: list[tuple[str, str, str]] = []
+    for _, element in etree.iterparse(source, events=("end",), tag="{*}hashlist"):
+        filename = ""
+        hash_format = ""
+        digest = ""
+        for child in element:
+            name = localname(child.tag)
+            if name == "path" and child.text:
+                filename = child.text.strip()
+            elif name in ASC_FORMATS and child.text:
+                hash_format = name
+                digest = child.text.strip()
+        if filename and hash_format:
+            entries.append((filename, hash_format, digest))
+        release_processed(element)
     return entries
 
 
-def _validate_chain(ascmhl_dir: Path) -> set[str]:
+# -----------------------------------------------------------------------------
+# Loading: one gate over an ascmhl/ folder, on disk or in memory
+# -----------------------------------------------------------------------------
+
+
+class _Folder(Protocol):
+    """
+    One ascmhl/ folder as the loader reads it - on disk (`_DiskFolder`) or as
+    bytes already in memory (`_BytesFolder`) - so the gate exists once.
+    """
+
+    def present(self) -> bool:
+        """Whether the folder exists at all."""
+        ...
+
+    def names(self) -> "list[str]":
+        """The entries the folder holds."""
+        ...
+
+    def where(self, name: str = "") -> "str | Path":
+        """How an error names `name` - the folder itself when empty."""
+        ...
+
+    def source(self, name: str) -> "AbstractContextManager[BinaryIO]":
+        """`name` open for iterparse."""
+        ...
+
+    def path(self, name: str) -> Path:
+        """`name` as Generation.file_path records it."""
+        ...
+
+    def digest(self, name: str, factory: "Callable[[], Hasher]") -> str:
+        """`name`'s digest under `factory`, for the chain gate."""
+        ...
+
+
+@dataclass(frozen=True)
+class _DiskFolder:
+    folder: Path
+
+    def present(self) -> bool:
+        return self.folder.is_dir()
+
+    def names(self) -> "list[str]":
+        return [entry.name for entry in self.folder.iterdir()] if self.folder.is_dir() else []
+
+    def where(self, name: str = "") -> Path:
+        return self.folder / name if name else self.folder
+
+    @contextlib.contextmanager
+    def source(self, name: str) -> "Generator[BinaryIO]":
+        with open(self.folder / name, "rb") as fh:
+            yield fh
+
+    def path(self, name: str) -> Path:
+        return self.folder / name
+
+    def digest(self, name: str, factory: "Callable[[], Hasher]") -> str:
+        return hashing.get_hashes(os.fspath(self.folder / name), [factory])[0]
+
+
+@dataclass(frozen=True)
+class _BytesFolder:
+    files: "Mapping[str, bytes]"  # entry name -> content
+    label: str  # how an error names the folder
+    rel: Path  # the folder, relative to the mapping's root
+
+    def present(self) -> bool:
+        return bool(self.files)
+
+    def names(self) -> "list[str]":
+        return list(self.files)
+
+    def where(self, name: str = "") -> str:
+        return f"{self.label}/{name}" if name else self.label
+
+    @contextlib.contextmanager
+    def source(self, name: str) -> "Generator[BinaryIO]":
+        yield io.BytesIO(self.files[name])
+
+    def path(self, name: str) -> Path:
+        return self.rel / name
+
+    def digest(self, name: str, factory: "Callable[[], Hasher]") -> str:
+        hasher = factory()
+        hasher.update(self.files[name])
+        return hasher.hexdigest()
+
+
+def _chain_gate(folder: _Folder) -> "tuple[list[tuple[str, str, str]], set[str]]":
     """
     The history integrity gate (spec 5.4): the chain file must exist alongside
     the generation manifests, and every generation it references must be
-    present with its recorded hash unchanged. Returns the filenames the chain
-    lists - the History's table of contents, which the caller holds the
-    folder against.
+    present with its recorded hash unchanged. Returns the chain's entries and
+    the filenames it lists - the History's table of contents, which the caller
+    holds the folder against.
     """
-    chain_path = ascmhl_dir / CHAIN_FILENAME
-    if ascmhl_dir.exists() and not chain_path.exists():
-        raise NoChainError(chain_path)
+    if not folder.present():
+        return [], set()
+    names = set(folder.names())
+    if CHAIN_FILENAME not in names:
+        raise NoChainError(folder.where())
+    try:
+        with folder.source(CHAIN_FILENAME) as fh:
+            chain = _chain_entries(fh)
+    except etree.XMLSyntaxError as exc:
+        raise MalformedHistoryError(folder.where(CHAIN_FILENAME), exc.msg or str(exc)) from exc
     listed: set[str] = set()
-    for filename, hash_format, digest in parse_chain(chain_path):
-        manifest = ascmhl_dir / filename
-        if not manifest.exists():
-            raise MissingManifestError(manifest)
+    for filename, hash_format, digest in chain:
+        if filename not in names:
+            raise MissingManifestError(folder.where(filename))
         check = asc_check(hash_format, digest)
-        computed = hashing.get_hashes(str(manifest), [check.algorithm.factory])[0]
-        if not check.matches(computed):
-            raise ModifiedManifestError(manifest)
+        if not check.matches(folder.digest(filename, check.algorithm.factory)):
+            raise ModifiedManifestError(folder.where(filename))
         listed.add(filename)
-    return listed
+    return chain, listed
+
+
+def _generations(folder: _Folder, root: "str | Path") -> "tuple[list[Generation], list[tuple[str, str, str]]]":
+    """
+    The folder's generations through the gate: the chain first, then every
+    conforming generation file (NNNN_*.mhl; ._ copies and other names skipped)
+    must be one the chain lists. Raises a HistoryError subclass for the
+    history-integrity failures (missing history 30 / modified manifest 31 /
+    missing chain 32 / missing manifest 33 / unchained manifest 34) and
+    MalformedHistoryError (40) naming the file and libxml2's reason. No media
+    files are read - only the (small) manifest files themselves are hashed.
+    """
+    chain, listed = _chain_gate(folder)
+    numbered: list[tuple[int, str]] = []
+    for name in folder.names():
+        if name.startswith("._") or not name.endswith(".mhl"):
+            continue
+        match = GENERATION_RE.match(name[:-4])
+        if match:  # non-conforming names are skipped
+            numbered.append((int(match.group(1)), name))
+    if not numbered:
+        raise NoHistoryError(root)
+    for _, name in sorted(numbered):
+        if name not in listed:
+            raise UnchainedManifestError(folder.where(name))
+    generations: list[Generation] = []
+    for number, name in sorted(numbered):
+        try:
+            with folder.source(name) as fh:
+                generations.append(_parse_generation(fh, folder.path(name), number))
+        except etree.XMLSyntaxError as exc:
+            raise MalformedHistoryError(folder.where(name), exc.msg or str(exc)) from exc
+    return generations, chain
 
 
 def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> History:
@@ -363,50 +514,49 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
 
 def load_history(root_path: "str | Path") -> History:
     """
-    Load the ASC MHL history rooted at `root_path` (see _load_history).
-    Unparsable XML anywhere in it - a generation manifest or the chain - is
-    MalformedHistoryError (40) naming the file and libxml2's reason, so every
-    caller that handles HistoryError presents it; only OSError passes through.
-    """
-    try:
-        return _load_history(root_path)
-    except etree.XMLSyntaxError as exc:
-        raise MalformedHistoryError(exc.filename or root_path, exc.msg or str(exc)) from exc
-
-
-def _load_history(root_path: "str | Path") -> History:
-    """
-    Load the ASC MHL history rooted at `root_path` (the folder the manifests
-    describe, parent of `ascmhl/`), including nested child histories.
-
-    Raises a HistoryError subclass for the history-integrity failures
-    (missing history 30 / modified manifest 31 / missing chain 32 / missing
-    manifest 33 / unchained manifest 34); malformed XML raises lxml's
-    XMLSyntaxError, which load_history maps. No media files are read - only
-    the chain gate re-hashes the (small) manifest files themselves.
+    Load the ASC MHL history rooted at `root_path`. Raises a HistoryError
+    subclass for the history-integrity failures (see _generations) - unparsable
+    XML anywhere in it is MalformedHistoryError (40), so every caller that
+    handles HistoryError presents it; only OSError passes through.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
-    ascmhl_dir = root / ASCMHL_FOLDER
+    generations, chain = _generations(_DiskFolder(root / ASCMHL_FOLDER), root)
+    return History(root=root, generations=generations, children=nested_histories(root), chain=chain)
 
-    listed = _validate_chain(ascmhl_dir)
 
-    numbered: list[tuple[int, Path]] = []
-    if ascmhl_dir.is_dir():
-        for entry in ascmhl_dir.iterdir():
-            if entry.name.startswith("._") or entry.suffix != ".mhl":
-                continue
-            match = GENERATION_RE.match(entry.stem)
-            if match:  # non-conforming names are skipped
-                numbered.append((int(match.group(1)), entry))
-    if not numbered:
-        raise NoHistoryError(root)
-    for _, entry in sorted(numbered):
-        if entry.name not in listed:
-            raise UnchainedManifestError(entry)
+def load_history_from(files: "Mapping[str, bytes]", root_label: str) -> History:
+    """
+    Load the ASC MHL History `files` holds: the gate of load_history (chain
+    present, every listed manifest present and unmodified, no unlisted
+    generation, well-formed XML) over bytes already in memory. `files` maps
+    posix paths relative to the History's root to their content; only the files
+    of `ascmhl/` folders matter, anything else is ignored, and a nested
+    `ascmhl/` folder is a child History. Roots are relative (`.` for the History
+    itself, `sub` for a child), the generations' `file_path`s too; errors name
+    files under `root_label` (`<root_label>/ascmhl/0001_….mhl`), so a cloud URL
+    appears as such.
+    """
+    folders: dict[str, dict[str, bytes]] = {}
+    for key, data in files.items():
+        folder, _, name = key.rpartition("/")
+        root, _, last = folder.rpartition("/")
+        if last == ASCMHL_FOLDER and name:
+            folders.setdefault(root, {})[name] = data
+    return _history_from(folders, "", root_label)
 
-    generations = [parse_generation_manifest(path, number) for number, path in sorted(numbered)]
 
-    return History(root=root, generations=generations, children=nested_histories(root))
+def _history_from(folders: "dict[str, dict[str, bytes]]", rel: str, root_label: str) -> History:
+    """The History rooted at `rel` of the mapping, its nearest nested ones as children."""
+    label = scope_path(root_label, rel)
+    folder = _BytesFolder(folders.get(rel, {}), scope_path(label, ASCMHL_FOLDER), Path(scope_path(rel, ASCMHL_FOLDER)))
+    generations, chain = _generations(folder, label)
+    below = [other for other in folders if other != rel and (not rel or other.startswith(rel + "/"))]
+    children = [
+        _history_from(folders, child, root_label)
+        for child in sorted(below, key=sort_key)
+        if not any(child.startswith(other + "/") for other in below)
+    ]
+    return History(root=Path(rel or "."), generations=generations, children=children, chain=chain)
 
 
 def nested_histories(root: Path) -> "list[History]":
