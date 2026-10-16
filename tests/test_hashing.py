@@ -942,21 +942,55 @@ class TestAdaptiveHashing:
         )
         assert all(t is not timeline[0][2] for i, (_t0, _end, t) in timeline.items() if i)
 
+    def test_pool_is_judged_while_the_runners_job_still_holds_the_order(self, monkeypatch):
+        """
+        The judgement doesn't wait for the in-order results: with the runner's
+        job 0 (a huge first file) still hashing and every pool result queued
+        behind it, the pool's measurement closes on a poll and demotes while job
+        0 is mid-file. Output order still holds: 0, then the pool's files in
+        flight, then the rest on the main thread.
+        """
+        self._force(monkeypatch, seq_bw=1e18, hash_bw=1e18, read_bw_multi=1e30, cpu=8, recheck=1)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # closes while job 0 is mid-file
+        monkeypatch.setattr(core_hashing, "_AUTO_POLL_SECONDS", 0.01)
+        closed_at: list[float] = []
+        calls = self._spy_pool(monkeypatch, on_close=lambda: closed_at.append(time.perf_counter()))
+        jobs, sizes, threads = self._timed_jobs([0.6] + [0.02] * 40)
+        ended: dict[int, float] = {}
+
+        def ending(i, job):
+            def wrapped(mon):
+                try:
+                    return job(mon)
+                finally:
+                    ended[i] = time.perf_counter()
+
+            return wrapped
+
+        assert self._run([ending(i, job) for i, job in enumerate(jobs)], sizes, lambda: 1e18) == list(range(41))
+        assert calls == [8]
+        assert closed_at[0] < ended[0], "the pool was judged before the runner's job ended"
+        on_main = {i for i, t in threads.items() if t is threading.current_thread()}
+        assert on_main == set(range(min(on_main), 41)), "the main thread took the rest, from the first never started"
+        assert 9 <= min(on_main) <= 17, "8 workers had their files in flight when the queue was cancelled"
+        assert all(t is not threads[0] for i, t in threads.items() if i)
+
     # --- periodic re-measurement
     # -----------------------------------------------
     #
     # Every _AUTO_REMEASURE_SECONDS the controller measures the other mode on
     # the next files and decides again. Zeroed here, with the pool's measurement
-    # floor at one byte, it fires at every result (parallel) or job boundary
-    # (sequential); the seams hand out one value per measurement. Stopping the
-    # pool drains the files in flight, so the durations below put the stop while
-    # the pool's first `workers` jobs are still running and the resume index is
-    # pinned.
+    # floor at one byte and its poll shorter than the consumer's pause, it fires
+    # at every result (parallel) or job boundary (sequential); the seams hand
+    # out one value per measurement. Stopping the pool drains the files in
+    # flight, so the durations below put the stop while the pool's first
+    # `workers` jobs are still running and the resume index is pinned.
 
     def _remeasuring(self, monkeypatch, *, seq_bws, read_multis, hash_bw=1000):
         self._force(monkeypatch, seq_bw=seq_bws[0], hash_bw=hash_bw, read_bw_multi=read_multis[0], cpu=8, recheck=1)
         monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_SECONDS", 0.0)
         monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_MIN_REMAINING_SECONDS", 0.0)
+        monkeypatch.setattr(core_hashing, "_AUTO_POLL_SECONDS", 0.005)
         seqs = itertools.chain(seq_bws, itertools.repeat(seq_bws[-1]))
         multis = itertools.chain(read_multis, itertools.repeat(read_multis[-1]))
         seen = SimpleNamespace(seq=[], probes=[])
@@ -1107,18 +1141,20 @@ class TestAdaptiveHashing:
                 self.taken, self.closed, self.failure = len(jobs), False, None
                 self._yielded = 0
 
-            def results(self):
-                while self._yielded < self.taken:
-                    job = self._jobs[self._yielded]
-                    self._yielded += 1
-                    self._progress.add(next(plan))
-                    clock.now += 0.5
-                    state["in_pool"] = True
-                    try:
-                        result = job(lambda _n: None)
-                    finally:
-                        state["in_pool"] = False
-                    yield result
+            @property
+            def pending(self):
+                return self._yielded < self.taken
+
+            def results(self, timeout=None):
+                job = self._jobs[self._yielded]
+                self._yielded += 1
+                self._progress.add(next(plan))
+                clock.now += 0.5
+                state["in_pool"] = True
+                try:
+                    yield job(lambda _n: None)
+                finally:
+                    state["in_pool"] = False
 
             def close(self):
                 self.closed = True

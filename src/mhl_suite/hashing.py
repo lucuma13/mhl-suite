@@ -308,10 +308,12 @@ def _hash_through_reader(
 #
 # The pool (_Pool) takes every remaining job up front, so `workers` files are in
 # flight until the jobs run out. The pool's rate is read off the progress feed
-# between results, over at least _AUTO_RECHECK_BYTES of progress, so every
-# figure is a true N-stream rate; one under the collapse line demotes to
-# sequential at once. Stopping the pool - demotion, re-measure - cancels its
-# queue and lets the files in flight finish.
+# on a cadence (_AUTO_POLL_SECONDS) while the controller waits on the next
+# in-order result, over at least _AUTO_RECHECK_BYTES of progress, so every
+# figure is a true N-stream rate and a huge file at the head of the order can't
+# hold the judgement back; one under the collapse line demotes to sequential at
+# once. Stopping the pool - demotion, re-measure - cancels its queue and lets
+# the files in flight finish.
 #
 # Conditions drift over a long run so every _AUTO_REMEASURE_SECONDS, at the next
 # measurement (parallel) or job boundary (sequential) and while enough work
@@ -381,6 +383,11 @@ _AUTO_PARALLEL_MARGIN = 1.10
 # a run of sidecars between clips, or one file's slow stretch, can't close one
 # alone.
 _AUTO_RECHECK_BYTES = 8 * 1024 * 1024 * 1024
+# How often, at most, the controller looks at the progress feed while results
+# flow out of the pool, so a measurement closes at the first look past the
+# floor rather than at the next in-order result - which, behind a huge file,
+# could be many minutes away.
+_AUTO_POLL_SECONDS = 0.25
 # Every this many seconds of run time, at the next measurement (parallel) or
 # job boundary (sequential), the controller measures again on the files ahead
 # and decides again.
@@ -527,13 +534,23 @@ class _Pool(Generic[_T]):
         self.taken = next((i for i, fut in enumerate(self._futs) if fut.cancelled()), len(self._futs))
         return self.taken
 
-    def results(self) -> "Iterator[_T]":
+    @property
+    def pending(self) -> bool:
+        """Jobs taken whose results are not handed over yet."""
+        return self._yielded < self.taken
+
+    def results(self, timeout: float | None = None) -> "Iterator[_T]":
         """
         Yield the results not handed over yet, in input order, waiting on the
-        earliest unfinished job.
+        earliest unfinished job - for up to `timeout` seconds in all, if given,
+        so the caller can look at the run between results.
         """
-        while self._yielded < self.taken:
-            result = self._futs[self._yielded].result()
+        deadline = None if timeout is None else time.perf_counter() + timeout
+        while self.pending:
+            try:
+                result = self._futs[self._yielded].result(None if deadline is None else deadline - time.perf_counter())
+            except TimeoutError:
+                return
             self._yielded += 1
             yield result
 
@@ -868,12 +885,24 @@ class _Warmup:
         if self.done() and self._fut is not None:
             self._fut.result()
 
-    def results(self) -> "Iterator":
-        """Yield the taken jobs' results not handed over yet, in order, waiting for the runner as needed."""
-        while self._yielded < self.taken:
+    @property
+    def pending(self) -> bool:
+        """Jobs taken whose results are not handed over yet."""
+        return self._yielded < self.taken
+
+    def results(self, timeout: float | None = None) -> "Iterator":
+        """
+        Yield the taken jobs' results not handed over yet, in order, waiting for
+        the runner as needed - for up to `timeout` seconds in all, if given, so
+        the caller can look at the run between results.
+        """
+        deadline = None if timeout is None else time.perf_counter() + timeout
+        while self.pending:
             k = self._yielded
             with self._cond:
-                self._cond.wait_for(lambda k=k: len(self._results) > k or self._finished)
+                wait = None if deadline is None else deadline - time.perf_counter()
+                if not self._cond.wait_for(lambda k=k: len(self._results) > k or self._finished, wait):
+                    return
                 if len(self._results) <= k:
                     if self._fut is not None:
                         self._fut.result()  # the runner raised: re-raise it here
@@ -1047,10 +1076,12 @@ def run_hash_jobs(
                 stretch_t = mark_t = time.perf_counter()
                 stretch_b = mark_b = progress.bytes
                 par_recent: float | None = None  # set when a re-measure is due
-                yield from warm.results()  # the runner's last job ran alongside the pool's first files
-                for result in pool.results():
-                    yield result
-                    pos += 1
+                # Results go out in input order - the runner's last job first,
+                # it ran alongside the pool's first files - and the pool is
+                # judged on a cadence while they are waited on, so a huge file
+                # at the head of the order can't hold the measurement back.
+                while warm.pending or pool.pending:
+                    yield from (warm if warm.pending else pool).results(_AUTO_POLL_SECONDS)
                     got = progress.bytes - mark_b
                     if pool.closed or got < _AUTO_RECHECK_BYTES:
                         continue
@@ -1064,6 +1095,7 @@ def run_hash_jobs(
                         par_recent = (progress.bytes - stretch_b) / (now - stretch_t) if now > stretch_t else rate
                         pool.close()
                 pool.join()
+                pos += pool.taken  # every job the pool took has been handed over
                 if par_recent is not None and pos < n:
                     warm, seq_bw = _warmup(jobs[pos:], warm_ex, progress)
                     pos += warm.taken
