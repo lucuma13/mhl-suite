@@ -307,7 +307,8 @@ def _hash_through_reader(
 # through inside its window is never probed at all.
 #
 # The pool (_Pool) takes every remaining job up front, so `workers` files are in
-# flight until the jobs run out. The pool's rate is read off the progress feed
+# flight until the jobs run out - the warm-up runner's last job counted among
+# them while it lasts, as in the probe. The pool's rate is read off the progress feed
 # on a cadence (_AUTO_POLL_SECONDS) while the controller waits on the next
 # in-order result, over at least _AUTO_RECHECK_BYTES of progress, so every
 # figure is a true N-stream rate and a huge file at the head of the order can't
@@ -490,6 +491,11 @@ class _Pool(Generic[_T]):
     and is resumable. `close()` cancels the queue: nothing else starts, the
     files in flight finish and are yielded, and `taken` becomes the resume index.
 
+    `beside` is the warm-up runner's future when its last job may still be
+    hashing: that job is one of the `workers` streams the probe measured, so
+    the pool holds one slot back until it ends and the volume sees `workers`
+    streams throughout, never `workers` + 1.
+
     A job that raises cancels the run at once - every other job in flight, the
     pool's and the warm-up runner's, stops within a chunk and nothing queued
     starts - and `failure` keeps that exception for the controller, which may be
@@ -499,18 +505,25 @@ class _Pool(Generic[_T]):
 
     __slots__ = ("_ex", "_futs", "_yielded", "closed", "failure", "taken")
 
-    def __init__(self, jobs: "list[HashJob[_T]]", workers: int, progress: _Progress) -> None:
+    def __init__(
+        self, jobs: "list[HashJob[_T]]", workers: int, progress: _Progress, beside: "Future | None" = None
+    ) -> None:
         self.closed = False
         self.failure: BaseException | None = None
         self._yielded = 0
         size = max(1, min(workers, len(jobs)))
         depth = _worker_read_ahead(size)
         self._ex = ThreadPoolExecutor(max_workers=size)
+        slots = threading.Semaphore(size)
+        if beside is not None and size > 1:
+            slots.acquire()  # the runner's job holds a slot; called at once if it has already ended
+            beside.add_done_callback(lambda _fut: slots.release())
 
         def run(job: "HashJob[_T]") -> _T:
             _read_ahead.depth = depth  # the pool's share of READ_AHEAD_BUDGET
             try:
-                return job(progress.add)
+                with slots:
+                    return job(progress.add)
             except BaseException as e:
                 if self.failure is None and not isinstance(e, _Cancelled):
                     self.failure = e
@@ -1072,7 +1085,7 @@ def run_hash_jobs(
         # is always the latest runner whose results go out.
         while pos < n:
             if parallel:
-                pool = _Pool(jobs[pos:], workers, progress)
+                pool = _Pool(jobs[pos:], workers, progress, beside=warm._fut)
                 stretch_t = mark_t = time.perf_counter()
                 stretch_b = mark_b = progress.bytes
                 par_recent: float | None = None  # set when a re-measure is due

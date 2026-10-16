@@ -87,9 +87,9 @@ class TestAdaptiveHashing:
         real = core_hashing._Pool
 
         class Spy(real):
-            def __init__(self, jobs, workers, progress):
+            def __init__(self, jobs, workers, progress, beside=None):
                 calls.append(workers)
-                super().__init__(jobs, workers, progress)
+                super().__init__(jobs, workers, progress, beside)
 
             def close(self):
                 taken = super().close()
@@ -420,21 +420,22 @@ class TestAdaptiveHashing:
 
     def test_interrupt_stops_in_flight_jobs_within_a_chunk(self, monkeypatch):
         """
-        Parallel branch, 4 workers: job 0 on the warm-up thread, 2-4 on the
-        pool, 5-7 queued when job 1 raises - while the controller is still
-        waiting on job 0. Every started job is cancelled at its next chunk
-        (none runs to its end), the queued ones never start, and every thread
-        is joined before the exception reaches the caller.
+        Parallel branch, 4 streams: job 0 on the warm-up thread, 1-3 on the
+        pool, 4 waiting for job 0's slot, 5-7 queued when job 1 raises - while
+        the controller is still waiting on job 0. Every started job is
+        cancelled at its next chunk (none runs to its end), the queued ones
+        never start, and every thread is joined before the exception reaches
+        the caller.
         """
         self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
         monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # long enough to take job 0
-        stub = self._StubJobs(8, raise_after=(1, 4))
+        stub = self._StubJobs(8, raise_after=(1, 3))
         start = time.perf_counter()
         with pytest.raises(KeyboardInterrupt):
             list(core_hashing.run_hash_jobs(stub.paths, stub.sizes, stub.jobs, lambda: 1000.0))
         assert time.perf_counter() - start < 2.0, "surfaced within a chunk, not after job 0's 5 s"
         assert stub.outcomes[1] == "raised"
-        assert {0, 2, 3, 4} <= set(stub.started) <= {0, 1, 2, 3, 4}
+        assert {0, 2, 3} <= set(stub.started) <= {0, 1, 2, 3, 4}
         assert all(stub.outcomes[i] == "cancelled" for i in stub.started if i != 1)
         assert not any(t.is_alive() for t in stub.threads.values())
 
@@ -942,6 +943,40 @@ class TestAdaptiveHashing:
         )
         assert all(t is not timeline[0][2] for i, (_t0, _end, t) in timeline.items() if i)
 
+    def test_pool_holds_a_slot_for_the_runners_job(self, monkeypatch):
+        """
+        The probe counts the runner's still-running job as one of its streams,
+        so the pool does too: 4 workers decided, 3 pool files beside job 0 and
+        4 once it ends - never 5 streams on the volume.
+        """
+        self._force(monkeypatch, seq_bw=800, hash_bw=1000, read_bw_multi=4000, cpu=8)
+        monkeypatch.setattr(core_hashing, "_AUTO_WARMUP_MAX_SECONDS", 0.1)  # closes while job 0 is mid-file
+        calls = self._spy_pool(monkeypatch)
+        jobs, sizes, _threads = self._timed_jobs([0.6] + [0.2] * 16)
+        spans: dict[int, tuple[float, float]] = {}
+
+        def timed(i, job):
+            def wrapped(mon):
+                t0 = time.perf_counter()
+                try:
+                    return job(mon)
+                finally:
+                    spans[i] = (t0, time.perf_counter())
+
+            return wrapped
+
+        assert self._run([timed(i, job) for i, job in enumerate(jobs)], sizes) == list(range(17))
+        assert calls == [4]
+
+        def streams(at, pool_only=False):
+            return sum(t0 <= at < end for i, (t0, end) in spans.items() if i or not pool_only)
+
+        starts = [t0 for t0, _end in spans.values()]
+        assert max(streams(t) for t in starts) == 4, "the runner's job and the pool share the 4 streams"
+        job0_end = spans[0][1]
+        assert max(streams(t, pool_only=True) for t in starts if t < job0_end) == 3
+        assert max(streams(t, pool_only=True) for t in starts if t >= job0_end) == 4, "the slot comes back"
+
     def test_pool_is_judged_while_the_runners_job_still_holds_the_order(self, monkeypatch):
         """
         The judgement doesn't wait for the in-order results: with the runner's
@@ -980,17 +1015,18 @@ class TestAdaptiveHashing:
     #
     # Every _AUTO_REMEASURE_SECONDS the controller measures the other mode on
     # the next files and decides again. Zeroed here, with the pool's measurement
-    # floor at one byte and its poll shorter than the consumer's pause, it fires
-    # at every result (parallel) or job boundary (sequential); the seams hand
-    # out one value per measurement. Stopping the pool drains the files in
-    # flight, so the durations below put the stop while the pool's first
-    # `workers` jobs are still running and the resume index is pinned.
+    # floor at one byte, it fires at the first poll (parallel) or job boundary
+    # (sequential); the seams hand out one value per measurement. The poll is
+    # longer than the 10 ms first job, so the first look comes after its result,
+    # and shorter than the 100 ms ones, so it comes while the pool's first
+    # `workers` jobs are still running: stopping the pool drains those, and the
+    # resume index is pinned.
 
     def _remeasuring(self, monkeypatch, *, seq_bws, read_multis, hash_bw=1000):
         self._force(monkeypatch, seq_bw=seq_bws[0], hash_bw=hash_bw, read_bw_multi=read_multis[0], cpu=8, recheck=1)
         monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_SECONDS", 0.0)
         monkeypatch.setattr(core_hashing, "_AUTO_REMEASURE_MIN_REMAINING_SECONDS", 0.0)
-        monkeypatch.setattr(core_hashing, "_AUTO_POLL_SECONDS", 0.005)
+        monkeypatch.setattr(core_hashing, "_AUTO_POLL_SECONDS", 0.04)
         seqs = itertools.chain(seq_bws, itertools.repeat(seq_bws[-1]))
         multis = itertools.chain(read_multis, itertools.repeat(read_multis[-1]))
         seen = SimpleNamespace(seq=[], probes=[])
@@ -1136,7 +1172,7 @@ class TestAdaptiveHashing:
             the plan to the counter.
             """
 
-            def __init__(self, jobs, workers, progress):
+            def __init__(self, jobs, workers, progress, beside=None):
                 self._jobs, self._progress = jobs, progress
                 self.taken, self.closed, self.failure = len(jobs), False, None
                 self._yielded = 0
