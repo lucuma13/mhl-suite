@@ -55,7 +55,6 @@ from mhl_suite.cli.toolkit import (
     add_exclude_arguments,
     existing,
     fail,
-    gather_exclude_patterns,
     install_signal_handlers,
     interrupted,
     live_bar,
@@ -1313,7 +1312,7 @@ def _add_parsers(
             combine_classic_algorithms(a.algorithm),
             a.verbose,
             a.output_dir,
-            gather_exclude_patterns(a.exclude, a.exclude_from),
+            tuple(a.exclude),
         )
 
     generate_classic_p.set_defaults(func=run_generate_classic)
@@ -1498,7 +1497,7 @@ def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.N
         output = bucket_url(a.output_dir)
     if a.algorithm and combine_classic_algorithms(a.algorithm) != [MD5]:
         parser.error(_BUCKET_SEAL_MD5_ONLY)
-    generate_classic_bucket(a.path, output, gather_exclude_patterns(a.exclude, a.exclude_from), a.verbose)
+    generate_classic_bucket(a.path, output, tuple(a.exclude), a.verbose)
 
 
 def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
@@ -1519,7 +1518,7 @@ def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None
 
 def _generate_asc_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     algorithms = combine_asc_algorithms(a.algorithm)
-    patterns = gather_exclude_patterns(a.exclude, a.exclude_from)
+    patterns = tuple(a.exclude)
     if isinstance(a.path, BucketUrl):
         if a.directory_hashes:
             parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
@@ -1532,12 +1531,12 @@ def _generate_asc_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -
 
 def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     src, manifest = _standalone_pair(parser, a)
-    diff(src, a.verbose, manifest, a.recursive, gather_exclude_patterns(a.exclude, a.exclude_from))
+    diff(src, a.verbose, manifest, a.recursive, tuple(a.exclude))
 
 
 def _refactor_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     _refuse_buckets(parser, *a.source, a.root, getattr(a, "output_dir", None))
-    patterns = gather_exclude_patterns(a.exclude, a.exclude_from) if a.dialect == "classic" else ()
+    patterns = tuple(a.exclude) if a.dialect == "classic" else ()
     try:
         kinds = [source_kind(source).kind for source in a.source]
     except MhlError as e:

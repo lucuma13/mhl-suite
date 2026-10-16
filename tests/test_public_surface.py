@@ -72,7 +72,6 @@ SURFACE = {
         "add_exclude_arguments",
         "existing",
         "fail",
-        "gather_exclude_patterns",
         "install_signal_handlers",
         "interrupted",
         "live_bar",

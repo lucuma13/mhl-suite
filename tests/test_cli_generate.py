@@ -95,18 +95,12 @@ class TestGenerate:
     def test_exclude_option_is_recorded_and_applied(self, mhl, tmp_path):
         root = tmp_path / "card"
         make_tree(root, {"a.txt": b"x", "junk.tmp": b"j", "notes.bak": b"b"})
-        spec_file = tmp_path / "excludes.txt"
-        spec_file.write_text("\n*.bak\n\n", encoding="utf-8")
-        rc, _, _ = mhl(["generate", root, "-e", "*.tmp", "--exclude-from", spec_file])
+        rc, _, _ = mhl(["generate", root, "-e", "*.tmp", "-e", "*.bak"])
         assert rc == 0
         history = load_history(root)
         assert "*.tmp" in history.latest_ignore_patterns()
         assert "*.bak" in history.latest_ignore_patterns()
         assert {r.path for r in history.generations[0].records} == {"a.txt"}
-
-        rc, _, err = mhl(["generate", root, "--exclude-from", tmp_path / "missing.txt"])
-        assert rc == 2
-        assert "cannot be read" in err
 
     def test_generation_records_namespaced_sealcontext(self, mhl, tmp_path):
         """

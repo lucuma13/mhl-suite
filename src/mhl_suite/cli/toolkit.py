@@ -24,7 +24,7 @@ from rich.text import Text
 
 from mhl_suite._exit_codes import WARNINGS, ExitCode, SignalExit
 from mhl_suite.errors import MhlError
-from mhl_suite.osutils import not_found_message, supports_color, unreadable_message
+from mhl_suite.osutils import not_found_message, supports_color
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -413,33 +413,16 @@ def existing(value: str) -> Path:
 
 
 def add_exclude_arguments(parser: argparse.ArgumentParser, *, help_suffix: str = "") -> None:
-    """The path-exclusion options: `-e/--exclude PATTERN` (repeatable) and `--exclude-from FILE`."""
+    """
+    The path-exclusion option: `-e/--exclude PATTERN`, repeatable, gitignore
+    syntax (anchor with a leading `/` for one path). No `--exclude-from`: a
+    pattern list lives on the command line, as with gcloud/gsutil rsync.
+    """
     parser.add_argument(
         "-e",
         "--exclude",
         action="append",
-        default=None,
+        default=[],
         metavar="PATTERN",
-        help=f"exclude pattern (gitignore syntax){help_suffix}",
+        help=f"exclude pattern (gitignore syntax; repeatable, anchor with a leading /){help_suffix}",
     )
-    parser.add_argument(
-        "--exclude-from",
-        dest="exclude_from",
-        default=None,
-        metavar="FILE",
-        help="file of exclude patterns, one per line",
-    )
-
-
-def gather_exclude_patterns(patterns: "list[str] | None", spec_file: "str | None") -> tuple[str, ...]:
-    """
-    `-e` patterns plus the non-empty lines of an `--exclude-from` file, in order.
-    """
-    out = list(patterns or [])
-    if spec_file is not None:
-        try:
-            with open(spec_file, encoding="utf-8") as fh:
-                out.extend(line.rstrip("\n") for line in fh if line.strip())
-        except OSError as exc:
-            sys.exit(fail(unreadable_message(spec_file, exc)))
-    return tuple(out)

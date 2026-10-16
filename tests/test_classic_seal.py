@@ -179,7 +179,7 @@ class TestSeal:
         assert "🎬.mp4" in text
 
     def test_seal_excludes_paths_and_notes_in_log(self, mhl, tmp_path):
-        """`-e` / `--exclude-from` skips matching files and directories (even
+        """`-e` skips matching files and directories (even
         zero-byte ones), reports `[SKIP] ... (excluded)` under `-v`, and notes
         the patterns in `<creatorinfo><log>`."""
         card = tmp_path / "card"
@@ -192,10 +192,8 @@ class TestSeal:
                 "TrashDir/inside.bin": b"ignored",
             },
         )
-        spec_file = tmp_path / "excludes.txt"
-        spec_file.write_text("TrashDir/\n", encoding="utf-8")
         rc, out, err = mhl(
-            ["generate", "classic", "-v", "-a", "md5", "-e", ".*_sounddev", "--exclude-from", str(spec_file), str(card)]
+            ["generate", "classic", "-v", "-a", "md5", "-e", ".*_sounddev", "-e", "TrashDir/", str(card)]
         )
 
         assert (rc, err) == (0, "")

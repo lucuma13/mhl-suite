@@ -166,15 +166,13 @@ class TestDiffClassic:
         """
         root = tmp_path / "roll"
         make_tree(root, {"a.mov": b"a", "Proxy/a.mp4": b"p", "notes.txt": b"n"})
-        spec = tmp_path / "excludes"
-        spec.write_text("notes.txt\n")
-        assert mhl(["generate", "classic", root, "-e", "Proxy/", "--exclude-from", spec])[0] == 0
+        assert mhl(["generate", "classic", root, "-e", "Proxy/", "-e", "notes.txt"])[0] == 0
         manifest = next(root.glob("*.mhl"))
         rc, _, err = mhl(["diff", "-v", manifest])
         assert rc == 21
         assert "[WARNING] unknown file: Proxy/a.mp4" in err
         assert "[WARNING] unknown file: notes.txt" in err
-        rc, out, err = mhl(["diff", "-v", "-e", "Proxy/", "--exclude-from", spec, manifest])
+        rc, out, err = mhl(["diff", "-v", "-e", "Proxy/", "-e", "notes.txt", manifest])
         assert (rc, err) == (0, "")
         assert "[SKIP] Proxy (excluded)" in out
 
