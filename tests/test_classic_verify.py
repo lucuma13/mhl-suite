@@ -6,6 +6,7 @@ result model and renderer in test_verify.
 
 import hashlib
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -13,8 +14,9 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import classic_verify, hashing
+from mhl_suite.subset import Subset, SubsetError
 from mhl_suite.testing import seal_helper
-from mhl_suite.verify import ErrorKind, verify_records
+from mhl_suite.verify import ErrorKind, Status, SubsetScope, verify_records
 from tests.helpers import make_mhl_with_size, make_multi_hash_mhl, make_tree
 
 
@@ -962,3 +964,36 @@ class TestDiffClassic:
         monkeypatch.setattr(hashing, "get_hashes", _no_hashing)
         report = classic_verify.diff_classic(str(mhl_path))
         assert (report.code, report.entries) == (0, [])
+
+
+class TestVerifySubset:
+    """
+    verify_classic narrowed to a select subset: only the records it covers are
+    verified, paths relative to the manifest's folder, and a path no record
+    covers is refused.
+    """
+
+    def test_subset_verifies_only_the_records_it_covers(self, mhl, tmp_path):
+        make_tree(tmp_path, {"A/a.mov": b"aa", "A/b.mov": b"bb", "B/c.mov": b"cc"})
+        manifest = seal_helper(mhl, tmp_path)
+        (tmp_path / "B" / "c.mov").write_bytes(b"XX")  # outside the subset
+        totals: list[int] = []
+        report = classic_verify.verify_classic(
+            str(manifest), subset=Subset.parse([tmp_path / "A"], tmp_path), on_total=totals.append
+        )
+        assert report.code == 0
+        assert {e.path: e.status for e in report.entries} == {"A/a.mov": Status.OK, "A/b.mov": Status.OK}
+        assert (report.subset, totals) == (SubsetScope(("A",), selected=2, total=3), [4])
+        assert (
+            classic_verify.verify_classic(str(manifest), subset=Subset.parse([tmp_path / "B" / "c.mov"], tmp_path)).code
+            == 11
+        )
+
+    def test_a_path_no_record_covers_is_refused(self, mhl, tmp_path):
+        make_tree(tmp_path, {"a.mov": b"aa"})
+        manifest = seal_helper(mhl, tmp_path)
+        (tmp_path / "notes.txt").write_bytes(b"n")
+        with pytest.raises(
+            SubsetError, match=re.escape(f"'{tmp_path / 'notes.txt'}' is not recorded in '{manifest.name}'")
+        ):
+            classic_verify.verify_classic(str(manifest), subset=Subset.parse([tmp_path / "notes.txt"], tmp_path))

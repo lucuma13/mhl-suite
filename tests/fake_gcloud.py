@@ -6,8 +6,8 @@ FakeBucket - a directory of objects with a sidecar of per-object metadata
   * FakeStore - the in-process mhl_suite.gcloud.Store, for mhl_suite.bucket's
     engine-level tests: no subprocess, no PATH.
   * main() - the `gcloud` the conftest `fake_gcloud` fixture puts first on PATH,
-    serving `storage ls -r --json`, `rsync -r --exclude`, `cp
-    --if-generation-match` and `rm` with gcloud's output and error texts (the
+    serving `storage ls --json` (with `-r`, and one level without), `rsync -r
+    --exclude`, `cp --if-generation-match` and `rm` with gcloud's output and error texts (the
     listing shape of tests/fixtures/gcloud_ls_example.json, the 412 text, the
     not-logged-in text), for mhl_suite.gcloud.GcloudStore and the CLI.
 
@@ -145,17 +145,33 @@ class FakeBucket:
         names = self.names(prefix)
         if not names:
             return []
-        objects = self._load()["objects"]
         folders: set[str] = set()
         for name in names:
             parts = name.split("/")
             for depth in range(1, len(parts)):
                 folders.add("/".join(parts[:depth]) + "/")
-        items: list[dict] = [
-            {"url": f"gs://{self.name}/{folder}", "type": "prefix"}
-            for folder in sorted(folders)
-            if not prefix or folder.startswith(prefix + "/") or folder == prefix + "/"
-        ]
+        return self._items(
+            [f for f in sorted(folders) if not prefix or f.startswith(prefix + "/") or f == prefix + "/"], names
+        )
+
+    def children(self, prefix: str = "") -> list[dict]:
+        """
+        The `ls --json` items for `prefix` without `-r`, as gcloud lists them:
+        the object `prefix` names, or - for a folder - its objects and the
+        folders directly in it, one `prefix` item each.
+        """
+        objects = self._load()["objects"]
+        if prefix in objects:
+            return self._items([], [prefix])
+        below = [n for n in self.names(prefix) if n != prefix]
+        head = len(prefix) + 1 if prefix else 0
+        own = [n for n in below if "/" not in n[head:]]
+        folders = sorted({n[:head] + n[head:].partition("/")[0] + "/" for n in below if "/" in n[head:]})
+        return self._items(folders, own)
+
+    def _items(self, folders: list[str], names: list[str]) -> list[dict]:
+        objects = self._load()["objects"]
+        items: list[dict] = [{"url": f"gs://{self.name}/{folder}", "type": "prefix"} for folder in folders]
         for name in names:
             info = objects[name]
             metadata = {
@@ -224,6 +240,9 @@ class FakeStore:
     def bucket(self, name: str) -> FakeBucket:
         return FakeBucket(self.buckets / name)
 
+    def children(self, url: BucketUrl) -> list[BucketEntry]:
+        return parse_listing(json.dumps(self.bucket(url.bucket).children(url.prefix)))
+
     def list(self, url: BucketUrl) -> list[BucketEntry]:
         items = self.bucket(url.bucket).listing(url.prefix)
         if not items:
@@ -283,7 +302,8 @@ def main(argv: list[str]) -> int:
         if not (root / bucket_name).is_dir():
             sys.stdout.write(f'[\n{{\n  "url": "{url}/",\n  "type": "unknown"\n}}')
             return _fail(verb, NOT_FOUND.format(url=url))
-        items = FakeBucket(root / bucket_name).listing(prefix)
+        fake = FakeBucket(root / bucket_name)
+        items = fake.listing(prefix) if "-r" in rest else fake.children(prefix)
         if not items:
             return _fail(verb, NO_OBJECTS)
         sys.stdout.write(json.dumps(items, indent=2) + "\n")

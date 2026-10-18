@@ -11,7 +11,17 @@ exercised through the dialect drivers in test_classic_verify /
 test_ascmhl_history.
 """
 
-from mhl_suite.verify import ErrorKind, HashComparison, Status, VerifyEntry, VerifyReport, render_verify_lines
+from mhl_suite.verify import (
+    ErrorKind,
+    HashComparison,
+    RenderedLine,
+    Status,
+    VerifyEntry,
+    VerifyReport,
+    render_diff_tagged,
+    render_verify_lines,
+    render_verify_tagged,
+)
 
 
 class TestVerifyEntrySemantics:
@@ -88,6 +98,25 @@ class TestRenderLines:
             f"[OK] ok.txt  xxh64: {'a' * 16}",
             "[ERROR] size mismatch: bad.txt",
             "        (calc size: 9 | stored size: 4)",
+        ]
+
+    def test_diff_lists_unknown_files_without_verbose_while_verify_counts_them(self):
+        report = VerifyReport(
+            entries=[
+                VerifyEntry(path="ok.txt", status=Status.OK, existence_only=True),
+                VerifyEntry(path="extra.txt", status=Status.NEW),
+            ],
+            code=21,
+        )
+        assert render_verify_tagged(report, verbose=False) == [
+            RenderedLine("[WARNING] 1 unknown file (list with -v)", True),
+        ]
+        assert render_diff_tagged(report, verbose=False) == [
+            RenderedLine("[WARNING] unknown file: extra.txt", True),
+        ]
+        assert render_diff_tagged(report, verbose=True) == [
+            RenderedLine("[OK] ok.txt  (existence-only check - no hash or size stored)", False),
+            RenderedLine("[WARNING] unknown file: extra.txt", True),
         ]
 
 

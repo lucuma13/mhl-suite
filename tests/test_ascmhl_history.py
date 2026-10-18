@@ -33,8 +33,9 @@ from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
 from mhl_suite.hashing import get_hashes
 from mhl_suite.record import HashEntry
-from mhl_suite.verify import VERIFY_ALL, ErrorKind, Status
-from tests.helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
+from mhl_suite.subset import NO_WHOLE_DIRECTORY_NOTICE, Subset, SubsetError
+from mhl_suite.verify import VERIFY_ALL, ErrorKind, Status, SubsetScope
+from tests.helpers import asc_hash_record, make_asc_package, make_package, make_tree, sealed_tree, statuses
 
 
 def _write(path, content):
@@ -962,3 +963,123 @@ class TestVerifyDirectoryHashes:
         report = verify.verify_ascmhl(root, directory_hashes=True)
         assert report.code == 0
         assert self._compared(report) == {"Other": Status.OK}
+
+
+class TestVerifySubset:
+    """
+    verify_ascmhl narrowed to a select subset (spec 5.6.4): the files it covers
+    are verified, missing and unknown files are judged within it, and nothing
+    outside it is read, walked or reported.
+    """
+
+    @staticmethod
+    def _day(tmp_path):
+        return sealed_tree(
+            tmp_path / "Day01",
+            {"A001/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3", "notes.txt": b"n"},
+            algorithms=("xxh64",),
+        )
+
+    def test_subset_reads_and_reports_only_the_selected_files(self, tmp_path):
+        root = self._day(tmp_path)
+        (root / "B002" / "C3.mov").write_bytes(b"XX")  # outside the subset: a mismatch,
+        (root / "notes.txt").unlink()  # a missing file,
+        (root / "B002" / "late.mov").write_bytes(b"late")  # an unknown file
+        read: list[int] = []
+        totals: list[int] = []
+        subset = Subset.parse([root / "A001"], root)
+        report = verify.verify_ascmhl(root, subset=subset, on_progress=read.append, on_total=totals.append)
+        assert report.code == 0
+        assert statuses(report) == {"A001/C1.mov": Status.OK, "A001/C2.mov": Status.OK}
+        assert sum(read) == totals[0] == 4  # A001's two files, nothing else
+        assert report.subset == SubsetScope(("A001",), selected=2, total=4)
+
+    def test_findings_inside_the_subset_keep_their_codes(self, tmp_path):
+        """
+        A mismatch 11, a missing file 10 - 20 once every selected one is gone -
+        and unknown files 21.
+        """
+        root = self._day(tmp_path)
+        a001 = Subset.parse([root / "A001"], root)
+        (root / "A001" / "C1.mov").write_bytes(b"XX")
+        assert verify.verify_ascmhl(root, subset=a001).code == 11
+        (root / "A001" / "C1.mov").unlink()
+        report = verify.verify_ascmhl(root, subset=a001)
+        assert (report.code, statuses(report)) == (10, {"A001/C1.mov": Status.MISSING, "A001/C2.mov": Status.OK})
+        assert verify.verify_ascmhl(root, subset=Subset.parse([root / "A001" / "C1.mov"], root)).code == 20
+        (root / "A001" / "new.mov").write_bytes(b"new")
+        report = verify.verify_ascmhl(
+            root, subset=Subset.parse([root / "A001" / "C2.mov", root / "A001" / "new.mov"], root)
+        )
+        assert (report.code, statuses(report)) == (21, {"A001/C2.mov": Status.OK, "A001/new.mov": Status.NEW})
+
+    def test_a_directory_subset_reaches_into_nested_histories(self, tmp_path):
+        root = tmp_path / "Day01"
+        sealed_tree(root / "A001", {"C1.mov": b"a1"}, algorithms=("xxh64",))
+        make_tree(root, {"B002/C3.mov": b"b3"})
+        generate_ascmhl(root, GenerateOptions(algorithms=("xxh64",)))
+        (root / "B002" / "C3.mov").write_bytes(b"XX")
+        report = verify.verify_ascmhl(root, subset=Subset.parse([root / "A001"], root))
+        assert (report.code, statuses(report)) == (0, {"A001/C1.mov": Status.OK})
+        assert (
+            verify.verify_ascmhl(root, subset=Subset.parse([root / "A001" / "C1.mov", root / "B002"], root)).code == 11
+        )
+
+    def test_a_renamed_file_is_selected_by_its_current_name(self, tmp_path):
+        root = tmp_path / "pkg"
+        content = b"payload"
+        digest = get_hashes(_write(root / "B.txt", content), [ALGORITHMS["xxh64"].factory])[0]
+        make_asc_package(
+            root,
+            [
+                [
+                    asc_hash_record("A.txt", digest, "original", size=len(content)),
+                    asc_hash_record("gone.txt", digest, "original", size=len(content)),
+                ],
+                [asc_hash_record("B.txt", digest, "verified", previous_path="A.txt")],
+            ],
+        )
+        report = verify.verify_ascmhl(root, subset=Subset.parse([root / "B.txt"], root))
+        assert (report.code, statuses(report)) == (0, {"B.txt": Status.OK})  # gone.txt lies outside it
+
+    def test_a_path_matching_nothing_is_refused_before_any_byte_is_read(self, tmp_path):
+        root = self._day(tmp_path)
+        read: list[int] = []
+        subset = Subset.parse([root / "A001" / "C1.mov", root / "ghost.mov", root / "A001" / ".DS_Store"], root)
+        with pytest.raises(SubsetError) as exc:
+            verify.verify_ascmhl(root, subset=subset, on_progress=read.append)
+        assert read == []
+        assert exc.value.code == 2
+        message = str(exc.value)
+        assert f"'{root / 'ghost.mov'}' is neither recorded in the history nor on disk" in message
+        assert f"'{root / 'A001' / '.DS_Store'}' is excluded by the history's ignore patterns" in message
+        assert "C1.mov" not in message
+
+    def test_directory_hashes_cover_whole_directories_inside_the_subset_only(self, tmp_path):
+        """
+        A directory hash folds over everything beneath its directory, so a
+        subset compares one only for a directory it wholly covers: a mismatch
+        there warns (12); the root and the partly covered ancestors, whose walk
+        was pruned, are never compared - no false 12 - and a subset that names
+        files alone gets a notice.
+        """
+        root = sealed_tree(
+            tmp_path / "Day01",
+            {"A001/sub/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3", "notes.txt": b"n"},
+            algorithms=("xxh64",),
+            directory_hashes=True,
+        )
+        (root / "B002" / "late.mov").write_bytes(b"late")  # B002's and the root's pairs have moved
+        subset = Subset.parse([root / "A001" / "sub"], root)
+        report = verify.verify_ascmhl(root, subset=subset, directory_hashes=True)
+        assert (report.code, report.notices) == (0, [])
+        assert {e.path for e in report.entries if e.is_directory} == {"A001/sub"}  # A001 and the root: partial
+
+        (root / "A001" / "sub" / "D1.mov").write_bytes(b"d1")  # an unknown file moves the directory's pair
+        report = verify.verify_ascmhl(root, subset=subset, directory_hashes=True)
+        assert report.code == 12
+        assert [e.path for e in report.entries if e.warning] == ["A001/sub"]
+
+        report = verify.verify_ascmhl(root, subset=Subset.parse([root / "notes.txt"], root), directory_hashes=True)
+        assert (report.code, report.notices) == (0, [NO_WHOLE_DIRECTORY_NOTICE])
+        assert not any(e.is_directory for e in report.entries)

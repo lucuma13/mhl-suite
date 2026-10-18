@@ -26,13 +26,14 @@ code is the first non-zero one across the manifests verified; diff's likewise.
 import argparse
 import contextlib
 import os
+import shlex
 import sys
 from datetime import datetime
 from importlib.metadata import metadata
 from itertools import groupby
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import WARNINGS, ExitCode
@@ -45,8 +46,15 @@ from mhl_suite.algorithms import (
 )
 from mhl_suite.ascmhl_generate import DEFAULT_ALGORITHM, GenerateOptions, generate_ascmhl
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER
-from mhl_suite.ascmhl_ops import flatten_ascmhl
-from mhl_suite.bucket import MD5, generate_bucket, seal_bucket, verify_bucket
+from mhl_suite.ascmhl_ops import enclosing_history_root, flatten_ascmhl
+from mhl_suite.bucket import (
+    MD5,
+    generate_bucket,
+    generate_bucket_subset,
+    seal_bucket,
+    verify_bucket,
+    verify_bucket_subset,
+)
 from mhl_suite.classic_seal import DEFAULT_ALGORITHM as CLASSIC_DEFAULT_ALGORITHM
 from mhl_suite.classic_seal import seal_classic
 from mhl_suite.cli.toolkit import (
@@ -74,7 +82,9 @@ from mhl_suite.discovery import (
     diff_item,
     discover,
     hashlist_dialect,
+    infer_subset_targets,
     is_chain_file,
+    item_root,
     schema_check_file,
     schema_targets,
     verify_item,
@@ -106,6 +116,7 @@ from mhl_suite.refactor_report import (
 )
 from mhl_suite.rename import rename as rename_item
 from mhl_suite.report import ManifestResult, open_report, render_report
+from mhl_suite.subset import Subset, SubsetError
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import (
     VERIFY_ALL,
@@ -121,6 +132,7 @@ from mhl_suite.verify import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
+    from mhl_suite.bucket import BucketGeneration, BucketVerification
     from mhl_suite.cli.toolkit import Bar, ConsoleLike, NullBar
 
 # -----------------------------------------------------------------------------
@@ -220,12 +232,14 @@ def _hashing_progress(heading: str, path: str, verbose: bool) -> "Generator[_Has
 # -----------------------------------------------------------------------------
 
 
-def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
+def walk_path(*, schema: bool = False, subset_hint: bool = False) -> "Callable[[str], Path]":
     """
     argparse type= for the path verify, diff and xsd walk, resolved absolute. A
     usage error when it does not exist or when it is a file that is not one of
-    the accepted types. argparse applies the type to the string default too, so
-    `.` goes through the same check. A cloud URL is refused here.
+    the accepted types - with `subset_hint` (verify), pointing at --subset when
+    that file lies inside an ASC MHL history. argparse applies the type to the
+    string default too, so `.` goes through the same check. A cloud URL is
+    refused here.
     """
     accepted = (".mhl", ".xml") if schema else (".mhl",)
     what = "a .mhl or .xml file" if schema else "a .mhl file"
@@ -234,10 +248,22 @@ def walk_path(*, schema: bool = False) -> "Callable[[str], Path]":
         _no_bucket(value)
         src = existing(value)
         if src.is_file() and src.suffix.lower() not in accepted and not is_chain_file(src):
-            raise argparse.ArgumentTypeError(f"'{src}' is not {what}")
+            hint = _subset_hint(src) if subset_hint else None
+            raise argparse.ArgumentTypeError(f"'{src}' is not {what}" + (f"\n  {hint}" if hint else ""))
         return src
 
     return vet
+
+
+def _subset_hint(path: Path) -> "str | None":
+    """
+    The pointer at --subset for a path inside an ASC MHL history that verify
+    does not take by name - a media file, or a folder holding no MHL of its own.
+    """
+    root = enclosing_history_root(path)
+    if root is None:
+        return None
+    return f"To verify it against the ASC MHL history at '{root}': mhl verify --subset {shlex.quote(str(path))}"
 
 
 def root_path(value: str) -> Path:
@@ -327,7 +353,7 @@ def bucket_url(value: str) -> BucketUrl:
 
 def verify_target(value: str) -> "Path | BucketUrl":
     """argparse type= for verify's path: a bucket prefix, else walk_path's local path."""
-    return bucket_url(value) if is_bucket_url(value) else walk_path()(value)
+    return bucket_url(value) if is_bucket_url(value) else walk_path(subset_hint=True)(value)
 
 
 def generate_target(value: str) -> "str | BucketUrl":
@@ -482,9 +508,18 @@ def generate_classic(
 
 
 def generate_asc(
-    path: str, algorithms: tuple[str, ...], directory_hashes: bool, patterns: tuple[str, ...], verbose: bool
-) -> None:
-    """Generate a new generation: initiate or append one per history level."""
+    path: str,
+    algorithms: tuple[str, ...],
+    directory_hashes: bool,
+    patterns: tuple[str, ...],
+    verbose: bool,
+    subset: "Subset | None" = None,
+) -> int:
+    """
+    Generate a new generation: initiate or append one per history level, and
+    return the exit code. `subset` narrows the run to a select subset of the
+    existing history at `path` (spec 5.6.5).
+    """
     classic = classic_mhls_in(path)
     if classic:
         _notice(f"'{path}' also holds classic MHL files: {', '.join(classic)}")
@@ -492,13 +527,42 @@ def generate_asc(
     try:
         with _hashing_progress(_GENERATE_ASC_HEADING, path, verbose) as hooks:
             result = generate_ascmhl(
-                path, options, on_line=hooks.on_line, on_total=hooks.on_total, on_progress=hooks.on_progress
+                path,
+                options,
+                on_line=hooks.on_line,
+                on_total=hooks.on_total,
+                on_progress=hooks.on_progress,
+                subset=subset,
             )
             hooks.finish(int(result.generate_code))
     except MhlError as e:
-        sys.exit(fail(e))
+        return fail(e)
     print_lines(result.lines(verbose))
-    sys.exit(int(result.generate_code))
+    return int(result.generate_code)
+
+
+def generate_asc_subset(
+    subset_paths: "tuple[str, ...]",
+    algorithms: tuple[str, ...],
+    directory_hashes: bool,
+    patterns: tuple[str, ...],
+    verbose: bool,
+) -> None:
+    """
+    `generate --subset`: each path's History is the closest one holding it
+    (discovery.infer_subset_targets), nested ones folded into the outermost
+    named, and every History gets one run over its paths. Exits with the first
+    non-zero code, as a verify of several MHLs does.
+    """
+    try:
+        targets = infer_subset_targets(subset_paths, histories_only=True)
+    except MhlError as e:
+        sys.exit(fail(e))
+    exit_status = 0
+    for target in targets:
+        code = generate_asc(str(item_root(target.item)), algorithms, directory_hashes, patterns, verbose, target.subset)
+        exit_status = _pass_code(exit_status, code)
+    sys.exit(exit_status)
 
 
 # -----------------------------------------------------------------------------
@@ -529,11 +593,45 @@ def generate_asc_bucket(url: BucketUrl, algorithms: tuple[str, ...], patterns: t
             bar.finish(int(outcome.result.generate_code))
     except MhlError as e:
         sys.exit(fail(e))
+    sys.exit(_print_bucket_generation(outcome, verbose))
+
+
+def generate_asc_bucket_urls(
+    urls: "tuple[str, ...]", algorithms: tuple[str, ...], patterns: tuple[str, ...], verbose: bool
+) -> None:
+    """
+    `generate --subset gs://…`: each URL's History is the closest one above it
+    in the bucket, and every History gets one generate over its URLs; exits with
+    the first non-zero code.
+    """
+    options = GenerateOptions(algorithms=algorithms, ignore_patterns=patterns)
+    exit_status = 0
+    try:
+        store = GcloudStore.resolve(BucketUrl.parse(urls[0]))
+        with live_bar(_GENERATE_ASC_HEADING) as bar:
+            outcomes = generate_bucket_subset(
+                store, urls, options, on_phase=_phase_label(bar), on_line=line_sink(verbose, bar.console)
+            )
+            for outcome in outcomes:
+                exit_status = _pass_code(exit_status, int(outcome.result.generate_code))
+            bar.finish(exit_status)
+    except MhlError as e:
+        sys.exit(fail(e))
+    for outcome in outcomes:
+        _print_bucket_generation(outcome, verbose)
+    sys.exit(exit_status)
+
+
+def _print_bucket_generation(outcome: "BucketGeneration", verbose: bool) -> int:
+    """
+    A bucket generate's lines as a local one's, plus the generations' URLs under
+    -v; its exit code.
+    """
     print_lines(render_generate_lines(outcome.result.report, verbose, streamed=outcome.result.streamed))
     if verbose:
         for generation in outcome.generations:
             print(f"Created new generation: {generation}")
-    sys.exit(int(outcome.result.generate_code))
+    return int(outcome.result.generate_code)
 
 
 def generate_classic_bucket(
@@ -571,18 +669,47 @@ def verify_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool) -> None
     each rendered as a local one is, the pass closed by the same summary line
     and exit-code rule.
     """
-    exit_status = 0
     try:
         store = GcloudStore.resolve(url)
-        with live_bar(_VERIFY_HEADING) as bar:
-            for label, kind, report in verify_bucket(store, url, recursive=recursive, on_phase=_phase_label(bar)):
-                _render_status(verify_status_line(report, label, verbose, kind), bar.console)
-                exit_status = _pass_code(exit_status, report.code)
-            bar.finish(exit_status)
+        exit_status = _verify_bucket_pass(
+            lambda on_phase: verify_bucket(store, url, recursive=recursive, on_phase=on_phase), verbose
+        )
     except MhlError as e:
         sys.exit(fail(e))
-    _log_summary(exit_status, [])
+    _log_summary(exit_status, [], verbose=verbose)
     sys.exit(exit_status)
+
+
+def verify_bucket_urls(urls: "tuple[str, ...]", verbose: bool) -> None:
+    """
+    `verify --subset gs://…`: the MHLs recording the URLs are inferred over the
+    bucket's prefixes and each is verified over its URLs, rendered as a prefix
+    is, the closing line a subset's.
+    """
+    try:
+        store = GcloudStore.resolve(BucketUrl.parse(urls[0]))
+        exit_status = _verify_bucket_pass(
+            lambda on_phase: verify_bucket_subset(store, urls, on_phase=on_phase), verbose
+        )
+    except MhlError as e:
+        sys.exit(fail(e))
+    _log_summary(exit_status, [], verbose=verbose, subset=True)
+    sys.exit(exit_status)
+
+
+def _verify_bucket_pass(run: "Callable[[Callable[[str], None]], Iterable[BucketVerification]]", verbose: bool) -> int:
+    """
+    One verify pass over the BucketVerifications `run` yields, given the live
+    bar's phase label: each status line rendered through the bar's console, the
+    pass's exit code returned.
+    """
+    exit_status = 0
+    with live_bar(_VERIFY_HEADING) as bar:
+        for label, kind, report in run(_phase_label(bar)):
+            _render_status(verify_status_line(report, label, verbose, kind), bar.console)
+            exit_status = _pass_code(exit_status, report.code)
+        bar.finish(exit_status)
+    return exit_status
 
 
 # -----------------------------------------------------------------------------
@@ -595,28 +722,55 @@ def _item_display_name(item: DiscoveredItem) -> str:
     return item.latest.name if isinstance(item, AscmhlHistory) else item.path.name
 
 
-def _warn_nothing_found(src: Path, below: int) -> None:
+def _warn_nothing_found(src: Path, below: int, hint: "str | None" = None) -> None:
     """
     The warning for a directory holding no MHL file where it was looked for;
     `below` counts what a recursive search would find, which -r then reaches.
+    `hint` goes on the line under it.
     """
     if below:
-        log_warning(f"No MHL files directly under '{src}' ({below} found below; use -r for recursive search)")
+        message = f"No MHL files directly under '{src}' ({below} found below; use -r for recursive search)"
     else:
-        log_warning(f"No MHL files found under '{src}'")
+        message = f"No MHL files found under '{src}'"
+    log_warning(f"{message}\n  {hint}" if hint else message)
 
 
-def _pass_items(src: Path, recursive: bool, manifest: "Path | None" = None) -> "list[DiscoveredItem]":
+def _pass_items(
+    src: Path, recursive: bool, manifest: "Path | None" = None, *, subset_hint: bool = False
+) -> "list[DiscoveredItem]":
     """
     The items of a verify or diff pass: `src` paired with `manifest`, the one
-    item, else what discovery finds at `src`.
+    item, else what discovery finds at `src`. With `subset_hint` (verify), the
+    warning for a directory holding none points at --subset when it lies inside
+    an ASC MHL history.
     """
     if manifest is not None:
         return [StandaloneManifest(path=manifest, root=src)]
     items = discover(src, recursive=recursive)
     if src.is_dir() and not items:
-        _warn_nothing_found(src, 0 if recursive else len(discover(src, recursive=True)))
+        hint = _subset_hint(src) if subset_hint else None
+        _warn_nothing_found(src, 0 if recursive else len(discover(src, recursive=True)), hint)
     return items
+
+
+class _Pacing:
+    """
+    What paces the bar of one pass: the parsed weights of the items verified
+    whole, plus - as each subset item's engine reports it (on_total) - the
+    volume that item is about to hash.
+    """
+
+    def __init__(self, bar: "Bar | NullBar", weights: "list[int]") -> None:
+        self.bar = bar
+        self.expected = sum(weights)
+        self.reported: list[int] = []
+        if self.expected:
+            bar.total(self.expected)
+
+    def on_total(self, total: int) -> None:
+        self.reported.append(total)
+        self.expected += total
+        self.bar.total(self.expected)
 
 
 def _run(
@@ -629,9 +783,39 @@ def _run(
 ) -> "tuple[int, list[ManifestResult], bool]":
     """
     Execute the verification pass on `src` - or, with `manifest`, verify the
-    directory `src` against that standalone ASC MHL manifest.
+    directory `src` against that standalone ASC MHL manifest: what discovery
+    finds, each whole (see _run_targets).
 
-    Returns (exit_status, manifest_results, found).
+    Returns (exit_status, manifest_results, found). `found` is True if at least
+    one manifest was located to verify, False only when a directory scan turns
+    up no MHL files (or src is neither file nor directory). manifest_results
+    can't stand in for this: a file that cannot be verified as a manifest at all
+    produces no per-manifest result, so the report decision needs an explicit
+    signal.
+    """
+    # Discovery finds and classifies every manifest once; each item parses/loads
+    # itself lazily and caches the result, so the weights below and the verify
+    # pass share one parse.
+    items = _pass_items(src, recursive, manifest, subset_hint=True)
+    if not items:
+        return 0, [], False
+    targets: list[tuple[DiscoveredItem, Subset | None]] = [(item, None) for item in items]
+    code, results = _run_targets(targets, verbose, selection, directory_hashes, _diff_command(src, manifest, recursive))
+    return code, results, True
+
+
+def _run_targets(
+    targets: "list[tuple[DiscoveredItem, Subset | None]]",
+    verbose: bool,
+    selection: "str | list[str] | None" = None,
+    directory_hashes: bool = False,
+    diff_cmd: "str | None" = None,
+) -> "tuple[int, list[ManifestResult]]":
+    """
+    Execute the verification pass over `targets`: each discovered item with the
+    select subset its run is narrowed to.
+
+    Returns (exit_status, manifest_results).
 
     exit_status: 0 if every MHL verified, otherwise the first non-zero code
     encountered in walk order. The first-non-zero rule gives automation a
@@ -641,14 +825,9 @@ def _run(
 
     manifest_results: collected per-manifest outcomes used to render the
     structured report when --report is active. Always populated regardless of
-    whether --report was requested.
-
-    found: True if at least one manifest was located to verify. False only when
-    a directory scan turns up no MHL files (or src is neither file nor
-    directory). manifest_results can't stand in for this: a file that cannot be
-    verified as a manifest at all (not one, malformed XML, a standalone ASC MHL
-    manifest met in a walk) produces no per-manifest result, so the report
-    decision needs an explicit signal.
+    whether --report was requested. A file that cannot be verified as a manifest
+    at all (not one, malformed XML, a standalone ASC MHL manifest met in a walk)
+    produces no per-manifest result.
 
     Note: because the exit code is the first failure rather than the worst, a
     later more-severe failure (e.g. exit 11 hash mismatch) can be masked by an
@@ -662,13 +841,7 @@ def _run(
     stays when the pass ends; the summary line prints after it. Otherwise each
     line goes to the stream of its kind (see _render_status).
     """
-    # Discovery finds and classifies every manifest once (a single file verifies
-    # just itself); each item parses/loads itself lazily and caches the result,
-    # so the weights below and the verify pass share one parse.
-    items = _pass_items(src, recursive, manifest)
-    if not items:
-        return 0, [], False
-    if directory_hashes and any(not isinstance(item, AscmhlHistory | StandaloneManifest) for item in items):
+    if directory_hashes and any(not isinstance(item, AscmhlHistory | StandaloneManifest) for item, _ in targets):
         _notice("directory hashes apply to ASC MHLs only; classic MHLs record none")
 
     exit_status = 0
@@ -678,16 +851,19 @@ def _run(
         # manifests (XML parse only, no hashing). Classic MHL requires a <size>
         # on every entry, so a zero weight there means a malformed manifest. ASC
         # MHL's size is optional. Verify is the source of truth, the weight only
-        # paces the bar. Without a bar nothing is parsed ahead.
-        weights = [item.weight() for item in items] if bar.console is not None else [0] * len(items)
-        bar.total(sum(weights))
+        # paces the bar. Without a bar nothing is parsed ahead. A subset item's
+        # engine paces the bar itself (on_total), once the subset has passed its
+        # checks - a subset refused before any byte is read leaves no bar.
+        weights = [item.weight() if bar.console is not None and subset is None else 0 for item, subset in targets]
+        pacing = _Pacing(bar, weights)
         done = 0
-        for item, weight in zip(items, weights, strict=True):
+        for (item, subset), weight in zip(targets, weights, strict=True):
             bar.show(_item_display_name(item))
             # The bar advances per chunk as files hash (from worker threads
             # under the adaptive controller; rich locks); after each manifest it
             # is set to the running weight, which covers entries that read no
             # media bytes (directory/<null>) and corrects any over-read.
+            before = len(pacing.reported)
             code, mr = verify_item(
                 item,
                 verbose,
@@ -695,16 +871,26 @@ def _run(
                 emit=lambda sl: _render_status(sl, bar.console),
                 on_bytes=bar.advance,
                 directory_hashes=directory_hashes,
+                subset=subset,
+                on_total=pacing.on_total if subset is not None else None,
             )
-            done += weight
+            done += sum(pacing.reported[before:]) or weight
             bar.reach(done)
             if mr is not None:
                 manifest_results.append(mr)
             exit_status = _pass_code(exit_status, code)
         bar.finish(exit_status)
 
-    _log_summary(exit_status, manifest_results)
-    return exit_status, manifest_results, True
+    _log_summary(exit_status, manifest_results, verbose=verbose, diff_cmd=diff_cmd)
+    return exit_status, manifest_results
+
+
+def _diff_command(src: Path, manifest: "Path | None", recursive: bool) -> str:
+    """The `mhl diff` invocation matching a verify pass's target."""
+    if manifest is not None:
+        return f"mhl diff {shlex.quote(str(manifest))} --root {shlex.quote(str(src))}"
+    flag = "-r " if recursive else ""
+    return f"mhl diff {flag}{shlex.quote(str(src))}"
 
 
 def _pass_code(exit_status: int, code: int) -> int:
@@ -717,26 +903,44 @@ def _pass_code(exit_status: int, code: int) -> int:
     return exit_status
 
 
-def _log_summary(exit_status: int, manifest_results: "list[ManifestResult]") -> None:
-    """The closing line of a pass: success on stdout, failure on stderr."""
+def _log_summary(
+    exit_status: int,
+    manifest_results: "list[ManifestResult]",
+    *,
+    verbose: bool = False,
+    diff_cmd: "str | None" = None,
+    subset: bool = False,
+) -> None:
+    """
+    The closing line of a pass: success on stdout, failure on stderr. A subset
+    run's - `subset`, or a manifest result carrying a scope.
+    """
+    subset = subset or any(mr.subset is not None for mr in manifest_results)
+    verified = "The selected files have" if subset else "All MHL manifests have"
     if exit_status == 0:
         # Flag when any manifest relied on non-hash checks (<null>) - the ✨
         # becomes a ⚠️ warning and the qualifier is appended.
         has_size_only = any(mr.n_size_only for mr in manifest_results)
         has_existence_only = any(mr.n_existence_only for mr in manifest_results)
         kinds = [k for k, present in (("size-only", has_size_only), ("existence-only", has_existence_only)) if present]
-        emoji = "⚠️" if kinds else "✨️"
+        emoji = "⚠️ " if kinds else "✨️"
         suffix = f" (some of them with {' and '.join(kinds)} checks)." if kinds else "."
         log_success(
-            f"{emoji} All MHL manifests have been successfully verified{suffix}",
+            f"{emoji} {verified} been successfully verified{suffix}",
         )
     elif exit_status == ExitCode.NEW_FILES:
-        log_warning("⚠️ All MHL manifests have been verified, but unknown files were found. See details above.")
+        if verbose:
+            follow_up = "See details above."
+        elif diff_cmd is not None:
+            follow_up = f"Re-run with -v, or run '{diff_cmd}' to list them."
+        else:
+            follow_up = "Re-run with -v to list them."
+        log_warning(f"⚠️  {verified} been verified, but unknown files were found. {follow_up}")
     elif exit_status in WARNINGS:
-        log_warning("⚠️ All MHL manifests have been verified, with warnings. See details above.")
+        log_warning(f"⚠️  {verified} been verified, with warnings. See details above.")
     else:
         log_error(
-            "❌ Verification failed for some of the MHL files. See details above.",
+            f"❌ Verification failed for some of the {'selected' if subset else 'MHL'} files. See details above.",
         )
 
 
@@ -778,16 +982,59 @@ def verify(
     so a directory with no MHL files does not leave an empty log behind.
     `directory_hashes` also compares ASC MHL directory hashes.
     """
-    if not report:
-        sys.exit(_run(src, verbose, manifest, selection, recursive, directory_hashes)[0])
     started_at = datetime.now().astimezone()
-    exit_status, manifest_results, found = _run(src, verbose, manifest, selection, recursive, directory_hashes)
-    finished_at = datetime.now().astimezone()
-    if found:
-        with open_report(src) as (rf, rp):
-            render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
-        print(f"report saved to: {rp}")
+    try:
+        exit_status, manifest_results, found = _run(src, verbose, manifest, selection, recursive, directory_hashes)
+    except MhlError as e:
+        sys.exit(fail(e))
+    if report and found:
+        _write_report(src, started_at, manifest_results, exit_status)
     sys.exit(exit_status)
+
+
+def verify_subset(
+    subset_paths: "tuple[str, ...]",
+    verbose: bool,
+    selection: "str | list[str] | None",
+    report: bool,
+    directory_hashes: bool = False,
+    standalone: "tuple[Path, Path] | None" = None,
+) -> None:
+    """
+    `verify --subset`: the MHLs recording the paths are inferred and each is
+    verified over its paths, or - with `standalone`, the (root, manifest) pair
+    named with --root - that one manifest over the paths inside its root. With
+    `report`, the report goes into the root every MHL shares; paths spanning
+    several roots are refused (2) before any byte is read.
+    """
+    started_at = datetime.now().astimezone()
+    try:
+        targets: list[tuple[DiscoveredItem, Subset | None]]
+        if standalone is not None:
+            root, manifest = standalone
+            targets = [(StandaloneManifest(path=manifest, root=root), Subset.parse(subset_paths, root))]
+        else:
+            targets = [(target.item, target.subset) for target in infer_subset_targets(subset_paths)]
+        roots = list(dict.fromkeys(item_root(item) for item, _ in targets))
+        if report and len(roots) > 1:
+            raise SubsetError(
+                "--report writes one report into the data set's root; the subset spans several: "
+                + ", ".join(f"'{root}'" for root in roots)
+            )
+        exit_status, manifest_results = _run_targets(targets, verbose, selection, directory_hashes)
+    except MhlError as e:
+        sys.exit(fail(e))
+    if report:
+        _write_report(roots[0], started_at, manifest_results, exit_status)
+    sys.exit(exit_status)
+
+
+def _write_report(src: Path, started_at: datetime, manifest_results: "list[ManifestResult]", exit_status: int) -> None:
+    """Write the verification report next to `src` and say where."""
+    finished_at = datetime.now().astimezone()
+    with open_report(src) as (rf, rp):
+        render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
+    print(f"report saved to: {rp}")
 
 
 # -----------------------------------------------------------------------------
@@ -826,7 +1073,7 @@ def diff(
     if exit_status == 0:
         log_success("✨️ No differences found.")
     elif exit_status == ExitCode.NEW_FILES:
-        log_warning("⚠️ No differences found, but unknown files were found. See details above.")
+        log_warning("⚠️  No differences found, but unknown files were found. See details above.")
     elif undiffable and differences:
         log_error("❌ Differences found, and some MHL files could not be diffed. See details above.")
     elif undiffable:
@@ -836,15 +1083,34 @@ def diff(
     sys.exit(exit_status)
 
 
-def flatten(path: str, destination: str, verbose: bool) -> None:
-    """Consolidate a history into a packing list plus collection entry."""
+def flatten(path: str, destination: str, verbose: bool, subset: "Subset | None" = None) -> None:
+    """
+    Consolidate a history into a packing list plus collection entry. `subset`
+    narrows the packing list to a select subset of the history.
+    """
     try:
-        packinglist, collection = flatten_ascmhl(path, destination)
+        result = flatten_ascmhl(path, destination, subset=subset)
     except MhlError as e:
         sys.exit(fail(e))
-    print(f"Created packing list: {packinglist}")
+    label = "" if result.subset is None else f" ({result.subset.label})"
+    print(f"Created packing list: {result.packinglist}{label}")
     if verbose:
-        print(f"Updated collection: {collection}")
+        print(f"Updated collection: {result.collection}")
+
+
+def flatten_subset(subset_paths: "tuple[str, ...]", destination: str, verbose: bool) -> None:
+    """
+    `flatten --subset`: the History is the closest one holding the paths.
+    """
+    try:
+        targets = infer_subset_targets(subset_paths, histories_only=True)
+        if len(targets) > 1:
+            roots = ", ".join(f"'{item_root(target.item)}'" for target in targets)
+            raise SubsetError(f"a packing list consolidates one ASC MHL history; the subset spans several: {roots}")
+    except MhlError as e:
+        sys.exit(fail(e))
+    (target,) = targets
+    flatten(str(item_root(target.item)), destination, verbose, target.subset)
 
 
 # -----------------------------------------------------------------------------
@@ -1249,8 +1515,11 @@ def _add_parsers(
     )
     generate_asc_p.add_argument(
         "path",
+        nargs="?",
+        default=None,
         type=generate_target,
-        help="directory to generate a generation for, a generation .mhl, or a bucket prefix (gs://bucket/prefix)",
+        help="directory to generate a generation for, a generation .mhl, or a bucket prefix (gs://bucket/prefix); "
+        "omitted with --subset, which infers each path's history",
     )
     generate_asc_p.add_argument(
         "-a",
@@ -1266,7 +1535,14 @@ def _add_parsers(
         action="store_true",
         help="record directory hashes and compare them against the history's",
     )
-    add_exclude_arguments(generate_asc_p, help_suffix=" relative to PATH, recorded in the history from here on")
+    add_exclude_arguments(
+        generate_asc_p,
+        help_suffix=" relative to PATH (with --subset, to the inferred history's root), recorded in the history "
+        "from here on",
+    )
+    add_subset_argument(
+        generate_asc_p, "verify and record only this file or directory, in the closest history holding it"
+    )
     generate_asc_p.set_defaults(func=lambda a: _generate_asc_args(generate_asc_p, a))
 
     generate_classic_p = generate_dialects.add_parser(
@@ -1336,6 +1612,7 @@ def _add_parsers(
         help="also compare recorded directory hashes (ASC MHL only)",
     )
     verify_p.add_argument("--report", action="store_true", help="export a verification report to the target directory")
+    add_subset_argument(verify_p, "verify only this file or directory, against the closest MHLs recording it")
     verify_p.set_defaults(func=lambda a: _verify_args(verify_p, a))
 
     diff_p = subparsers.add_parser(
@@ -1351,12 +1628,24 @@ def _add_parsers(
         "flatten", help="consolidate an ASC MHL history into a packing-list manifest", parents=[global_opts]
     )
     flatten_p.add_argument(
-        "path", type=history_path("flatten"), help="directory carrying an ascmhl history, or a generation .mhl"
+        "path",
+        nargs="?",
+        default=None,
+        type=history_path("flatten"),
+        help="directory carrying an ascmhl history, or a generation .mhl; omitted with --subset, which infers it",
     )
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
+    add_subset_argument(flatten_p, "consolidate only this file or directory, from the closest history holding it")
 
     def run_flatten(a: argparse.Namespace) -> None:
-        _refuse_buckets(flatten_p, a.destination)
+        _refuse_buckets(flatten_p, a.destination, *a.subset)
+        if a.subset:
+            if a.path is not None:
+                _subset_path_refusal(flatten_p, "flatten", a, tail=a.destination)
+            flatten_subset(tuple(a.subset), a.destination, a.verbose)
+            return
+        if a.path is None:
+            flatten_p.error(_REQUIRED_PATH)
         flatten(a.path, a.destination, a.verbose)
 
     flatten_p.set_defaults(func=run_flatten)
@@ -1447,10 +1736,11 @@ def _add_walk_arguments(
         parser.add_argument(
             "path",
             nargs="?",
-            default=".",
+            default=None,
             type=verify_target,
             help="an MHL file, a directory whose MHLs to take (default: current directory), "
-            "or a bucket prefix (gs://bucket/prefix) whose ASC MHL History to verify from object metadata",
+            "or a bucket prefix (gs://bucket/prefix) whose ASC MHL History to verify from object metadata; "
+            "omitted with --subset, which infers each path's MHL",
         )
     else:
         parser.add_argument(
@@ -1484,6 +1774,46 @@ def _standalone_pair(parser: argparse.ArgumentParser, a: argparse.Namespace) -> 
 _BUCKET_MD5_ONLY = "a bucket can only be verified by md5, the one MHL format GCS computes"
 _BUCKET_SEAL_MD5_ONLY = "a bucket can only be sealed by md5, the one MHL format GCS computes"
 
+# What --subset cannot be combined with, and why (spec 5.6.4's select subset is
+# a run over files - on a drive or in a bucket - whose MHLs are inferred from
+# the paths).
+_SUBSET_RECURSIVE = "--subset infers each path's MHL; there is no directory for -r to search"
+_SUBSET_MIXED = "--subset takes local paths or gs:// URLs, not both in one run"
+_REQUIRED_PATH = "the following arguments are required: path"
+
+
+def add_subset_argument(parser: argparse.ArgumentParser, help_text: str) -> None:
+    """
+    `--subset PATH`, repeatable: the select subset a run is narrowed to - a
+    file, or a directory standing for everything beneath it, an ordinary path
+    or a cloud bucket URL.
+    """
+    parser.add_argument(
+        "--subset",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=f"{help_text} (repeatable; absolute, relative to the current directory or gs://…; no PATH given)",
+    )
+
+
+def _subset_path_refusal(parser: argparse.ArgumentParser, verb: str, a: argparse.Namespace, tail: str = "") -> None:
+    """
+    A PATH together with --subset is a usage error: the subset's paths name the
+    data set, so the hint joins them into the form that works - `tail` being the
+    verb's other positional (flatten's destination), kept after them.
+    """
+    base = str(a.path)
+
+    def under_path(p: str) -> str:
+        if is_bucket_url(p):
+            return p
+        return f"{base}/{p}" if isinstance(a.path, BucketUrl) else os.path.join(base, p)
+
+    joined = " ".join(f"--subset {shlex.quote(under_path(p))}" for p in a.subset)
+    use = f"mhl {verb} {joined}" + (f" {shlex.quote(tail)}" if tail else "")
+    parser.error(f"--subset takes no PATH: its paths name the data set and its MHL is inferred\n  Use: {use}")
+
 
 def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     """
@@ -1501,32 +1831,112 @@ def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.N
 
 
 def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    if a.subset:
+        _verify_subset_args(parser, a)
+        return
+    if a.path is None:
+        a.path = verify_target(".")
     if isinstance(a.path, BucketUrl):
-        if a.root is not None:
-            parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
-        if a.report:
-            parser.error("--report writes the report into the verified directory; a bucket has none")
-        if a.directory_hashes:
-            parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
-        if combine_selection(a.algorithm) not in (None, [MD5]):
-            parser.error(_BUCKET_MD5_ONLY)
+        _verify_bucket_options(parser, a)
         verify_bucket_prefix(a.path, a.verbose, a.recursive)
         return
     src, manifest = _standalone_pair(parser, a)
     verify(src, a.verbose, combine_selection(a.algorithm), manifest, a.report, a.recursive, a.directory_hashes)
 
 
+def _verify_bucket_options(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    """
+    verify on a bucket: no --root, no --report, no directory hashes, md5 or
+    nothing.
+    """
+    if a.root is not None:
+        parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
+    if a.report:
+        parser.error("--report writes the report into the verified directory; a bucket has none")
+    if a.directory_hashes:
+        parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
+    if combine_selection(a.algorithm) not in (None, [MD5]):
+        parser.error(_BUCKET_MD5_ONLY)
+
+
+def _bucket_subset(parser: argparse.ArgumentParser, a: argparse.Namespace) -> bool:
+    """
+    Whether --subset names bucket URLs - well-formed ones; mixing them with
+    local paths is a usage error.
+    """
+    buckets = [is_bucket_url(p) for p in a.subset]
+    if any(buckets) and not all(buckets):
+        parser.error(_SUBSET_MIXED)
+    if all(buckets):
+        for value in a.subset:
+            try:
+                bucket_url(value)
+            except argparse.ArgumentTypeError as exc:
+                parser.error(f"--subset: {exc}")
+    return all(buckets)
+
+
+def _verify_subset_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    """
+    `verify --subset`: ordinary paths, or bucket URLs, and no PATH - except a
+    standalone manifest, which walking up cannot find, named with --root as
+    ever.
+    """
+    if a.recursive:
+        parser.error(_SUBSET_RECURSIVE)
+    if _bucket_subset(parser, a):
+        if a.path is not None:
+            _subset_path_refusal(parser, "verify", a)
+        _verify_bucket_options(parser, a)
+        verify_bucket_urls(tuple(a.subset), a.verbose)
+        return
+    standalone = None
+    if a.root is not None:
+        if a.path is None:
+            parser.error(
+                "--root pairs a standalone ASC MHL manifest with the directory it describes; name the manifest"
+            )
+        if isinstance(a.path, BucketUrl):
+            parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
+        root, manifest = _standalone_pair(parser, a)
+        standalone = (root, cast("Path", manifest))
+    elif a.path is not None:
+        _subset_path_refusal(parser, "verify", a)
+    verify_subset(
+        tuple(a.subset), a.verbose, combine_selection(a.algorithm), a.report, a.directory_hashes, standalone=standalone
+    )
+
+
 def _generate_asc_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     algorithms = combine_asc_algorithms(a.algorithm)
     patterns = tuple(a.exclude)
+    if a.subset:
+        bucket = _bucket_subset(parser, a)
+        if a.path is not None:
+            _subset_path_refusal(parser, "generate", a)
+        if bucket:
+            _generate_bucket_options(parser, a, algorithms)
+            generate_asc_bucket_urls(tuple(a.subset), algorithms, patterns, a.verbose)
+            return
+        generate_asc_subset(tuple(a.subset), algorithms, a.directory_hashes, patterns, a.verbose)
+        return
+    if a.path is None:
+        parser.error(_REQUIRED_PATH)
     if isinstance(a.path, BucketUrl):
-        if a.directory_hashes:
-            parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
-        if algorithms not in ((), (MD5,)):
-            parser.error(_BUCKET_MD5_ONLY)
+        _generate_bucket_options(parser, a, algorithms)
         generate_asc_bucket(a.path, algorithms, patterns, a.verbose)
         return
-    generate_asc(a.path, algorithms, a.directory_hashes, patterns, a.verbose)
+    sys.exit(generate_asc(a.path, algorithms, a.directory_hashes, patterns, a.verbose))
+
+
+def _generate_bucket_options(
+    parser: argparse.ArgumentParser, a: argparse.Namespace, algorithms: tuple[str, ...]
+) -> None:
+    """generate asc on a bucket: no directory hashes, md5 or nothing."""
+    if a.directory_hashes:
+        parser.error("--directory-hashes is not available for a bucket: its directories are not hashed")
+    if algorithms not in ((), (MD5,)):
+        parser.error(_BUCKET_MD5_ONLY)
 
 
 def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:

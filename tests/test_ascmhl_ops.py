@@ -24,7 +24,8 @@ from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, gene
 from mhl_suite.ascmhl_ops import diff_ascmhl, flatten_ascmhl
 from mhl_suite.errors import MhlError
 from mhl_suite.rename import rename
-from mhl_suite.verify import ErrorKind, Status
+from mhl_suite.subset import Subset, SubsetError
+from mhl_suite.verify import ErrorKind, Status, SubsetScope
 from mhl_suite.xsd_check import ascmhl_schema_report
 from tests.helpers import asc_hash_record, make_asc_package, make_tree, statuses
 
@@ -83,7 +84,7 @@ class TestDiff:
 
     def test_flattened_manifest_diffs_against_its_root(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
-        packinglist, _ = flatten_ascmhl(root, tmp_path / "flat")
+        packinglist = flatten_ascmhl(root, tmp_path / "flat").packinglist
         assert diff_ascmhl(root, manifest=packinglist).code == 0
         (root / "Clips" / "b.mov").unlink()
         (root / "extra.txt").write_bytes(b"e")
@@ -386,7 +387,8 @@ class TestFlatten:
     def test_flatten_produces_valid_packinglist_and_collection(self, tmp_path):
         root = generated_tree(tmp_path, {"Clips/a.mov": b"aa", "top.txt": b"t"})
         generate(root)  # a second generation to consolidate
-        packinglist, collection = flatten_ascmhl(root, tmp_path / "out")
+        flattened = flatten_ascmhl(root, tmp_path / "out")
+        packinglist, collection = flattened.packinglist, flattened.collection
 
         assert re.fullmatch(r"packinglist__\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", packinglist.name)
         assert collection.name == "ascmhl_collection.xml"
@@ -402,7 +404,7 @@ class TestFlatten:
         # The flattened record keeps gen1's xxh64 as original and gen2's md5.
         root = generated_tree(tmp_path, {"a.mov": b"aa"})
         generate(root, algorithms=("md5",))
-        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        packinglist = flatten_ascmhl(root, tmp_path / "out").packinglist
         record = etree.parse(str(packinglist)).find("{*}hashes/{*}hash")
         assert record is not None
         actions = {c.tag.rpartition("}")[2]: c.get("action") for c in record if c.get("action")}
@@ -418,7 +420,7 @@ class TestFlatten:
                 [asc_hash_record("a.txt", XXH64_X, "verified", size=1)],
             ],
         )
-        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        packinglist = flatten_ascmhl(root, tmp_path / "out").packinglist
         text = packinglist.read_text()
         assert 'action="failed"' not in text
         assert XXH64_X in text
@@ -450,7 +452,7 @@ class TestFlatten:
                 ],
             ],
         )
-        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        packinglist = flatten_ascmhl(root, tmp_path / "out").packinglist
         path = etree.parse(str(packinglist)).find("{*}hashes/{*}hash/{*}path")
         assert path is not None
         assert path.get("creationdate") == "2026-03-01T10:00:00+00:00"
@@ -474,7 +476,7 @@ class TestFlatten:
         )
         report = ascmhl_history.verify_ascmhl(root)
         assert statuses(report) == {"b.txt": Status.OK}
-        packinglist, _ = flatten_ascmhl(root, tmp_path / "out")
+        packinglist = flatten_ascmhl(root, tmp_path / "out").packinglist
         record = etree.parse(str(packinglist)).find("{*}hashes/{*}hash")
         assert record is not None
         assert record.findtext("{*}path") == "b.txt"
@@ -487,7 +489,7 @@ class TestFlatten:
         generate(base / "A001")
         generate(base)
         rename(base / "A001" / "c1.mov", base / "A001" / "c2.mov")
-        packinglist, _ = flatten_ascmhl(base, tmp_path / "out")
+        packinglist = flatten_ascmhl(base, tmp_path / "out").packinglist
         text = packinglist.read_text()
         assert "<path" in text
         assert "A001/c2.mov" in text  # nested file under its final name
@@ -497,7 +499,7 @@ class TestFlatten:
     def test_collection_sequencenr_continues_across_flattens(self, tmp_path):
         root = generated_tree(tmp_path, {"a.txt": b"x"})
         flatten_ascmhl(root, tmp_path / "out")
-        _, collection = flatten_ascmhl(root, tmp_path / "out")
+        collection = flatten_ascmhl(root, tmp_path / "out").collection
         numbers = [el.get("sequencenr") for el in etree.parse(str(collection)).iter("{*}hashlist")]
         assert numbers == ["1", "2"]
 
@@ -514,7 +516,7 @@ class TestFlatten:
         """
         root = generated_tree(tmp_path, {"a.txt": b"x"})
         out = tmp_path / "out"
-        _, collection = flatten_ascmhl(root, out)
+        collection = flatten_ascmhl(root, out).collection
         before = {p.name: p.read_bytes() for p in out.iterdir()}
 
         def no_space(*_args):
@@ -524,4 +526,42 @@ class TestFlatten:
         with pytest.raises(AscmhlGenerateError, match="cannot be written: No space left on device") as exc:
             flatten_ascmhl(root, out)
         assert (exc.value.code, exc.value.subject) == (1, str(collection))
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+    def test_a_subset_flatten_copies_the_covered_records_only(self, tmp_path):
+        """
+        Spec 5.6.7: the flattened manifest "may cover ... just a (user-defined)
+        subset" - a folder, a file, a file inside a nested History - matched
+        against the records alone, since a flatten reads no media.
+        """
+        base = tmp_path / "day"
+        make_tree(base, {"A001/c1.mov": b"c1", "A001/c2.mov": b"c2", "B002/c3.mov": b"c3", "loose.txt": b"l"})
+        generate(base / "B002")
+        generate(base)
+        (base / "A001" / "late.mov").write_bytes(b"late")  # on disk, unrecorded: matches nothing
+        subset = Subset.parse([base / "A001", base / "B002" / "c3.mov"], base)
+        flattened = flatten_ascmhl(base, tmp_path / "out", subset=subset)
+        recorded = [el.text for el in etree.parse(str(flattened.packinglist)).iterfind("{*}hashes/{*}hash/{*}path")]
+        assert recorded == ["A001/c1.mov", "A001/c2.mov", "B002/c3.mov"]
+        assert flattened.subset == SubsetScope(("A001", "B002/c3.mov"), selected=3, total=4)
+        assert ascmhl_schema_report(str(flattened.packinglist))[0] == 0
+        # The packing list verifies its subset; the rest of the data set reads as unknown files (spec 5.6.4).
+        assert ascmhl_history.verify_ascmhl(base, manifest=flattened.packinglist).code == 21
+
+    def test_a_subset_path_matching_no_record_is_refused_before_anything_is_written(self, tmp_path):
+        base = tmp_path / "day"
+        make_tree(base, {"A001/c1.mov": b"c1", "loose.txt": b"l"})
+        generate(base)
+        (base / "A001" / "late.mov").write_bytes(b"late")
+        out = tmp_path / "out"
+        flatten_ascmhl(base, out)
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        subset = Subset.parse([base / "A001" / "c1.mov", base / "A001" / "late.mov", base / "ghost.mov"], base)
+        with pytest.raises(SubsetError) as exc:
+            flatten_ascmhl(base, out, subset=subset)
+        assert exc.value.code == 2
+        message = str(exc.value)
+        assert f"'{base / 'A001' / 'late.mov'}' is not recorded in the history" in message
+        assert f"'{base / 'ghost.mov'}' is neither recorded in the history nor on disk" in message
+        assert "c1.mov" not in message
         assert {p.name: p.read_bytes() for p in out.iterdir()} == before

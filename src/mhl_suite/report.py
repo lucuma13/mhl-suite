@@ -19,7 +19,7 @@ from typing import TextIO
 from mhl_suite import __version__
 from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.osutils import current_username, filename_timestamp, friendly_hostname, sync_to_disk
-from mhl_suite.verify import ErrorKind, Status, VerifyEntry, failure_label, failure_paren
+from mhl_suite.verify import ErrorKind, Status, SubsetScope, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
 #   * "ok"        - all files verified (unknown files only warn)
@@ -35,8 +35,9 @@ class ManifestResult:
     manifest_status: str  # "ok" | "failed" | "error"
     manifest_error: str = ""  # set when manifest_status == "error"
     file_results: list[VerifyEntry] = field(default_factory=list)
+    subset: "SubsetScope | None" = None
 
-    # Convenience counts - computed once after collection is complete.
+    # Convenience counts.
     @property
     def n_ok(self) -> int:
         return sum(1 for r in self.file_results if r.status == Status.OK)
@@ -185,6 +186,9 @@ def render_report(
 
     fmt = "%Y-%m-%d %H:%M:%S %Z"
     line(f"Source:     {src}")
+    # A subset run says so up front: its verdict covers those paths only.
+    for path in next((mr.subset.paths for mr in manifest_results if mr.subset is not None), ()):
+        line(f"Subset:     {path}")
     line(f"Tool:       mhl-suite {__version__}")
     line(f"User:       {operator}")
     line(f"Host:       {host}")

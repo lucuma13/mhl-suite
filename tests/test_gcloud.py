@@ -168,6 +168,21 @@ class TestGcloudStore:
         }
         assert next(e for e in entries if e.name.endswith("a.mov")).mtime == 1700000000
 
+    def test_children_runs_ls_json_without_r_and_is_empty_for_a_name_nothing_is_at(self, fake_gcloud):
+        self._bucket(fake_gcloud)
+        store = GcloudStore.resolve(self.URL)
+        entries = store.children(self.URL)
+        assert fake_gcloud.calls == [["storage", "ls", "--json", "gs://bkt/show/A001", "--quiet", "--verbosity=error"]]
+        assert [(e.name, e.is_folder) for e in entries] == [
+            ("show/A001/Clips/", True),
+            ("show/A001/ascmhl/", True),
+        ]
+        (obj,) = store.children(BucketUrl("bkt", "show/A001/Clips/a.mov"))  # an object lists as itself
+        assert (obj.name, obj.is_folder, obj.size) == ("show/A001/Clips/a.mov", False, 4)
+        assert store.children(BucketUrl("bkt", "show/B002")) == []  # a step of the walk up, not a failure
+        with pytest.raises(MhlError, match="'gs://nobkt/x' not found"):
+            store.children(BucketUrl("nobkt", "x"))
+
     def test_fetch_is_one_rsync_that_brings_the_manifests_only(self, fake_gcloud, tmp_path):
         self._bucket(fake_gcloud)
         into = tmp_path / "mirror"

@@ -17,6 +17,7 @@ import hashlib
 import io
 import os
 import re
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -296,13 +297,17 @@ class TestVerifyTree:
         (root / "c.txt").write_bytes(b"z")
         rc, _, err = mhl(["verify", root])
         assert rc == 21
-        assert f"⚠️ ASC MHL verified, with unknown files: {root}" in err
+        assert f"⚠️  ASC MHL verified, with unknown files: {root}" in err
         assert "[WARNING] 1 unknown file (list with -v)" in err
         assert "c.txt" not in err
-        assert "unknown files were found" in err
+        assert (
+            f"⚠️  All MHL manifests have been verified, but unknown files were found."
+            f" Re-run with -v, or run 'mhl diff {shlex.quote(str(root))}' to list them."
+        ) in err
         assert "Verification failed" not in err
         rc, _, err = mhl(["verify", "-v", root])
         assert (rc, "[WARNING] unknown file: c.txt" in err) == (21, True)
+        assert "⚠️  All MHL manifests have been verified, but unknown files were found. See details above." in err
         (root / "b.txt").unlink()
         rc, _, err = mhl(["verify", root])
         assert rc == 10
@@ -321,7 +326,7 @@ class TestVerifyTree:
         (root / "Clips" / "b.mov").write_bytes(b"bb")
         rc, _, err = mhl(["verify", root, "--directory-hashes"])
         assert rc == 12
-        assert f"⚠️ ASC MHL verified, with directory hash mismatches: {root}" in err
+        assert f"⚠️  ASC MHL verified, with directory hash mismatches: {root}" in err
         assert "[WARNING] directory hash mismatch: Clips/" in err
         assert "[WARNING] directory hash mismatch: ./" in err
         assert "Loose" not in err
@@ -2041,7 +2046,7 @@ class TestVerifyAggregation:
         rc, _, _ = mhl_tool._run(manifest, verbose=False)
         assert rc == 0
         out = capsys.readouterr().out
-        assert "⚠️ All MHL manifests have been successfully verified (some of them with size-only checks)." in out
+        assert "⚠️  All MHL manifests have been successfully verified (some of them with size-only checks)." in out
         assert "✨️" not in out
 
     def test_run_success_notes_existence_only_checks(self, tmp_path, monkeypatch, capsys):
@@ -2058,7 +2063,7 @@ class TestVerifyAggregation:
         rc, _, _ = mhl_tool._run(manifest, verbose=False)
         assert rc == 0
         out = capsys.readouterr().out
-        assert "⚠️ All MHL manifests have been successfully verified (some of them with existence-only checks)." in out
+        assert "⚠️  All MHL manifests have been successfully verified (some of them with existence-only checks)." in out
         assert "✨️" not in out
 
     def test_run_with_single_file_failure(self, tmp_path, monkeypatch, capsys):
@@ -2131,7 +2136,9 @@ class TestVerifyPass:
         )
         verified = []
 
-        def _verify(item, verbose, selection=None, emit=None, on_bytes=None, directory_hashes=False):
+        def _verify(
+            item, verbose, selection=None, emit=None, on_bytes=None, directory_hashes=False, subset=None, on_total=None
+        ):
             verified.append(item.path.name)
             return 0, mr
 
@@ -2286,7 +2293,16 @@ class TestSinglePassVerify:
     def test_ascmhl_history_invokes_engine_once(self, monkeypatch, tmp_path):
         calls = {"n": 0}
 
-        def _spy(root_path, *, selection=None, on_progress=None, history=None, directory_hashes=False):
+        def _spy(
+            root_path,
+            *,
+            selection=None,
+            on_progress=None,
+            history=None,
+            directory_hashes=False,
+            subset=None,
+            on_total=None,
+        ):
             calls["n"] += 1
             return discovery.VerifyReport(entries=[], code=0)
 
@@ -2299,3 +2315,154 @@ class TestSinglePassVerify:
         discovery.verify_item(_pkg_item(target), verbose=False)
 
         assert calls["n"] == 1, f"expected 1 hashing pass, got {calls['n']}"
+
+
+class TestVerifySubset:
+    """
+    `mhl verify --subset`: ordinary paths and no PATH - each path's MHL is the
+    closest one above it that records it, every recording MHL at that level
+    taken (spec 5.3.2/5.6.4). The status line, the closing line and the report
+    say it was a subset, and what the subset cannot honour is refused before
+    anything is read.
+    """
+
+    @staticmethod
+    def _day(mhl, tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3"})
+        assert mhl(["generate", root])[0] == 0
+        return root.resolve()
+
+    def test_subset_output_names_the_subset(self, mhl, tmp_path):
+        root = self._day(mhl, tmp_path)
+        (root / "B002" / "C3.mov").write_bytes(b"XX")
+        rc, out, err = mhl(["verify", "--subset", root / "A001"])
+        assert (rc, err) == (0, "")
+        assert f"✅ ASC MHL verified: {root} (subset: 2 of 3 files)" in out
+        assert "✨️ The selected files have been successfully verified." in out
+
+        rc, _, err = mhl(["verify", "--subset", root / "A001" / "C1.mov", "--subset", root / "B002" / "C3.mov"])
+        assert rc == 11
+        assert f"❌ ASC MHL verification failed: {root} (subset: 2 of 3 files)" in err
+        assert "[ERROR] hash mismatch: B002/C3.mov" in err
+        assert "❌ Verification failed for some of the selected files. See details above." in err
+
+    def test_paths_are_ordinary_and_the_mhl_is_inferred(self, mhl, tmp_path, monkeypatch):
+        root = self._day(mhl, tmp_path)
+        monkeypatch.chdir(root.parent)
+        assert mhl(["verify", "--subset", "Day01/A001/C1.mov"])[0] == 0  # relative to the current directory
+        rc, out, err = mhl(["verify", "--subset", "Day01/A001/ghost.mov"])  # the History holds it, nothing records it
+        assert (rc, out) == (2, "")
+        assert "'Day01/A001/ghost.mov' is neither recorded in the history nor on disk" in err
+        rc, _, err = mhl(["verify", "--subset", tmp_path / "elsewhere.mov"])
+        assert (rc, "is recorded in no MHL above it" in err) == (2, True)
+
+        rc, _, err = mhl(["verify", root, "--subset", "A001"])  # a PATH with --subset: the hint joins them
+        assert rc == 2
+        assert "--subset takes no PATH" in err
+        assert f"mhl verify --subset {shlex.quote(str(root / 'A001'))}" in err
+
+    def test_every_mhl_recording_the_path_at_its_level_is_verified(self, mhl, tmp_path):
+        """
+        A History and two classic MHLs beside it all record the file: three
+        status lines, and one recording a different value fails the run (11)
+        with its own finding, the others passing.
+        """
+        root = self._day(mhl, tmp_path)
+        assert mhl(["generate", "classic", root, "-a", "md5"])[0] == 0
+        (root / "A001" / "C1.mov").write_bytes(b"xx")  # same size, other bytes: the second classic MHL records that
+        assert mhl(["generate", "classic", root, "-a", "xxh64"])[0] == 0
+        (root / "A001" / "C1.mov").write_bytes(b"a1")
+        first, second = sorted(root.glob("*.mhl"))
+        rc, out, err = mhl(["verify", "--subset", root / "A001" / "C1.mov"])
+        assert rc == 11
+        assert f"✅ ASC MHL verified: {root} (subset: 1 of 3 files)" in out
+        assert f"✅ MHL verified: {first.name} (subset: 1 of " in out
+        assert f"❌ Verification failed: {second.name} (subset: 1 of " in err
+        assert "[ERROR] hash mismatch: A001/C1.mov" in err
+
+    def test_nested_histories_resolve_to_the_closest_one(self, mhl, tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "notes.txt": b"n"})
+        assert mhl(["generate", root / "A001"])[0] == 0
+        assert mhl(["generate", root])[0] == 0
+        rc, out, _ = mhl(["verify", "--subset", root / "A001" / "C1.mov"])
+        assert (rc, f"✅ ASC MHL verified: {root / 'A001'} (subset: 1 of 1 file)" in out) == (0, True)
+        rc, out, _ = mhl(["verify", "--subset", root / "A001" / "C1.mov", "--subset", root / "notes.txt"])
+        assert (rc, f"✅ ASC MHL verified: {root} (subset: 2 of 2 files)" in out) == (0, True)
+
+    def test_what_a_subset_cannot_honour_is_refused(self, mhl, tmp_path):
+        root = self._day(mhl, tmp_path)
+        rc, _, err = mhl(["verify", "--subset", root / "A001", "-r"])
+        assert (rc, "there is no directory for -r to search" in err) == (2, True)
+        rc, _, err = mhl(["verify", "--subset", root / "A001", "--subset", "gs://bucket/Day01/A001"])
+        assert (rc, "--subset takes local paths or gs:// URLs, not both" in err) == (2, True)
+
+    def test_directory_hashes_apply_to_directories_wholly_inside_the_subset(self, mhl, tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "B002/C3.mov": b"b3"})
+        assert mhl(["generate", root, "--directory-hashes"])[0] == 0
+        (root / "B002" / "late.mov").write_bytes(b"late")  # B002's and the root's pairs move; A001's stands
+        rc, out, err = mhl(["verify", "-v", "--subset", root / "A001", "--directory-hashes"])
+        assert (rc, err) == (0, "")
+        assert "[OK] A001/" in out
+        assert "[NOTICE] directory hashes" not in out + err
+        rc, _, err = mhl(["verify", "--subset", root / "A001" / "C1.mov", "--directory-hashes"])
+        assert (rc, "[NOTICE] directory hashes: no directory lies wholly inside the subset" in err) == (0, True)
+
+    def test_a_media_file_or_a_folder_inside_a_history_points_at_subset(self, mhl, tmp_path):
+        root = self._day(mhl, tmp_path)
+        rc, _, err = mhl(["verify", root / "A001" / "C1.mov"])
+        assert rc == 2
+        assert "is not a .mhl file" in err
+        assert f"mhl verify --subset {shlex.quote(str(root / 'A001' / 'C1.mov'))}" in err
+
+        rc, _, err = mhl(["verify", root / "A001"])
+        assert rc == 0  # finding no MHL still warns and passes
+        assert f"No MHL files found under '{root / 'A001'}'" in err
+        assert f"mhl verify --subset {shlex.quote(str(root / 'A001'))}" in err
+
+    def test_report_goes_into_the_shared_root_and_lists_the_subset(self, mhl, tmp_path):
+        root = self._day(mhl, tmp_path)
+        assert mhl(["verify", "--subset", root / "A001", "--subset", root / "B002" / "C3.mov", "--report"])[0] == 0
+        report = next(root.glob("mhl_report_*.log")).read_text(encoding="utf-8")
+        assert "Subset:     A001\nSubset:     B002/C3.mov\n" in report
+
+        other = tmp_path / "Day02"
+        make_tree(other, {"X/x.mov": b"x"})
+        assert mhl(["generate", other])[0] == 0
+        rc, _, err = mhl(["verify", "--subset", root / "A001", "--subset", other / "X", "--report"])
+        assert (rc, "the subset spans several" in err) == (2, True)
+        assert len(list(root.glob("mhl_report_*.log"))) == 1
+
+    def test_a_classic_mhl_or_a_standalone_manifest_narrows_alike(self, mhl, tmp_path):
+        card = tmp_path / "card"
+        make_tree(card, {"A/a.mov": b"aa", "B/b.mov": b"bb"})
+        manifest = seal_helper(mhl, card)
+        (card / "B" / "b.mov").write_bytes(b"XX")
+        rc, out, _ = mhl(["verify", "--subset", card / "A"])
+        assert rc == 0
+        assert f"✅ MHL verified: {manifest.name} (subset: 1 of 2 files)" in out
+
+        # A packing list sits anywhere, so it stays named, with --root; its subset paths lie inside DIR.
+        root = self._day(mhl, tmp_path)
+        packinglist = flatten_ascmhl(root, tmp_path / "out").packinglist
+        (root / "B002" / "C3.mov").write_bytes(b"XX")
+        rc, out, _ = mhl(["verify", packinglist, "--root", root, "--subset", root / "A001"])
+        assert rc == 0
+        assert f"✅ ASC MHL verified: {packinglist.name} (subset: 2 of 3 files)" in out
+        rc, _, err = mhl(["verify", packinglist, "--root", root, "--subset", card / "A"])
+        assert (rc, f"is outside '{root}'" in err) == (2, True)
+        rc, _, err = mhl(["verify", "--root", root, "--subset", root / "A001"])
+        assert (rc, "name the manifest" in err) == (2, True)
+
+    def test_the_bar_paces_the_subset_and_a_refused_subset_leaves_none(self, mhl, mhl_tty, live_bars, tmp_path):
+        root = self._day(mhl, tmp_path)
+        assert mhl_tty(["verify", "--subset", root / "A001"])[0] == 0
+        (task,) = live_bars[-1].progress.tasks
+        assert task.total == task.completed == 4
+
+        assert mhl_tty(["verify", "--subset", root / "A001" / "ghost.mov"])[0] == 2
+        bar = live_bars[-1]
+        assert not bar.paced
+        assert bar.live.transient is True

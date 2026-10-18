@@ -2,6 +2,8 @@
 `mhl flatten`: consolidate an ASC MHL history into a packing list (spec 5.6.7).
 """
 
+import shlex
+
 import pytest
 
 from tests.helpers import make_tree
@@ -61,3 +63,60 @@ class TestFlattenClassicInputRefused:
         assert rc == 2
         assert "flatten works on ASC MHL histories only" in err
         assert not (tmp_path / "out").exists()
+
+
+class TestFlattenSubset:
+    """
+    `mhl flatten --subset PATH... DEST` (spec 5.6.7, "just a (user-defined)
+    subset"): no history PATH, the one positional is the destination, and the
+    history is the closest one holding the paths.
+    """
+
+    @staticmethod
+    def _day(mhl, tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3", "notes.txt": b"n"})
+        assert mhl(["generate", root / "B002"])[0] == 0
+        assert mhl(["generate", root])[0] == 0
+        return root.resolve()
+
+    def test_the_packing_list_covers_the_subset_and_says_so(self, mhl, tmp_path, monkeypatch):
+        root = self._day(mhl, tmp_path)
+        monkeypatch.chdir(tmp_path)
+        rc, out, err = mhl(["flatten", "--subset", "Day01/A001", "--subset", root / "B002" / "C3.mov", "out"])
+        assert (rc, err) == (0, "")
+        packinglist = next((tmp_path / "out").glob("packinglist__*.mhl"))
+        assert f"Created packing list: {packinglist} (subset: 3 of 4 files)" in out
+        text = packinglist.read_text(encoding="utf-8")
+        assert all(name in text for name in ("A001/C1.mov", "A001/C2.mov", "B002/C3.mov"))
+        assert "notes.txt" not in text
+        assert generation_count(root) == 1  # not appended, as any flatten
+
+        rc, out, _ = mhl(["flatten", "-v", "--subset", root / "B002" / "C3.mov", tmp_path / "out"])
+        assert rc == 0
+        assert "(subset: 1 of 1 file)" in out  # B002's own History
+        assert "Updated collection:" in out
+
+    def test_what_a_subset_cannot_honour_is_refused(self, mhl, tmp_path):
+        root = self._day(mhl, tmp_path)
+        out = tmp_path / "out"
+        rc, _, err = mhl(["flatten", root, out, "--subset", "A001"])
+        assert (rc, "--subset takes no PATH" in err) == (2, True)
+        assert f"mhl flatten --subset {shlex.quote(str(root / 'A001'))} {shlex.quote(str(out))}" in err
+
+        other = tmp_path / "Day02"
+        make_tree(other, {"X/x.mov": b"x"})
+        assert mhl(["generate", other])[0] == 0
+        rc, _, err = mhl(["flatten", "--subset", root / "A001", "--subset", other / "X", out])
+        assert (rc, "a packing list consolidates one ASC MHL history" in err) == (2, True)
+
+        rc, _, err = mhl(["flatten", "--subset", tmp_path / "elsewhere" / "x.mov", out])
+        assert (rc, "has no ASC MHL history above it" in err) == (2, True)
+        rc, _, err = mhl(["flatten", "--subset", root / "A001" / "ghost.mov", out])
+        assert (rc, f"'{root / 'A001' / 'ghost.mov'}' is neither recorded in the history nor on disk" in err) == (
+            2,
+            True,
+        )
+        rc, _, err = mhl(["flatten", "--subset", root / "A001"])
+        assert (rc, "the following arguments are required: destination" in err) == (2, True)
+        assert not out.exists()

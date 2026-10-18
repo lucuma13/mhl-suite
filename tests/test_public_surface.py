@@ -59,6 +59,7 @@ SURFACE = {
     ],
     "mhl_suite.record": ["HashEntry", "MediaRecord", "file_dates", "iso_timestamp"],
     "mhl_suite.sorting": ["sort_key"],
+    "mhl_suite.subset": ["Subset", "SubsetError"],
     "mhl_suite.update_checker": ["run_with_update_check"],
     "mhl_suite.cli.toolkit": [
         "Bar",
@@ -84,7 +85,7 @@ SURFACE = {
 }
 
 SIGNATURES = {
-    ("mhl_suite.ascmhl_generate", "generate_ascmhl"): {"precomputed", "on_line", "on_total", "on_progress"},
+    ("mhl_suite.ascmhl_generate", "generate_ascmhl"): {"precomputed", "subset", "on_line", "on_total", "on_progress"},
     ("mhl_suite.ascmhl_generate", "GenerateOptions"): {"algorithms", "ignore_patterns", "process", "comment"},
     ("mhl_suite.ascmhl_generate", "next_generation"): {"history", "manifest", "op_start", "folder_name"},
     ("mhl_suite.ascmhl_history", "load_history_from"): {"files", "root_label"},

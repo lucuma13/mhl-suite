@@ -19,6 +19,9 @@ closest history alone, and a nested history the parent ignores is left alone.
 Updates never propagate upward from here - that rule belongs to the rename
 operation in mhl_suite.ascmhl_ops.
 
+A run on an existing history may be narrowed to a select subset (spec 5.6.5):
+only the files it covers are hashed and recorded, each in its closest history.
+
 The writer half is shared with ascmhl_ops (rename and flatten write manifests
 too): ManifestOut describes one manifest's content as MediaRecords
 (mhl_suite.record - the same shape the loader reads, so a record copied forward
@@ -36,6 +39,7 @@ of the report - notices, missing files, failures - is rendered once the run ends
 
 import contextlib
 import os
+import shlex
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -93,6 +97,7 @@ from mhl_suite.osutils import (
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
+from mhl_suite.subset import NO_WHOLE_DIRECTORY_NOTICE, SubsetError
 from mhl_suite.verify import (
     HashComparison,
     OnLine,
@@ -111,6 +116,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from mhl_suite.osutils import TreeWalk
+    from mhl_suite.subset import Subset
 
 
 class AscmhlGenerateError(MhlError):
@@ -618,6 +624,64 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
     raise AscmhlGenerateError("\n".join(lines), hint="Rename the files so no two names are equivalent, and retry.")
 
 
+def _walk_skip(matcher: IgnoreMatcher, prefix: str, subset: "Subset | None") -> "Callable[[str, str, bool], bool]":
+    """
+    A level walk's skip rule: what its ignore patterns exclude (directories
+    matched with a trailing slash) and, with `subset`, whatever lies outside it.
+    """
+
+    def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
+        if matcher.match_file(rel + "/" if is_dir else rel):
+            return True
+        return subset is not None and subset.prunes(scope_path(prefix, rel), is_dir)
+
+    return skip
+
+
+def _narrowed(
+    subset: "Subset", prefix: str, recorded: "list[ResolvedFile]", skipped: "list[tuple[str, str]]"
+) -> "tuple[list[ResolvedFile], list[tuple[str, str]]]":
+    """
+    A level's recorded set and walk skips narrowed to what `subset` covers: so
+    its completeness is judged within the subset, and the entries a directory
+    listed on the way into it reports beside it are no concern of the run.
+    """
+    return (
+        [r for r in recorded if subset.covers(scope_path(prefix, r.path))],
+        [(rel, reason) for rel, reason in skipped if subset.covers(scope_path(prefix, rel))],
+    )
+
+
+def _supplied_digests(
+    precomputed: "Mapping[str, Sequence[HashEntry]]", prefix: str, files: "list[_FileItem]"
+) -> "dict[str, Sequence[HashEntry]]":
+    """
+    The supplied digests of a level's walked files, by the files' level-relative
+    paths: looked up by the walked bytes first, then by NFC identity while
+    exactly one key carries it.
+    """
+    by_identity: dict[str, str | None] = {}
+    for key in precomputed:
+        identity = unicodedata.normalize("NFC", key)
+        by_identity[identity] = None if identity in by_identity else key
+    supplied: dict[str, Sequence[HashEntry]] = {}
+    missing: list[str] = []
+    for item in files:
+        scoped = scope_path(prefix, item.rel)
+        key = scoped if scoped in precomputed else by_identity.get(unicodedata.normalize("NFC", scoped))
+        if key is None:
+            missing.append(scoped)
+        else:
+            supplied[item.rel] = precomputed[key]
+    if missing:
+        raise AscmhlGenerateError(
+            f"no digest was supplied for {len(missing)} {'file' if len(missing) == 1 else 'files'} in scope: "
+            + ", ".join(sorted(missing, key=sort_key)),
+            hint="Supplied digests must cover every file the walk finds; narrow the run with a subset.",
+        )
+    return supplied
+
+
 def _scan_level(
     prefix: str,
     history: History,
@@ -625,6 +689,7 @@ def _scan_level(
     propagated: "Sequence[str]",
     precomputed: "Mapping[str, Sequence[HashEntry]] | None" = None,
     walk: "TreeWalk | None" = None,
+    subset: "Subset | None" = None,
 ) -> _Level:
     """
     Walk one level's scope (stopping at nested history roots) and collect its
@@ -634,6 +699,10 @@ def _scan_level(
     child means that path in the child's manifest too, and one naming a path
     outside it does not reach the child at all. `walk` is the walk seam
     (osutils.TreeWalk), handed down to every nested level.
+
+    `subset` narrows the level to a select subset: the walk enters only what
+    leads into it, the recorded set keeps only what it covers, and a nested
+    history it does not reach is left out altogether.
     """
     inherited = _inherited_ignores(history)
     effective = merged_ignore_patterns(inherited, propagated)
@@ -650,14 +719,9 @@ def _scan_level(
     def on_skip(rel: str, reason: str, is_warning: bool) -> None:
         (unreadable if is_warning else skipped).append((rel, reason))
 
-    def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
-        return matcher.match_file(rel + "/" if is_dir else rel)
-
     def to_item(node: DirNode) -> _DirItem:
         item = _DirItem(rel=node.rel, stat=node.stat, child_history=child_roots.get(node.abs_path))
         for abs_path, rel, entry_stat in node.files:
-            if precomputed is not None and scope_path(prefix, rel) not in precomputed:
-                continue
             created, modified = file_dates(entry_stat)
             record = MediaRecord(rel, size=entry_stat.st_size, creation_date=created, last_modification_date=modified)
             file_item = _FileItem(abs_path=abs_path, record=record)
@@ -667,7 +731,10 @@ def _scan_level(
         return item
 
     # walk_tree resolved at call time (module global) so test monkeypatches bite.
+    skip = _walk_skip(matcher, prefix, subset)
     tree = to_item((walk or walk_tree)(root_abs, skip=skip, stop_at=child_roots, on_skip=on_skip))
+    if subset is not None:
+        recorded, skipped = _narrowed(subset, prefix, recorded, skipped)
 
     # The walk runs in filesystem order and stays that way: _hash_and_label
     # orders every level's files together, which is what fixes hashing, manifest
@@ -676,6 +743,7 @@ def _scan_level(
     # _DirItem tree needs no order at all - its only consumer is the directory
     # hash, which sorts its own child digests.
     _reject_walked_collisions(prefix, tree, files)
+    supplied = None if precomputed is None else _supplied_digests(precomputed, prefix, files)
 
     recorded_by_path = {r.path: r for r in recorded}
     # Equivalence fallback for records whose byte form differs from the walk
@@ -692,8 +760,8 @@ def _scan_level(
         item.recorded = recorded_by_path.get(item.rel)
         if item.recorded is None:
             item.recorded = recorded_by_identity.get(unicodedata.normalize("NFC", item.rel))
-        if precomputed is not None:  # checked elsewhere against the bytes read: nothing to hash
-            item.hashed = [replace(e, action=None) for e in precomputed[scope_path(prefix, item.rel)]]
+        if supplied is not None:  # checked elsewhere against the bytes read: nothing to hash
+            item.hashed = [replace(e, action=None) for e in supplied[item.rel]]
             item.formats = [e.fmt for e in item.hashed]
             continue
         # A recorded file must be verified against a recorded digest. When none
@@ -712,6 +780,8 @@ def _scan_level(
     child_rels = []
     for child in history.children:
         child_rel = child.root.relative_to(history.root).as_posix()
+        if subset is not None and not subset.reaches(scope_path(prefix, child_rel)):
+            continue
         if matcher.match_file(child_rel + "/"):
             skipped.append((child_rel, "ignored, nested history left as is"))
             continue
@@ -724,6 +794,7 @@ def _scan_level(
                 rebase_ignore_patterns(effective, child_rel),
                 precomputed,
                 walk,
+                subset,
             )
         )
     kept = [p for p in propagated if not any(anchored_within(p, rel) for rel in child_rels)]
@@ -742,10 +813,24 @@ def _scan_level(
         records_something=bool(
             files
             or any(child.records_something for child in children)
-            or (options.directory_hashes and tree.subdirs)
-            or (history.generations and new_patterns)  # an ignore update, never a first generation
+            or (options.directory_hashes and _covered_directories(tree, prefix, subset))
+            or (history.generations and new_patterns and (subset is None or bool(options.ignore_patterns)))
         ),
     )
+
+
+def _covered_directories(tree: _DirItem, prefix: str, subset: "Subset | None") -> bool:
+    """
+    Whether the walked tree holds a directory a directory-hash record may be
+    written for: any, or with `subset` one it covers wholly.
+    """
+    pending = list(tree.subdirs)
+    while pending:
+        node = pending.pop()
+        if subset is None or subset.covers(scope_path(prefix, node.rel)):
+            return True
+        pending.extend(node.subdirs)
+    return False
 
 
 def _flatten_levels(level: _Level) -> "list[_Level]":
@@ -905,32 +990,42 @@ def _pair_entries(pairs: "dict[str, tuple[str, str]]") -> "tuple[list[HashEntry]
 
 
 def _directory_hashes(
-    level: _Level, options: GenerateOptions, records: "list[MediaRecord]", entries: "list[VerifyEntry]"
+    level: _Level,
+    options: GenerateOptions,
+    records: "list[MediaRecord]",
+    entries: "list[VerifyEntry]",
+    subset: "Subset | None" = None,
 ) -> "dict[str, tuple[str, str]]":
     """
     Compute content/structure hashes bottom-up for every directory of the
     level's scope (spec 6.5.2 + Appendix G), taking a nested history root's pair
     from that child's fresh roothash (spec 6.5.2 Note 1). Returns the scope
-    root's pair per format.
+    root's pair per format - empty when the root is not wholly inside `subset`.
 
     Each pair is also compared against the newest usable pair the history
     records for that directory (mhl_suite.ascmhl_dircheck) and an empty
     directory the history does not record is reported as new. A directory with
     an unreadable directory beneath it is recorded but not compared: its pair
-    left out whatever could not be listed.
+    left out whatever could not be listed. With `subset`, a directory it only
+    partly covers folds a pruned walk, so it is neither recorded nor compared.
     """
     unreadable = {rel for rel, _reason in level.unreadable}
 
     def compute(node: _DirItem) -> "tuple[dict[str, tuple[str, str]], bool]":
         """The node's pair per format, and whether everything beneath it was read."""
+        covered = subset is None or subset.covers(scope_path(level.prefix, node.rel))
         if node.child_history is not None:
             # A nested history root: its pair is the child's fresh roothash
-            # (spec 6.5.2 Note 1), recorded here like any other directory.
+            # (spec 6.5.2 Note 1), recorded here like any other directory - or
+            # nothing, when the child's own root was only partly covered.
             child_level = next(c for c in level.children if c.history is node.child_history)
             pair, complete = child_level.roothash or {}, not child_level.unreadable
+            covered = covered and bool(pair)
         else:
             sub_hashes = [(sub, *compute(sub)) for sub in node.subdirs]
             complete = (node.rel or ".") not in unreadable and all(ok for _sub, _h, ok in sub_hashes)
+            if not covered:
+                return {}, complete
             pair = {
                 fmt: pair_of(
                     fmt,
@@ -939,6 +1034,8 @@ def _directory_hashes(
                 )
                 for fmt in options.algorithms
             }
+        if not covered:
+            return {}, complete
         _check_directory(level, node, pair, complete, entries)
         if node.rel:  # the scope root is recorded as <roothash>, not a record
             created, modified = (None, None) if node.stat is None else file_dates(node.stat)
@@ -1002,20 +1099,21 @@ def _assemble_level(
     result: GenerateResult,
     entries: "list[VerifyEntry]",
     *,
-    partial: bool = False,
+    subset: "Subset | None" = None,
 ) -> None:
     """Generate one level bottom-up (children first)."""
     for child in level.children:
-        _assemble_level(child, options, op_start, result, entries, partial=partial)
+        _assemble_level(child, options, op_start, result, entries, subset=subset)
 
     records = level.records  # labelled as each file was hashed
-    if not partial:
-        _completeness(level, entries)
+    _completeness(level, entries)
 
     root_hash = None
     if options.directory_hashes:
-        level.roothash = _directory_hashes(level, options, records, entries)
-        root_hash = _pair_entries(level.roothash)
+        level.roothash = _directory_hashes(level, options, records, entries, subset)
+        # A <roothash> "represents the entire managed data set" (spec 6.4.3):
+        # a subset generation whose root is only partly covered carries none.
+        root_hash = _pair_entries(level.roothash) if level.roothash else None
 
     references = []
     for child in level.children:
@@ -1023,9 +1121,8 @@ def _assemble_level(
             rel = child.manifest_path.relative_to(level.history.root).as_posix()
             references.append((rel, child.manifest_c4))
 
-    if not level.records_something or (partial and not records and not references):
-        if not partial:  # a partial generation leaves untouched levels alone, quietly
-            result.report.notices.append(f"[NOTICE] {level.prefix or '.'}: nothing to record, no generation written")
+    if not level.records_something:
+        result.report.notices.append(f"[NOTICE] {level.prefix or '.'}: nothing to record, no generation written")
         return
 
     manifest = ManifestOut(
@@ -1050,11 +1147,11 @@ def generate_ascmhl(
     options: "GenerateOptions | None" = None,
     *,
     precomputed: "Mapping[str, Sequence[HashEntry]] | None" = None,
-    complete: bool = False,
     walk: "TreeWalk | None" = None,
     on_progress: "Callable[[int], None] | None" = None,
     on_total: "Callable[[int], None] | None" = None,
     on_line: "OnLine | None" = None,
+    subset: "Subset | None" = None,
 ) -> GenerateResult:
     """
     Generate a new generation for (or verify-append) the directory `root` as an
@@ -1069,16 +1166,17 @@ def generate_ascmhl(
     `write_failures` while the verification outcome stands.
 
     `precomputed`, if given, holds digests already checked against the files'
-    bytes elsewhere (a transfer's read), by path relative to `root` as walked:
-    only those files are recorded, nothing is read, and absent files are not
-    reported missing. Such a partial generation takes no directory hashes.
-    With `complete`, the precomputed digests stand for the whole scope - every
-    file the walk finds has one (a bucket's objects and their md5 metadata) -
-    so the run keeps generate's full contract: recorded files the walk did not
-    find are missing, and a level with nothing to record says so.
+    bytes elsewhere (a transfer's read, a bucket's object metadata), by path
+    relative to `root` as walked, and only supplies them: nothing is read, and
+    what gets recorded is still the whole scope.
 
-    `walk` is the walk seam (osutils.TreeWalk) every level is scanned with;
-    the default reads the filesystem.
+    `subset`, if given, narrows the run to a select subset of an existing
+    history. Only the files it covers are hashed and recorded. Opt-in directory
+    hashes are compared and recorded for the directories lying wholly inside the
+    subset only.
+
+    `walk` is the walk seam (osutils.TreeWalk) every level is scanned with; the
+    default reads the filesystem.
 
     `on_progress` receives per-chunk byte counts as files hash; `on_total`, if
     given, receives the total byte volume to be hashed once, before hashing.
@@ -1097,12 +1195,23 @@ def generate_ascmhl(
 
     op_start = datetime.now(UTC)
     history = _load_root_history(root)
+    if subset is not None and not history.generations:
+        raise SubsetError(
+            "has no ASC MHL history to append a subset to",
+            subject=root,
+            hint="Its first generation records every file (spec 5.6.2): run generate without --subset.",
+        )
     if not algorithms:
         algorithms = _recorded_algorithms(history) or (DEFAULT_ALGORITHM,)
     patterns = tuple(normalize_ignore_pattern(p) for p in options.ignore_patterns)
     options = replace(options, algorithms=algorithms, ignore_patterns=patterns)
-    top = _scan_level("", history, options, patterns, precomputed, walk)
+    if subset is not None:
+        recorded_patterns = merged_ignore_patterns(_inherited_ignores(history))
+        _check_patterns_reach(history, "", [p for p in patterns if p not in recorded_patterns], subset)
+    top = _scan_level("", history, options, patterns, precomputed, walk, subset)
     levels = _flatten_levels(top)
+    if subset is not None:
+        _check_subset(subset, root, history, levels, patterns)
     # An existing history is never refused for emptiness: the run reports its
     # verdict and appends only when there is something to append.
     if (
@@ -1127,7 +1236,20 @@ def generate_ascmhl(
     _hash_and_label(
         levels, options, entries, precomputed=precomputed, on_progress=on_progress, on_total=on_total, on_line=on_line
     )
-    _assemble_level(top, options, op_start, result, entries, partial=precomputed is not None and not complete)
+    _assemble_level(top, options, op_start, result, entries, subset=subset)
+    if subset is not None:
+        count = sum(len(level.files) for level in levels)
+        noun = "file" if count == 1 else "files"
+        done = (
+            f"{noun} recorded from supplied digests, nothing read"
+            if precomputed
+            else f"{noun} hashed, nothing else read"
+        )
+        result.report.notices.insert(0, f"[NOTICE] subset: {count} {done}")
+        if options.directory_hashes and not any(
+            _covered_directories(level.tree, level.prefix, subset) for level in levels
+        ):
+            result.report.notices.append(NO_WHOLE_DIRECTORY_NOTICE)
 
     entries.sort(key=lambda e: sort_key(e.path, is_dir=e.is_directory))
     result.report.entries = entries
@@ -1141,6 +1263,60 @@ def generate_ascmhl(
         if result.generate_code == ExitCode.OK:
             result.generate_code = ExitCode.ERROR
     return result
+
+
+def _effective_view(history: History, patterns: "Sequence[str]") -> History:
+    """
+    `history` with the run's new ignore patterns staged as a pending generation
+    at its top - children kept, so a matcher over it applies what governs this
+    run at every level.
+    """
+    view = _level_view(history, merged_ignore_patterns(_inherited_ignores(history), patterns))
+    return History(root=view.root, generations=view.generations, children=history.children, chain=history.chain)
+
+
+def _check_patterns_reach(history: History, prefix: str, patterns: "list[str]", subset: "Subset") -> None:
+    """
+    SubsetError when one of the run's new ignore patterns would be recorded in,
+    or rebased into, a nested history the subset does not reach. A pattern
+    naming the unreached root itself stays the parent's wholesale exclusion, and
+    one anchored elsewhere never reaches it; a nested history the effective
+    patterns ignore is out of scope either way.
+    """
+    if not patterns:
+        return
+    matcher = IgnoreMatcher(_level_view(history, merged_ignore_patterns(_inherited_ignores(history), patterns)))
+    for child in history.children:
+        rel = child.root.relative_to(history.root).as_posix()
+        if matcher.match_file(rel + "/"):
+            continue
+        scoped = scope_path(prefix, rel)
+        reaching = [p for p in patterns if rebase_ignore_patterns([p], rel)]
+        if subset.reaches(scoped):
+            _check_patterns_reach(child, scoped, rebase_ignore_patterns(patterns, rel), subset)
+        elif reaching:
+            flags = " ".join(f"-e {shlex.quote(p)}" for p in reaching)
+            raise SubsetError(
+                f"{flags} also applies to the nested history at '{scoped}', which the subset does not reach",
+                hint=f"Add '{scoped}' to the subset, or run without --subset.",
+            )
+
+
+def _check_subset(
+    subset: "Subset", root: Path, history: History, levels: "list[_Level]", patterns: "Sequence[str]" = ()
+) -> None:
+    """
+    SubsetError naming every subset path that matched no file of the run before
+    any byte is read.
+    """
+    matched = [scope_path(level.prefix, r.path) for level in levels for r in level.recorded if not r.is_directory]
+    matched += [scope_path(level.prefix, item.rel) for level in levels for item in level.files]
+    ignore = IgnoreMatcher(_effective_view(history, patterns))
+
+    def known() -> "list[str]":
+        return [r.path for r in collect_recorded(history, ignore) if not r.is_directory]
+
+    subset.check(root, matched, ignored=ignore.match_file, known=known)
 
 
 # -----------------------------------------------------------------------------

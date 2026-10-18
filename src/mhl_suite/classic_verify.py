@@ -26,13 +26,23 @@ from mhl_suite.algorithms import ASC_FORMATS, CLASSIC_TAGS, NULL_TAG, classic_ca
 from mhl_suite.classic_seal import sealable_files
 from mhl_suite.errors import MhlError
 from mhl_suite.sorting import sort_key
-from mhl_suite.verify import VERIFY_ALL, ErrorKind, FileRecord, Status, VerifyEntry, VerifyReport, verify_exit_code
+from mhl_suite.verify import (
+    VERIFY_ALL,
+    ErrorKind,
+    FileRecord,
+    Status,
+    SubsetScope,
+    VerifyEntry,
+    VerifyReport,
+    verify_exit_code,
+)
 from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import BinaryIO
 
+    from mhl_suite.subset import Subset
     from mhl_suite.verify import Digests
 
 
@@ -249,6 +259,8 @@ def verify_classic(
     parsed: "ParsedManifest | None" = None,
     resolved: "Callable[[str, bool], tuple[str, int] | None] | None" = None,
     digests: "Digests | None" = None,
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> VerifyReport:
     """
     Verify each file listed in `mhl_file` against its stored hash and return a
@@ -268,6 +280,11 @@ def verify_classic(
     read the disk; mhl_suite.bucket answers both from a bucket listing, so a
     classic manifest among the objects is verified by the same code.
 
+    `subset` narrows the verify to the records it covers, paths relative to the
+    manifest's folder; a classic verify reads its records only, so a subset path
+    no record covers raises SubsetError before any byte is read. `on_total`, if
+    given, receives the recorded byte volume about to be hashed.
+
     Report codes (see _exit_codes.ExitCode): 0 clean, 10 missing only, 11
     hash-mismatch/error (wins over missing). Well-formed XML that is not an MHL
     manifest raises NotManifestError for the caller to present.
@@ -279,17 +296,28 @@ def verify_classic(
 
     # All file references in the manifest are relative to the directory the
     # manifest lives in - that directory is the engine's traversal jail.
+    base = os.path.dirname(os.path.abspath(mhl_file))
+    records = parsed.records
+    scope = None
+    if subset is not None:
+        known = [r.path for r in records]
+        records = [r for r in records if subset.covers(r.path)]
+        name = f"'{os.path.basename(mhl_file)}'"
+        subset.check(base, [r.path for r in records], recorded_in=name, walks_disk=False, known=lambda: known)
+        scope = SubsetScope(subset.paths, selected=len(records), total=len(known))
+    if on_total is not None:
+        on_total(sum(r.recorded_size for r in records if r.checks and r.recorded_size is not None))
     entries = verify_core.verify_records(
-        os.path.dirname(os.path.abspath(mhl_file)),
-        parsed.records,
+        base,
+        records,
         selection=selection,
         on_progress=on_progress,
         resolved=resolved,
         digests=digests,
     )
 
-    notices = _weak_check_notices(parsed.records, entries)
-    return VerifyReport(entries=entries, code=verify_exit_code(entries), notices=notices)
+    notices = _weak_check_notices(records, entries)
+    return VerifyReport(entries=entries, code=verify_exit_code(entries), notices=notices, subset=scope)
 
 
 def diff_classic(

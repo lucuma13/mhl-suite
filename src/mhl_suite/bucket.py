@@ -19,19 +19,23 @@ How it maps onto the engines - two seams, no second verify:
   3. The hash seam. BucketTree.digests answers each resolved path with the
      object's md5 (the only MHL algorithm GCS computes); an object with no
      md5Hash raises OSError there.
-  4. generate_ascmhl(precomputed=…, complete=True) over the same tree labels
-     each object's md5 against the History (verified / failed; `original` for an
-     object no record covers, or that no record holds an md5 for), writes the
-     new generation and chain into the mirror, and the store pushes them: the
-     manifest must not exist yet, the chain must still be the one read
-     (`--if-generation-match`); a refused chain takes the manifest back and
-     reports that the History changed under the run. An object with no md5Hash
-     aborts a generate.
+  4. generate_ascmhl(precomputed=…) over the same tree labels each object's md5
+     against the History (verified / failed; `original` for an object no record
+     covers, or that no record holds an md5 for), writes the new generation and
+     chain into the mirror, and the store pushes them: the manifest must not
+     exist yet, the chain must still be the one read (`--if-generation-match`);
+     a refused chain takes the manifest back and reports that the History
+     changed under the run. An object with no md5Hash aborts a generate.
   5. seal_classic_records over the same tree writes a classic MHL from the
      objects' md5 - every object but OS junk and the exclude patterns' matches,
      nothing verified first, as `generate classic` does on a directory - and the
-     store puts the one manifest at the prefix (it must not exist yet). The
-     same md5-only and no-md5Hash rules apply.
+     store puts the one manifest at the prefix (it must not exist yet). The same
+     md5-only and no-md5Hash rules apply.
+  6. A subset (`--subset gs://bucket/…`) infers each URL's MHL by walking up its
+     prefixes with discovery's own rule, the manifests met mirrored once, and
+     runs verify or generate per MHL over the listing narrowed to the URLs - the
+     tree doubling as the subset's names, so a URL that matches nothing is
+     refused before any comparison.
 """
 
 import contextlib
@@ -56,18 +60,19 @@ from mhl_suite.classic_verify import (
     UnreadableManifestError,
     verify_classic,
 )
-from mhl_suite.discovery import AscmhlHistory, discover
+from mhl_suite.discovery import AscmhlHistory, DiskLevels, discover, infer_subset_groups, item_root
 from mhl_suite.errors import MhlError
 from mhl_suite.gcloud import BucketEntry, BucketUrl, PreconditionFailed
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import DirNode, relative_posix, seal_context
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
+from mhl_suite.subset import Subset, SubsetError
 from mhl_suite.verify import DiskIndex, VerifyReport
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Generator, Sequence
+    from collections.abc import Callable, Container, Generator, Iterator, Sequence
 
-    from mhl_suite.discovery import VerifiedKind
+    from mhl_suite.discovery import DiscoveredItem, VerifiedKind
     from mhl_suite.gcloud import Store
     from mhl_suite.hashing import Hasher
     from mhl_suite.osutils import OnSkip
@@ -200,6 +205,10 @@ class BucketTree:
                     self._chains[folder] = entry.generation
             elif name.lower().endswith(".mhl"):
                 self.manifests.add(rel)
+        self._dirs: set[str] = set(self._folders)
+        for rel in self._files:
+            while (rel := rel.rpartition("/")[0]) and rel not in self._dirs:
+                self._dirs.add(rel)
 
     @property
     def manifest_count(self) -> int:
@@ -325,6 +334,27 @@ class BucketTree:
         """
         return self._chains.get(folder, 0)
 
+    # -- the names seam (mhl_suite.subset.Names) ----------------------------------
+    # A subset of a bucket is resolved against the listing: GCS names are
+    # case-sensitive, so a name is there byte-exact or - as the resolver reads
+    # records - by an unambiguous NFC identity, never ignoring case.
+
+    where = "in the bucket"
+
+    def exists(self, rel: str) -> bool:
+        return rel in self._dirs or self._index.resolve(rel) is not None
+
+    def is_dir(self, rel: str) -> bool:
+        return rel in self._dirs
+
+    def entries(self, rel: str) -> "list[str] | None":
+        """The names directly under the prefix `rel` ('' the prefix itself); None when it is no prefix."""
+        if rel and rel not in self._dirs:
+            return None
+        head = len(rel) + 1 if rel else 0
+        names = (n for n in (*self._files, *self._dirs) if not rel or n.startswith(rel + "/"))
+        return sorted({n[head:] for n in names if n[head:] and "/" not in n[head:]})
+
 
 def _hashdate(time_created: "str | None") -> "str | None":
     if not time_created:
@@ -393,6 +423,137 @@ def _rebase_error(err: MhlError, root: Path, url: BucketUrl) -> None:
 
 
 # -----------------------------------------------------------------------------
+# A subset of a bucket: the MHLs inferred over the prefixes
+# -----------------------------------------------------------------------------
+# `--subset gs://bucket/…` names objects and prefixes, no MHL: each URL's MHL is
+# found as on a drive (discovery.infer_subset_groups), the levels being the
+# URL's ancestor prefixes. The manifests met on the way up are mirrored once,
+# into one temp directory laid out as the bucket, and the run then works on
+# that mirror as verify_bucket and generate_bucket work on theirs.
+
+
+def _parent(url: BucketUrl) -> BucketUrl:
+    return BucketUrl(url.bucket, url.prefix.rpartition("/")[0])
+
+
+class _BucketLevels:
+    """
+    discovery.SubsetLevels over a bucket. A typed `gs://` URL's levels are its
+    ancestor prefixes, closest first, down to the bucket itself - its own prefix
+    first when the listing shows it as one. The MHLs at a level are what one
+    listing of its direct children shows fetched with every manifest beneath
+    them into the mirror at their place, where discovery's own rule then reads
+    them as it reads a directory. One listing per level looked at, one fetch per
+    level holding manifests, nothing fetched twice: a level under a fetched one
+    is there.
+    """
+
+    def __init__(self, store: "Store", mirror: Path, on_phase: "Callable[[str], None] | None") -> None:
+        self._store = store
+        self._mirror = mirror  # bucket `b` mirrors at mirror/b, its prefixes beneath
+        self._on_phase = on_phase
+        self._children: dict[BucketUrl, list[BucketEntry]] = {}
+        self._fetched: list[BucketUrl] = []
+        self._trees: dict[BucketUrl, BucketTree] = {}
+
+    def path_of(self, url: BucketUrl) -> Path:
+        """The mirror directory of `url`."""
+        return self._mirror.joinpath(url.bucket, *url.prefix.split("/")) if url.prefix else self._mirror / url.bucket
+
+    def url_of(self, path: "str | Path") -> BucketUrl:
+        """The URL the mirror directory `path` stands for."""
+        bucket, _, prefix = relative_posix(os.fspath(path), os.fspath(self._mirror)).partition("/")
+        return BucketUrl(bucket, prefix)
+
+    def locate(self, typed: str) -> str:
+        try:
+            return os.fspath(self.path_of(BucketUrl.parse(typed)))
+        except ValueError as exc:
+            raise SubsetError(str(exc)) from exc
+
+    def levels(self, absolute: str) -> "Iterator[str]":
+        url = self.url_of(absolute)
+        current = url if not url.prefix or self._is_prefix(url) else _parent(url)
+        while True:
+            yield os.fspath(self.path_of(current))
+            if not current.prefix:
+                return
+            current = _parent(current)
+
+    def mhls_at(self, level: str) -> "list[DiscoveredItem]":
+        url = self.url_of(level)
+        if not self._covered(url) and any(self._is_manifest(url, entry) for entry in self._children_of(url)):
+            _phase(self._on_phase, f"reading bucket manifests under {url}…")
+            Path(level).mkdir(parents=True, exist_ok=True)
+            self._store.fetch(url, Path(level))
+            self._fetched.append(url)
+        return DiskLevels().mhls_at(level)
+
+    def tree_for(self, item: "DiscoveredItem", *, require_md5: bool = False) -> "tuple[BucketUrl, BucketTree]":
+        """
+        The data set of one inferred MHL as its URL and the BucketTree over its
+        listing, rooted at its mirror directory; one listing per data set.
+        """
+        root = item_root(item)
+        url = self.url_of(root)
+        if url not in self._trees:
+            _phase(self._on_phase, f"listing {url}…")
+            self._trees[url] = BucketTree(root, url, self._store.list(url), require_md5=require_md5)
+        return url, self._trees[url]
+
+    def _is_prefix(self, url: BucketUrl) -> bool:
+        """Whether the bucket lists `url` as a prefix."""
+        return any(e.is_folder and e.name.rstrip("/") == url.prefix for e in self._children_of(_parent(url)))
+
+    def _children_of(self, url: BucketUrl) -> "list[BucketEntry]":
+        if url not in self._children:
+            _phase(self._on_phase, f"listing {url}…")
+            self._children[url] = self._store.children(url)
+        return self._children[url]
+
+    def _covered(self, url: BucketUrl) -> bool:
+        """Whether a fetch already brought the manifests under `url`."""
+        return any(
+            f.bucket == url.bucket and (not f.prefix or url.prefix == f.prefix or url.prefix.startswith(f.prefix + "/"))
+            for f in self._fetched
+        )
+
+    @staticmethod
+    def _is_manifest(url: BucketUrl, entry: BucketEntry) -> bool:
+        """
+        A direct child of `url` that is a History folder or a `.mhl` object.
+        """
+        rel = url.relative(entry.name)
+        if rel is None:
+            return False
+        if entry.is_folder:
+            return rel.rstrip("/") == ASCMHL_FOLDER
+        return "/" not in rel and rel.lower().endswith(".mhl")
+
+
+@contextlib.contextmanager
+def _subset_mirror(
+    store: "Store", urls: "Sequence[str]", on_phase: "Callable[[str], None] | None", *, histories_only: bool = False
+) -> "Generator[tuple[_BucketLevels, list[tuple[DiscoveredItem, list[str]]]]]":
+    """
+    The MHLs the bucket URLs select, each with the URLs that selected it, their
+    manifests mirrored into one temp directory laid out as the bucket.
+    """
+    with tempfile.TemporaryDirectory(prefix="mhl-bucket-") as tmp:
+        levels = _BucketLevels(store, Path(tmp), on_phase)
+        yield levels, infer_subset_groups(urls, histories_only=histories_only, levels=levels)
+
+
+def _bucket_subset(url: BucketUrl, tree: BucketTree, typed: "list[str]") -> "Subset | None":
+    """
+    The subset the typed URLs make of the data set at `url`, resolved against
+    the listing's names.
+    """
+    scoped = [(url.relative(BucketUrl.parse(value).prefix) or "", value) for value in typed]
+    return Subset.resolve(scoped, tree)
+
+
+# -----------------------------------------------------------------------------
 # verify
 # -----------------------------------------------------------------------------
 
@@ -448,7 +609,35 @@ def verify_bucket(
             yield BucketVerification(label, kind, report)
 
 
-def _verify_classic_object(tree: BucketTree, manifest: Path) -> "tuple[VerifyReport, VerifiedKind]":
+def verify_bucket_subset(
+    store: "Store", urls: "Sequence[str]", *, on_phase: "Callable[[str], None] | None" = None
+) -> "Generator[BucketVerification]":
+    """
+    verify --subset on a bucket: each bucket URL's MHL is inferred by walking
+    up its prefixes: the closest level holding an MHL that
+    records it, every recording MHL there, else the closest History holding it,
+    nested Histories folded into the outermost named - the manifests met on the
+    way mirrored once, and each MHL verified over its URLs from the objects' md5
+    metadata (spec 5.6.4's select subset).
+    """
+    with _subset_mirror(store, urls, on_phase) as (levels, groups):
+        for item, typed in groups:
+            url, tree = levels.tree_for(item)
+            subset = _bucket_subset(url, tree, typed)
+            _phase(on_phase, "comparing…")
+            if isinstance(item, AscmhlHistory):
+                report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests, subset=subset)
+                label, kind = str(url), "asc"
+            else:
+                report, kind = _verify_classic_object(tree, item.path, subset)
+                label = url.object_url(item.path.name)
+            report.notices = [_rebase(notice, item_root(item), url) for notice in report.notices]
+            yield BucketVerification(label, kind, report)
+
+
+def _verify_classic_object(
+    tree: BucketTree, manifest: Path, subset: "Subset | None" = None
+) -> "tuple[VerifyReport, VerifiedKind]":
     """
     One classic manifest of the mirror verified against the objects, or the
     report that says why it could not be: not a manifest / unreadable (1),
@@ -457,7 +646,11 @@ def _verify_classic_object(tree: BucketTree, manifest: Path) -> "tuple[VerifyRep
     """
     try:
         report = verify_classic(
-            os.fspath(manifest), algorithm=[MD5], resolved=tree.resolver(manifest.parent), digests=tree.digests
+            os.fspath(manifest),
+            algorithm=[MD5],
+            resolved=tree.resolver(manifest.parent),
+            digests=tree.digests,
+            subset=subset,
         )
     except AscManifestError:
         return VerifyReport(code=ExitCode.ERROR), "standalone"
@@ -512,28 +705,73 @@ def generate_bucket(
     and whatever the store cannot do; ascmhl_history.HistoryError for a
     broken History, as on a drive.
     """
+    options = _generate_options(options)
+    with _mirror(store, url, on_phase, require_md5=True) as (root, tree):
+        return _generate_in_mirror(store, url, root, tree, options, on_phase, on_line)
+
+
+def generate_bucket_subset(
+    store: "Store",
+    urls: "Sequence[str]",
+    options: "GenerateOptions | None" = None,
+    *,
+    on_phase: "Callable[[str], None] | None" = None,
+    on_line: "OnLine | None" = None,
+) -> "list[BucketGeneration]":
+    """
+    generate --subset on a bucket: each bucket URL's History is the closest one
+    above it, the manifests met on the way mirrored once, and each History gets
+    what generate_bucket does, narrowed to the objects selected (spec 5.6.5):
+    those alone are compared and recorded, and an object with no md5Hash outside
+    them is out of scope. One BucketGeneration per History, in path order.
+    """
+    options = _generate_options(options)
+    outcomes: list[BucketGeneration] = []
+    with _subset_mirror(store, urls, on_phase, histories_only=True) as (levels, groups):
+        for item, typed in groups:
+            url, tree = levels.tree_for(item, require_md5=True)
+            subset = _bucket_subset(url, tree, typed)
+            outcomes.append(_generate_in_mirror(store, url, item_root(item), tree, options, on_phase, on_line, subset))
+    return outcomes
+
+
+def _generate_options(options: "GenerateOptions | None") -> GenerateOptions:
+    """A bucket generate's options vetted: md5 or nothing, no directory hashes."""
     options = options or GenerateOptions()
     if options.directory_hashes:
         raise AscmhlGenerateError("directory hashes are not computed for a bucket")
     if options.algorithms not in ((), (MD5,)):
         raise AscmhlGenerateError("a bucket can only be verified by md5")
-    with _mirror(store, url, on_phase, require_md5=True) as (root, tree):
-        options = replace(
-            options,
-            algorithms=(MD5,),
-            comment=options.comment or f"md5 from the object metadata of {url}",
-            seal_context=_bucket_context(root),
+    return options
+
+
+def _generate_in_mirror(
+    store: "Store",
+    url: BucketUrl,
+    root: Path,
+    tree: BucketTree,
+    options: GenerateOptions,
+    on_phase: "Callable[[str], None] | None",
+    on_line: "OnLine | None",
+    subset: "Subset | None" = None,
+) -> BucketGeneration:
+    """One generate over the mirror at `root` (the data set at `url`), its generations pushed."""
+    options = replace(
+        options,
+        algorithms=(MD5,),
+        comment=options.comment or f"md5 from the object metadata of {url}",
+        seal_context=_bucket_context(root),
+    )
+    _phase(on_phase, "comparing…")
+    try:
+        result = generate_ascmhl(
+            root, options, precomputed=tree.precomputed(), walk=tree.walk, on_line=on_line, subset=subset
         )
-        _phase(on_phase, "comparing…")
-        try:
-            result = generate_ascmhl(
-                root, options, precomputed=tree.precomputed(), complete=True, walk=tree.walk, on_line=on_line
-            )
-        except MhlError as err:
-            _rebase_error(err, root, url)
-            raise
-        result.report.notices = [_rebase(notice, root, url) for notice in result.report.notices]
-        generations = _push(store, url, root, tree, result.manifests_written, on_phase)
+    except MhlError as err:
+        _rebase_error(err, root, url)
+        raise
+    result.report.notices = [_rebase(notice, root, url) for notice in result.report.notices]
+    generations = _push(store, url, root, tree, result.manifests_written, on_phase)
     return BucketGeneration(result, generations)
 
 

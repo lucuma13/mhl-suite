@@ -34,6 +34,13 @@ class TestVerifyBucket:
         assert "[OK] Clips/a.mov  md5: 74b87337454200d4d33f80c4663dc5e5" in out
 
     def test_a_failure_renders_its_findings_and_exit_code(self, mhl, bucket):
+        bucket.put("show/A001/Clips/extra.mov", b"ee")
+        rc, _, err = mhl(["verify", URL])
+        assert rc == 21
+        assert (
+            "⚠️  All MHL manifests have been verified, but unknown files were found. Re-run with -v to list them."
+        ) in err
+        assert "mhl diff" not in err
         bucket.put("show/A001/Clips/a.mov", b"AAAA")
         rc, _, err = mhl(["verify", URL])
         assert rc == 11
@@ -153,6 +160,74 @@ class TestGenerateBucket:
         rc, _, err = mhl(["verify", URL])  # verify reports it per file instead
         assert rc == 11
         assert "[ERROR] cannot verify Clips/a.mov: object carries no md5Hash" in err
+
+
+class TestBucketSubset:
+    """
+    `--subset gs://…` for verify and generate asc: rendered as a prefix run is,
+    closed as a subset's.
+    """
+
+    def test_verify_covers_the_selected_objects_alone(self, mhl, bucket):
+        bucket.delete("show/A001/notes.txt")  # gone elsewhere: not this run's business
+        rc, out, err = mhl(["verify", "--subset", f"{URL}/Clips/a.mov"])
+        assert (rc, err) == (0, "")
+        assert out == (
+            f"✅ ASC MHL verified: {URL} (subset: 1 of 3 files)\n"
+            "✨️ The selected files have been successfully verified.\n"
+        )
+        bucket.put("show/A001/Clips/a.mov", b"AAAA")
+        rc, _, err = mhl(["verify", "--subset", f"{URL}/Clips/a.mov", "--subset", f"{URL}/Clips/b.mov"])
+        assert rc == 11
+        assert f"❌ ASC MHL verification failed: {URL} (subset: 2 of 3 files)" in err
+        assert "❌ Verification failed for some of the selected files." in err
+        rc, _, err = mhl(["verify", "--subset", f"{URL}/Clips/zzz.mov"])
+        assert (rc, err) == (2, f"Error: '{URL}/Clips/zzz.mov' is neither recorded in the history nor in the bucket\n")
+        rc, _, err = mhl(["verify", "--subset", "gs://bkt/show/nowhere/x.mov"])
+        assert (rc, err) == (2, "Error: 'gs://bkt/show/nowhere/x.mov' is recorded in no MHL above it\n")
+
+    def test_generate_records_the_named_upload_alone(self, mhl, bucket):
+        bucket.put("show/A001/Clips/new.mov", b"nn")
+        bucket.put("show/A001/stray.tmp", b"s")
+        rc, out, err = mhl(["generate", "-v", "--subset", f"{URL}/Clips/new.mov"])
+        assert (rc, err) == (0, "")
+        assert "[NOTICE] subset: 1 file recorded from supplied digests, nothing read" in out
+        assert ("[NEW] Clips/new.mov" in out, "stray.tmp" in out) == (True, False)
+        assert re.search(rf"^Created new generation: {URL}/ascmhl/0002_A001_\S+\.mhl$", out, re.MULTILINE)
+        rc, _, err = mhl(["verify", URL])  # the upload is recorded, the stray object is still unknown
+        assert (rc, "[WARNING] 1 unknown file" in err) == (21, True)
+        rc, _, err = mhl(["generate", "--subset", "gs://bkt/show/RAW/x.mov"])
+        assert rc == 2
+        assert err.startswith("Error: 'gs://bkt/show/RAW/x.mov' has no ASC MHL history above it\n")
+
+    SUBSET = ("--subset", f"{URL}/Clips")
+    MIXED = "--subset takes local paths or gs:// URLs, not both"
+
+    @pytest.mark.parametrize(
+        ("argv", "reason"),
+        [
+            (["verify", *SUBSET, "-r"], "there is no directory for -r to search"),
+            (["verify", *SUBSET, "--report"], "--report writes the report into the verified directory"),
+            (["verify", *SUBSET, "--directory-hashes"], "--directory-hashes is not available for a bucket"),
+            (["verify", *SUBSET, "-a", "xxh64"], "a bucket can only be verified by md5"),
+            (["verify", *SUBSET, "--root", "."], "--root pairs a standalone manifest with a local"),
+            (["verify", *SUBSET, "--subset", "."], MIXED),
+            (["generate", *SUBSET, "--directory-hashes"], "--directory-hashes is not available for a bucket"),
+            (["generate", *SUBSET, "-a", "xxh64"], "a bucket can only be verified by md5"),
+            (["generate", "--subset", ".", *SUBSET], MIXED),
+            (["verify", "--subset", "gs://"], "--subset: 'gs://' names no bucket"),
+        ],
+    )
+    def test_what_a_bucket_subset_cannot_honour_is_a_usage_error(self, mhl, argv, reason):
+        rc, _, err = mhl(argv)
+        assert (rc, reason in err) == (2, True)
+
+    def test_a_path_with_a_bucket_subset_is_refused_with_the_form_that_works(self, mhl):
+        rc, _, err = mhl(["verify", URL, "--subset", f"{URL}/Clips"])
+        assert (rc, "--subset takes no PATH" in err) == (2, True)
+        assert f"Use: mhl verify --subset {URL}/Clips" in err
+        rc, _, err = mhl(["generate", URL, "--subset", "Clips"])  # a relative value is read against its PATH
+        assert f"Use: mhl generate --subset {URL}/Clips" in err
 
 
 class TestBucketArguments:

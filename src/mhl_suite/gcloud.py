@@ -3,8 +3,9 @@ Google Cloud Storage through the gcloud CLI: what `mhl verify gs://…` and `mhl
 generate gs://…` read a bucket with, and append through.
 
 mhl-suite carries no HTTP client and no credentials: every call is a `gcloud
-storage` subprocess - `ls --json` for the listing, one `rsync` that brings the
-manifests (`ascmhl/` folders and `.mhl` objects, nothing else) down to a temp
+storage` subprocess - `ls --json` for the listing (`-r` for a run's prefix, one
+level for the subset inference's walk up the prefixes), one `rsync` that brings
+the manifests (`ascmhl/` folders and `.mhl` objects, nothing else) down to a temp
 directory, `cp` with `--if-generation-match` for the generation appended, `rm`
 for its take-back. gcloud is an optional *prerequisite*, resolved only when an
 argument starts with `gs://`; authentication, proxies and Context-Aware Access
@@ -16,7 +17,7 @@ Three layers:
   * BucketEntry / parse_listing - the listing reduced to what the engine needs;
     the JSON shape is pinned by tests/fixtures/gcloud_ls_example.json, a real
     `gcloud storage ls -r --json` capture.
-  * Store / GcloudStore - the four calls, as a Protocol so another transport (a
+  * Store / GcloudStore - the five calls, as a Protocol so another transport (a
     fake in the tests, an external consumer's own) drops in.
 
 Errors surface as MhlError with gcloud's own reason as the text: not installed
@@ -51,6 +52,7 @@ GCLOUD_INSTALL_URL = "https://cloud.google.com/sdk/docs/install"
 MANIFESTS_ONLY_EXCLUDE = r"(?!(.*/)?ascmhl/)(?!.*\.(?i:mhl)$).*"
 
 _MD5_LENGTH = 16
+NO_OBJECTS = "matched no objects"
 
 
 def is_bucket_url(text: str) -> bool:
@@ -234,14 +236,18 @@ class PreconditionFailed(MhlError):
 
 class Store(Protocol):
     """
-    The four calls a bucket run makes. `list` is every entry under the prefix;
-    `fetch` brings the manifests under it - `ascmhl/` folders and `.mhl` objects
-    at their relative places, nothing else - into the directory `into`; `put`
-    writes a local file to an object URL only if the object's generation is
-    `if_generation_match` (0: must not exist), raising PreconditionFailed
-    otherwise; `delete` removes an object. Each raises MhlError for whatever the
-    transport cannot do.
+    The five calls a bucket run makes. `list` is every entry under the prefix;
+    `children` the entries one level down - the prefix's own objects and the
+    prefixes directly below it, or the object `url` itself names - empty when
+    nothing is there; `fetch` brings the manifests under it - `ascmhl/` folders
+    and `.mhl` objects at their relative places, nothing else - into the
+    directory `into`; `put` writes a local file to an object URL only if the
+    object's generation is `if_generation_match` (0: must not exist), raising
+    PreconditionFailed otherwise; `delete` removes an object. Each raises
+    MhlError for whatever the transport cannot do.
     """
+
+    def children(self, url: BucketUrl) -> list[BucketEntry]: ...
 
     def list(self, url: BucketUrl) -> list[BucketEntry]: ...
 
@@ -284,14 +290,26 @@ class GcloudStore:
             check=False,
         )
 
+    @staticmethod
+    def _parsed(stdout: str, url: BucketUrl) -> list[BucketEntry]:
+        try:
+            return parse_listing(stdout)
+        except ValueError as exc:
+            raise MhlError(f"listing could not be read: {exc}", subject=url, code=ExitCode.ERROR) from exc
+
+    def children(self, url: BucketUrl) -> list[BucketEntry]:
+        proc = self._run("ls", "--json", str(url))
+        if proc.returncode:
+            if NO_OBJECTS in _error_reason(proc).lower():
+                return []  # nothing at that name: a step of the walk up, not a failure
+            raise _failure(proc, str(url), "listed")
+        return self._parsed(proc.stdout, url)
+
     def list(self, url: BucketUrl) -> list[BucketEntry]:
         proc = self._run("ls", "-r", "--json", str(url))
         if proc.returncode:
             raise _failure(proc, str(url), "listed")
-        try:
-            return parse_listing(proc.stdout)
-        except ValueError as exc:
-            raise MhlError(f"listing could not be read: {exc}", subject=url, code=ExitCode.ERROR) from exc
+        return self._parsed(proc.stdout, url)
 
     def fetch(self, url: BucketUrl, into: "Path") -> None:
         proc = self._run("rsync", "-r", str(url), os.fspath(into), f"--exclude={MANIFESTS_ONLY_EXCLUDE}")
@@ -337,7 +355,7 @@ def _failure(proc: "subprocess.CompletedProcess[str]", subject: str, verb: str) 
     lowered = reason.lower()
     if "active account" in lowered:
         return MhlError("gcloud is not logged in", hint="Run: gcloud auth login", code=ExitCode.ERROR)
-    if "matched no objects" in lowered or "not found: 404" in lowered:
+    if NO_OBJECTS in lowered or "not found: 404" in lowered:
         return MhlError("not found", subject=subject)
     if "412" in reason or "precondition" in lowered:
         return PreconditionFailed(reason, subject=subject)

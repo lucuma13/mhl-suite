@@ -25,6 +25,8 @@ notably:
     verification, never an "unknown file".
   * Every history's recorded ignore patterns govern its own subtree, and the
     mandatory default set always applies (5.6.1.2).
+  * A verify may cover a select subset: the files it covers, with missing and
+    unknown files judged within it (5.6.4).
 
 Where the spec is silent, behaviour stays interoperable with the reference
 `ascmhl` tool: generation-file discovery, traversal/report order, and the
@@ -56,10 +58,12 @@ from mhl_suite.errors import MhlError
 from mhl_suite.osutils import resolve_on_disk, unreadable_message, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
+from mhl_suite.subset import NO_WHOLE_DIRECTORY_NOTICE
 from mhl_suite.verify import (
     DiskIndex,
     FileRecord,
     Status,
+    SubsetScope,
     VerifyEntry,
     VerifyReport,
     unusable_hash_entry,
@@ -73,6 +77,7 @@ if TYPE_CHECKING:
 
     from mhl_suite.hashing import Hasher
     from mhl_suite.osutils import TreeWalk
+    from mhl_suite.subset import Subset
     from mhl_suite.verify import Digests
 
 ASCMHL_FOLDER = "ascmhl"
@@ -911,14 +916,16 @@ def scan_disk_files(
         yield rel, abs_path, stat_result
 
 
-def _ignored_by(ignore: IgnoreMatcher) -> "Callable[[str, str, bool], bool]":
+def _ignored_by(ignore: IgnoreMatcher, subset: "Subset | None" = None) -> "Callable[[str, str, bool], bool]":
     """
     The walk_tree skip rule of `ignore`: directories are matched with a trailing
-    slash.
+    slash. With `subset`, whatever lies outside it is skipped as well.
     """
 
     def skip(_abs_path: str, rel: str, is_dir: bool) -> bool:
-        return ignore.match_file(rel + "/" if is_dir else rel)
+        if ignore.match_file(rel + "/" if is_dir else rel):
+            return True
+        return subset is not None and subset.prunes(rel, is_dir)
 
     return skip
 
@@ -929,15 +936,21 @@ class _DiskScan(DiskIndex):
     completeness phases so a verify walks (and stats) the tree exactly once.
     Lookups are verify.DiskIndex's (literal bytes, then an unambiguous NFC
     match; a miss falls back to resolve_on_disk). `walk` is the walk seam
-    (osutils.TreeWalk): the filesystem walk, or a bucket's listing.
+    (osutils.TreeWalk): the filesystem walk, or a bucket's listing. With
+    `subset`, the pass enters only the directories leading into it and keeps
+    only what it covers.
     """
 
-    def __init__(self, root: Path, ignore: IgnoreMatcher, walk: "TreeWalk | None" = None) -> None:
+    def __init__(
+        self, root: Path, ignore: IgnoreMatcher, walk: "TreeWalk | None" = None, subset: "Subset | None" = None
+    ) -> None:
         super().__init__()
-        self.tree = (walk or walk_tree)(os.fspath(root), skip=_ignored_by(ignore), on_skip=self.on_skip)
+        self.tree = (walk or walk_tree)(os.fspath(root), skip=_ignored_by(ignore, subset), on_skip=self.on_skip)
         for abs_path, rel, stat_result in self.tree.ordered_files():
             self.add(rel, abs_path, stat_result.st_size)
         self.dirs = {node.rel for node in self.tree.walk() if node.rel}
+        if subset is not None:
+            self.skipped = [(rel, reason) for rel, reason in self.skipped if subset.covers(rel)]
 
 
 def _completeness_entries(
@@ -1025,6 +1038,8 @@ def verify_ascmhl(
     directory_hashes: bool = False,
     walk: "TreeWalk | None" = None,
     digests: "Digests | None" = None,
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> VerifyReport:
     """
     Verify the managed data set rooted at `root_path` (the media directory,
@@ -1046,6 +1061,15 @@ def verify_ascmhl(
     6.5.2) with the pair computed from disk, and reports an empty directory the
     history does not record as unknown (see mhl_suite.ascmhl_dircheck).
 
+    `subset` narrows the run to a select subset (spec 5.6.4): only the recorded
+    files it covers are verified, only its part of the tree is walked, and
+    missing and unknown files are judged within it. A subset path the run would
+    not act on at all raises SubsetError before any byte is read. With
+    `directory_hashes`, only the directories lying wholly inside the subset are
+    compared. The report's `subset` says what it covered. `on_total`, if given,
+    receives the recorded byte volume about to be hashed once those checks have
+    passed.
+
     Report codes follow a fixed precedence (see ascmhl_exit_code).
 
     `history` lets a caller that already loaded the History (mhl_suite.
@@ -1064,6 +1088,10 @@ def verify_ascmhl(
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
+    known: list[str] = []
+    if subset is not None:
+        known = [r.path for r in recorded if not r.is_directory]
+        recorded = [r for r in recorded if subset.covers(r.path)]
 
     # Records the engine can verify: files with at least one usable hash entry.
     # Every usable format is handed over and the shared engine's _select_checks
@@ -1077,7 +1105,14 @@ def verify_ascmhl(
     # One disk scan feeds both phases: the hash phase resolves paths and sizes
     # from it instead of stat-ing each record, and the completeness pass reuses
     # it instead of walking again.
-    disk = _DiskScan(root, ignore, walk)
+    disk = _DiskScan(root, ignore, walk, subset)
+    scope = None
+    if subset is not None:
+        selected = [r.path for r in recorded if not r.is_directory]
+        subset.check(root, [*selected, *disk.files], ignored=ignore.match_file, known=lambda: known)
+        scope = SubsetScope(subset.paths, selected=len(selected), total=len(known))
+    if on_total is not None:
+        on_total(sum(r.size or 0 for r in verifiable))
     entries = verify_core.verify_records(
         root,
         file_records,
@@ -1091,9 +1126,14 @@ def verify_ascmhl(
     verifiable_paths = {r.path for r in verifiable}
     entries.extend(_completeness_entries(root, recorded, verifiable_paths, disk))
 
+    notices: list[str] = []
     if directory_hashes:
         unreadable = {e.path for e in disk.unreadable}
-        dir_entries = verify_directories(history, disk.tree, unreadable, entries, disk, on_progress)
+        dir_entries = verify_directories(history, disk.tree, unreadable, entries, disk, on_progress, subset)
         entries.extend(sorted(dir_entries, key=lambda e: sort_key(e.path, is_dir=True)))
+        if subset is not None and not any(subset.covers(node.rel) for node in disk.tree.walk() if node.rel):
+            notices.append(NO_WHOLE_DIRECTORY_NOTICE)
 
-    return VerifyReport(entries=entries, code=ascmhl_exit_code(entries), skipped=disk.skipped)
+    return VerifyReport(
+        entries=entries, code=ascmhl_exit_code(entries), notices=notices, skipped=disk.skipped, subset=scope
+    )

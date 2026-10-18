@@ -15,11 +15,19 @@ import pytest
 from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
 from mhl_suite.ascmhl_history import load_history
-from mhl_suite.bucket import BucketTree, generate_bucket, seal_bucket, verify_bucket
+from mhl_suite.bucket import (
+    BucketTree,
+    generate_bucket,
+    generate_bucket_subset,
+    seal_bucket,
+    verify_bucket,
+    verify_bucket_subset,
+)
 from mhl_suite.classic_seal import seal_classic
 from mhl_suite.errors import MhlError
 from mhl_suite.gcloud import BucketEntry, BucketUrl
 from mhl_suite.record import iso_timestamp
+from mhl_suite.subset import SubsetError
 from mhl_suite.testing import make_mhl
 from mhl_suite.verify import ErrorKind, Status, failure_label, render_verify_lines
 from tests.fake_gcloud import FakeStore
@@ -47,6 +55,18 @@ def one(store, url, **kwargs):
 
 def by_path(report):
     return {e.path: e for e in report.entries}
+
+
+def scope_label(report):
+    """The `subset: N of M files` a subset report carries; None for a whole-data-set one."""
+    return None if report.subset is None else report.subset.label
+
+
+def history_of(bucket, prefix, tmp_path):
+    """The bucket's History mirrored whole and loaded by the real loader."""
+    mirror = tmp_path / "mirror" / prefix.rpartition("/")[2]
+    bucket.rsync(prefix, mirror, None)
+    return load_history(mirror)
 
 
 @pytest.fixture
@@ -347,12 +367,6 @@ class TestVerifyBucketClassic:
 
 
 class TestGenerateBucket:
-    def _history_of(self, bucket, prefix, tmp_path):
-        """The bucket's History mirrored whole and loaded by the real loader."""
-        mirror = tmp_path / "mirror" / prefix.rpartition("/")[2]
-        bucket.rsync(prefix, mirror, None)
-        return load_history(mirror)
-
     def test_appends_a_generation_recording_the_comparison(self, store, uploaded, tmp_path):
         uploaded.put("show/A001/Clips/new.mov", b"nn", time_created=TIME_CREATED)
         chain_before = uploaded.generation("show/A001/ascmhl/ascmhl_chain.xml")
@@ -362,7 +376,7 @@ class TestGenerateBucket:
         assert re.fullmatch(r"gs://bkt/show/A001/ascmhl/0002_A001_\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", generation)
         assert store.puts == [(generation, 0), ("gs://bkt/show/A001/ascmhl/ascmhl_chain.xml", chain_before)]
 
-        history = self._history_of(uploaded, URL.prefix, tmp_path)
+        history = history_of(uploaded, URL.prefix, tmp_path)
         records = {r.path: r for r in history.generations[1].records}
         assert {p: r.entries[0].action for p, r in records.items()} == {
             "Clips/a.mov": "verified",
@@ -385,7 +399,7 @@ class TestGenerateBucket:
         outcome = generate_bucket(store, URL)
         assert outcome.result.generate_code == 11
         assert by_path(outcome.result.report)["Clips/a.mov"].status == Status.MISMATCH
-        history = self._history_of(uploaded, URL.prefix, tmp_path)
+        history = history_of(uploaded, URL.prefix, tmp_path)
         record = next(r for r in history.generations[1].records if r.path == "Clips/a.mov")
         assert (record.entries[0].action, record.entries[0].digest) == ("failed", hashlib.md5(b"AAAA").hexdigest())
 
@@ -459,7 +473,7 @@ class TestGenerateBucket:
         outcome = generate_bucket(store, URL)
         assert outcome.result.generate_code == 0
         assert {e.status for e in outcome.result.report.entries} == {Status.NEW}
-        history = self._history_of(store.bucket("bkt"), URL.prefix, tmp_path)
+        history = history_of(store.bucket("bkt"), URL.prefix, tmp_path)
         assert {(e.fmt, e.action) for r in history.generations[1].records for e in r.entries} == {("md5", "original")}
         _, report = one(store, URL)
         assert report.code == 0
@@ -469,6 +483,160 @@ class TestGenerateBucket:
             generate_bucket(store, URL, GenerateOptions(algorithms=("xxh64",)))
         with pytest.raises(MhlError, match="directory hashes"):
             generate_bucket(store, URL, GenerateOptions(directory_hashes=True))
+
+
+class CountingStore(FakeStore):
+    """
+    The fake store with every bucket call it served, for pinning how many a run
+    costs.
+    """
+
+    def __init__(self, buckets):
+        super().__init__(buckets)
+        self.calls: list[tuple[str, str]] = []
+
+    def children(self, url):
+        self.calls.append(("children", str(url)))
+        return super().children(url)
+
+    def list(self, url):
+        self.calls.append(("list", str(url)))
+        return super().list(url)
+
+    def fetch(self, url, into):
+        self.calls.append(("fetch", str(url)))
+        super().fetch(url, into)
+
+
+def nested_show(store, tmp_path):
+    """
+    `show/P` holding a History with a nested one at `Card`, and a classic card
+    at `show/C`, in the fake bucket.
+    """
+    root = tmp_path / "local" / "P"
+    make_tree(root, {"top.txt": b"t", "Card/Clips/a.mov": b"aaaa"})
+    assert generate_ascmhl(root / "Card", GenerateOptions(algorithms=("md5",))).generate_code == 0
+    assert generate_ascmhl(root, GenerateOptions(algorithms=("md5",))).generate_code == 0
+    bucket = store.bucket("bkt")
+    upload_tree(bucket, root, "show/P")
+    upload_tree(bucket, classic_card(tmp_path, {"x.txt": b"x"}, name="C"), "show/C")
+    return bucket
+
+
+class TestVerifyBucketSubset:
+    """
+    `verify --subset gs://…`: each URL's MHL inferred over the prefixes, each
+    MHL verified over its URLs from metadata alone (spec 5.6.4).
+    """
+
+    def test_verifies_the_selected_objects_alone(self, store, uploaded):
+        uploaded.delete("show/A001/notes.txt")  # gone elsewhere: not this run's business
+        uploaded.put("show/A001/Clips/new.mov", b"nn")
+        (v,) = list(verify_bucket_subset(store, ["gs://bkt/show/A001/Clips/a.mov"]))
+        assert (v.label, v.kind, v.report.code) == ("gs://bkt/show/A001", "asc", 0)
+        assert ([e.path for e in v.report.entries], scope_label(v.report)) == (["Clips/a.mov"], "subset: 1 of 3 files")
+        (v,) = list(verify_bucket_subset(store, ["gs://bkt/show/A001/Clips"]))  # a prefix: everything beneath it
+        assert (v.report.code, {e.path: e.status for e in v.report.entries}) == (
+            21,
+            {"Clips/a.mov": Status.OK, "Clips/b.mov": Status.OK, "Clips/new.mov": Status.NEW},
+        )
+        (v,) = list(verify_bucket_subset(store, ["gs://bkt/show/A001"]))  # the data set itself: no subset at all
+        assert (v.report.subset, v.report.code, len(v.report.entries)) == (None, 10, 4)
+
+    def test_the_mhls_are_inferred_over_the_prefixes(self, store, tmp_path):
+        """
+        As on a drive: the closest level recording a URL - a nested History for
+        its own object, folded into its parent when the parent is named too; a
+        classic manifest at its level - one listing per level looked at, the
+        manifests under a level fetched once.
+        """
+        counting = CountingStore(store.buckets)
+        nested_show(counting, tmp_path)
+        urls = ["gs://bkt/show/P/Card/Clips/a.mov", "gs://bkt/show/P/top.txt", "gs://bkt/show/C/x.txt"]
+        results = list(verify_bucket_subset(counting, urls))
+        assert [(v.label[: len("gs://bkt/show/X")], v.kind, v.report.code, scope_label(v.report)) for v in results] == [
+            ("gs://bkt/show/C", "classic", 0, "subset: 1 of 1 file"),  # path order, as discovery yields items
+            ("gs://bkt/show/P", "asc", 0, "subset: 2 of 2 files"),
+        ]
+        assert results[0].label.endswith(".mhl")
+        assert counting.calls == [
+            ("children", "gs://bkt/show/P/Card/Clips"),
+            ("children", "gs://bkt/show/P/Card"),
+            ("fetch", "gs://bkt/show/P/Card"),
+            ("children", "gs://bkt/show/P"),
+            ("fetch", "gs://bkt/show/P"),
+            ("children", "gs://bkt/show/C"),
+            ("fetch", "gs://bkt/show/C"),
+            ("list", "gs://bkt/show/C"),
+            ("list", "gs://bkt/show/P"),
+        ]
+
+    def test_a_url_matching_nothing_is_refused_before_any_comparison(self, store, uploaded):
+        gone, nowhere, slipped = (
+            f"gs://bkt/show/{p}" for p in ("A001/Clips/zzz.mov", "nowhere/x.mov", "A001/clips/a.mov")
+        )
+        with pytest.raises(SubsetError) as info:
+            list(verify_bucket_subset(store, [gone]))
+        assert str(info.value) == f"'{gone}' is neither recorded in the history nor in the bucket"
+        with pytest.raises(SubsetError, match=re.escape(f"'{nowhere}' is recorded in no MHL above it")):
+            list(verify_bucket_subset(store, [nowhere]))
+        with pytest.raises(SubsetError) as info:  # GCS names are case-sensitive: a slip is pointed at, not resolved
+            list(verify_bucket_subset(store, [slipped]))
+        assert str(info.value).endswith("\n  The history records 'Clips/a.mov' - did you mean that?")
+        with pytest.raises(SubsetError, match="is not a gs:// URL"):
+            list(verify_bucket_subset(store, ["show/A001/Clips/a.mov"]))
+
+
+class TestGenerateBucketSubset:
+    """
+    `generate --subset gs://…`: the comparison recorded for the selected objects
+    alone (spec 5.6.5).
+    """
+
+    def test_records_the_selected_objects_alone(self, store, uploaded, tmp_path):
+        uploaded.put("show/A001/Clips/new.mov", b"nn", time_created=TIME_CREATED)
+        uploaded.put("show/A001/stray.tmp", b"s")  # someone else's: not vouched for
+        uploaded.put("show/A001/Clips/comp.mov", b"cc", composite=True)  # no md5Hash, outside the subset: no abort
+        (outcome,) = generate_bucket_subset(store, ["gs://bkt/show/A001/Clips/new.mov"])
+        assert outcome.result.generate_code == 0
+        notice = "[NOTICE] subset: 1 file recorded from supplied digests, nothing read"
+        assert outcome.result.report.notices[0] == notice
+        (generation,) = outcome.generations
+        assert generation.startswith("gs://bkt/show/A001/ascmhl/0002_A001_")
+        history = history_of(uploaded, URL.prefix, tmp_path)
+        records = {r.path: r for r in history.generations[1].records}
+        assert {p: r.entries[0].action for p, r in records.items()} == {"Clips/new.mov": "original"}
+        assert records["Clips/new.mov"].entries[0].hashdate == iso_timestamp(datetime.fromisoformat(TIME_CREATED))
+        _, report = one(store, URL)  # the named upload is recorded; the rest is still unknown
+        assert (report.code, {e.path for e in report.entries if e.status == Status.NEW}) == (
+            21,
+            {"stray.tmp", "Clips/comp.mov"},
+        )
+
+    def test_an_object_without_md5hash_inside_the_subset_aborts_before_any_write(self, store, uploaded):
+        uploaded.put("show/A001/Clips/a.mov", b"aaaa", composite=True)
+        with pytest.raises(MhlError) as info:
+            generate_bucket_subset(store, ["gs://bkt/show/A001/Clips"])
+        assert str(info.value).startswith("'gs://bkt/show/A001/Clips/a.mov' carries no md5Hash")
+        assert store.puts == []
+
+    def test_a_nested_history_named_with_its_parent_is_appended_through_it(self, store, tmp_path):
+        bucket = nested_show(store, tmp_path)
+        bucket.put("show/P/Card/Clips/new.mov", b"nn")
+        (outcome,) = generate_bucket_subset(store, ["gs://bkt/show/P/Card/Clips/new.mov", "gs://bkt/show/P/top.txt"])
+        child, parent = outcome.generations  # the nested History first, the parent's reference-only generation after
+        assert child.startswith("gs://bkt/show/P/Card/ascmhl/0003_Card_")
+        assert parent.startswith("gs://bkt/show/P/ascmhl/0002_P_")
+        parent_text = bucket.read(parent[len("gs://bkt/") :]).decode()
+        assert f"<path>Card/ascmhl/{child.rpartition('/')[2]}</path>" in parent_text
+        _, report = one(store, BucketUrl("bkt", "show/P"))
+        assert (report.code, len(report.entries)) == (0, 3)
+
+    def test_a_url_with_no_history_above_it_is_refused(self, store):
+        store.bucket("bkt").put("show/RAW/x.mov", b"x")
+        with pytest.raises(SubsetError, match=re.escape("'gs://bkt/show/RAW/x.mov' has no ASC MHL history above it")):
+            generate_bucket_subset(store, ["gs://bkt/show/RAW/x.mov"])
+        assert store.puts == []
 
 
 class TestSealBucket:

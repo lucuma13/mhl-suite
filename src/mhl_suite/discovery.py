@@ -32,23 +32,26 @@ _exit_codes.ExitCode values.
 """
 
 import os
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from lxml import etree
 
 from mhl_suite import ascmhl_history, classic_verify, xmlutil, xsd_check
 from mhl_suite._exit_codes import WARNINGS, ExitCode
-from mhl_suite.ascmhl_history import verify_ascmhl
+from mhl_suite.ascmhl_history import IgnoreMatcher, collect_recorded, verify_ascmhl
 from mhl_suite.ascmhl_ops import COLLECTION_FILENAME, diff_ascmhl
 from mhl_suite.classic_verify import diff_classic, verify_classic
 from mhl_suite.ignorelist import is_os_junk
+from mhl_suite.osutils import relative_posix
 from mhl_suite.report import ManifestResult
-from mhl_suite.verify import RenderedLine, VerifyReport, render_verify_tagged
+from mhl_suite.subset import Subset, SubsetError
+from mhl_suite.verify import RenderedLine, VerifyReport, render_diff_tagged, render_verify_tagged
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import BinaryIO
 
     from mhl_suite.ascmhl_history import History
@@ -393,6 +396,246 @@ def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
 
 
 # -----------------------------------------------------------------------------
+# Inferring the MHLs of a subset
+# -----------------------------------------------------------------------------
+# `--subset` names ordinary paths and no MHL. Each path's MHL is found by
+# walking up from it: for verify, the closest level holding an MHL that records
+# the path
+# - a History through its assembled records, nested Histories folded, a classic
+# manifest through its own - with every recording MHL at that level taken; for
+# generate and flatten, the closest History whose folder holds the path. A
+# standalone manifest (a packing list) has no fixed relation to its folder and
+# is never inferred: it is named, with --root.
+#
+# Where the levels are is the SubsetLevels seam: the disk, or - for a bucket run
+# (mhl_suite.bucket) - a bucket's prefixes, their manifests mirrored into
+# directories the inference reads as it reads a drive.
+
+
+class SubsetLevels(Protocol):
+    """
+    Where a subset path's MHLs are looked for. `locate` is the absolute path
+    the walk up starts from for a typed value; `levels` the directories an MHL
+    recording that path may sit in, closest first; `mhls_at` the History rooted
+    at a level and the classic manifests directly in it.
+    """
+
+    def locate(self, typed: str) -> str: ...
+
+    def levels(self, absolute: str) -> "Iterator[str]": ...
+
+    def mhls_at(self, level: str) -> "list[DiscoveredItem]": ...
+
+
+class DiskLevels:
+    """The disk: ordinary paths, their directories up to the filesystem root."""
+
+    def locate(self, typed: str) -> str:
+        return os.path.abspath(typed)
+
+    def levels(self, absolute: str) -> "Iterator[str]":
+        """
+        The directories an MHL recording `absolute` may sit in, closest first.
+        """
+        current = absolute if os.path.isdir(absolute) and not os.path.islink(absolute) else os.path.dirname(absolute)
+        while True:
+            yield current
+            parent = os.path.dirname(current)
+            if parent == current:
+                return
+            current = parent
+
+    def mhls_at(self, level: str) -> "list[DiscoveredItem]":
+        """
+        The History rooted at `level` and the classic manifests directly in it.
+        """
+        items: list[DiscoveredItem] = []
+        folder = Path(level) / ascmhl_history.ASCMHL_FOLDER
+        if folder.is_dir():
+            items.append(_history_item(folder))
+        items.extend(ClassicManifest(path=Path(level) / name) for name in classic_mhls_in(level))
+        return items
+
+
+@dataclass
+class SubsetTarget:
+    """One MHL a subset run covers, and the subset of its data set."""
+
+    item: DiscoveredItem
+    subset: "Subset | None"
+
+
+def infer_subset_targets(paths: "Sequence[str]", *, histories_only: bool = False) -> list[SubsetTarget]:
+    """
+    The MHLs the ordinary paths `paths` (absolute, or relative to the current
+    directory) select, each with the subset of its data set, in path order. With
+    `histories_only` (generate, flatten) each path's MHL is the closest History
+    whose folder holds it; otherwise (verify) the closest level above it holding
+    an MHL that records it, every recording MHL there taken, and - when none
+    records it - the closest History whose folder holds it, which reports it as
+    unknown or refuses it. Paths of one MHL form one target; Histories nested in
+    another target's History merge into it, so one run covers them from the
+    outermost. SubsetError (2) for a path with no MHL above it.
+    """
+    groups = infer_subset_groups(paths, histories_only=histories_only)
+    return [SubsetTarget(item, Subset.parse(typed_paths, item_root(item))) for item, typed_paths in groups]
+
+
+def infer_subset_groups(
+    paths: "Sequence[str]", *, histories_only: bool = False, levels: "SubsetLevels | None" = None
+) -> "list[tuple[DiscoveredItem, list[str]]]":
+    """
+    infer_subset_targets' grouping before the subsets are parsed: each MHL with
+    the typed values that selected it, in path order - over `levels`, the disk
+    when None.
+    """
+    levels = levels or DiskLevels()
+    inference = _SubsetInference(levels)
+    groups: dict[tuple[str, Path], tuple[DiscoveredItem, list[str]]] = {}
+    for typed in paths:
+        if not typed:
+            raise SubsetError("a subset path cannot be empty")
+        absolute = levels.locate(typed)
+        items = inference.histories_holding(absolute, typed) if histories_only else inference.recording(absolute, typed)
+        for item in items:
+            key = ("asc", item.root) if isinstance(item, AscmhlHistory) else ("classic", item.path)
+            groups.setdefault(key, (item, []))[1].append(typed)
+    return _merge_nested(sorted(groups.values(), key=lambda pair: item_root(pair[0]).parts))
+
+
+def _merge_nested(groups: "list[tuple[DiscoveredItem, list[str]]]") -> "list[tuple[DiscoveredItem, list[str]]]":
+    """
+    `groups` with every History nested in an earlier group's History folded into
+    it - that History assembles the nested one's records (spec 5.3.2/5.3.3) and
+    a generate refreshes the parent's reference - unless the outer one ignores
+    the nested root, which leaves it out.
+    """
+    kept: list[tuple[DiscoveredItem, list[str]]] = []
+    for item, typed_paths in groups:
+        outer = None
+        if isinstance(item, AscmhlHistory):
+            outer = next(
+                (
+                    pair
+                    for pair in kept
+                    if isinstance(pair[0], AscmhlHistory)
+                    and pair[0].root in item.root.parents
+                    and _folds(pair[0], item.root)
+                ),
+                None,
+            )
+        if outer is None:
+            kept.append((item, typed_paths))
+        else:
+            outer[1].extend(typed_paths)
+    return kept
+
+
+def _folds(outer: AscmhlHistory, nested_root: Path) -> bool:
+    """
+    Whether `outer`'s History assembles the records of the History rooted at
+    `nested_root`.
+    """
+    history = outer.try_history()
+    if history is None:
+        return False  # unreadable: it reports itself, the nested one runs on its own
+    rel = relative_posix(os.fspath(nested_root), os.fspath(outer.root))
+    matcher = IgnoreMatcher(history)
+    return not any(matcher.match_file(d + "/") for d in (rel, *_ancestor_dirs(rel)) if d)
+
+
+def _ancestor_dirs(rel: str) -> "Iterator[str]":
+    while rel:
+        rel = rel.rpartition("/")[0]
+        yield rel
+
+
+class _SubsetInference:
+    """One inference pass over `levels`."""
+
+    def __init__(self, levels: SubsetLevels) -> None:
+        self._levels = levels
+        self._items: dict[str, list[DiscoveredItem]] = {}
+        self._recorded: dict[int, tuple[set[str], set[str]] | None] = {}
+
+    def recording(self, absolute: str, typed: str) -> list[DiscoveredItem]:
+        """
+        verify's rule: the closest level's recording MHLs, else the closest
+        History holding the path.
+        """
+        for level in self._levels.levels(absolute):
+            found = [item for item in self._mhls_at(level) if self._records(item, absolute)]
+            if found:
+                return found
+        holding = self._closest_history(absolute)
+        if holding is None:
+            raise SubsetError("is recorded in no MHL above it", subject=typed)
+        return [holding]
+
+    def histories_holding(self, absolute: str, typed: str) -> list[DiscoveredItem]:
+        """
+        generate's and flatten's rule: the closest History whose folder holds
+        the path.
+        """
+        holding = self._closest_history(absolute)
+        if holding is None:
+            raise SubsetError(
+                "has no ASC MHL history above it",
+                subject=typed,
+                hint="A first generation records every file (spec 5.6.2): mhl generate <directory>",
+            )
+        return [holding]
+
+    def _closest_history(self, absolute: str) -> "AscmhlHistory | None":
+        for level in self._levels.levels(absolute):
+            history = next((i for i in self._mhls_at(level) if isinstance(i, AscmhlHistory)), None)
+            if history is not None:
+                return history
+        return None
+
+    def _mhls_at(self, level: str) -> list[DiscoveredItem]:
+        items = self._items.get(level)
+        if items is None:
+            items = self._items[level] = self._levels.mhls_at(level)
+        return items
+
+    def _records(self, item: DiscoveredItem, absolute: str) -> bool:
+        """
+        Whether `item` records `absolute` - the path, or something beneath it -
+        byte-exact or by NFC identity. A History that cannot be loaded counts:
+        its folder marks its scope, and verify reports what is wrong with it.
+        """
+        recorded = self._recorded_identities(item)
+        if recorded is None:
+            return True
+        rel = relative_posix(absolute, os.fspath(item_root(item)))
+        key = unicodedata.normalize("NFC", "" if rel == "." else rel)
+        paths, leads = recorded
+        return key in paths or key in leads
+
+    def _recorded_identities(self, item: DiscoveredItem) -> "tuple[set[str], set[str]] | None":
+        """
+        The NFC identities of `item`'s recorded paths and of the directories
+        above them; None when it cannot be read.
+        """
+        if id(item) not in self._recorded:
+            if isinstance(item, ClassicManifest):
+                parsed = item.try_parsed()
+                recorded = None if parsed is None else [r.path for r in parsed.records]
+            else:
+                history = item.try_history()
+                recorded = (
+                    None if history is None else [r.path for r in collect_recorded(history, IgnoreMatcher(history))]
+                )
+            identities = None
+            if recorded is not None:
+                paths = {unicodedata.normalize("NFC", p) for p in recorded}
+                identities = (paths, {a for p in paths for a in _ancestor_dirs(p)})
+            self._recorded[id(item)] = identities
+        return self._recorded[id(item)]
+
+
+# -----------------------------------------------------------------------------
 # Per-manifest status rendering data
 # -----------------------------------------------------------------------------
 # A verify produces one or more StatusLine values describing what to print:
@@ -471,7 +714,7 @@ _CLASSICMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("📝 MHL schema valid: {target}", "success"),
     ExitCode.ERROR: ("🚨 MHL schema check error: {target}", "warning"),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
-    ExitCode.SCHEMA_NONCOMPLIANT: ("⚠️ Schema non-compliant: {target}", "error"),
+    ExitCode.SCHEMA_NONCOMPLIANT: ("⚠️  Schema non-compliant: {target}", "error"),
 }
 
 _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
@@ -480,9 +723,9 @@ _ASCMHL_VERIFY_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 ASC MHL verification error: {target}", "warning"),
     ExitCode.MISSING: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.HASH_MISMATCH: ("❌ ASC MHL verification failed: {target}", "error"),
-    ExitCode.DIRECTORY_HASH_MISMATCH: ("⚠️ ASC MHL verified, with directory hash mismatches: {target}", "warning"),
+    ExitCode.DIRECTORY_HASH_MISMATCH: ("⚠️  ASC MHL verified, with directory hash mismatches: {target}", "warning"),
     ExitCode.SINGLE_FILE_NOT_FOUND: ("❌ ASC MHL verification failed: {target}", "error"),
-    ExitCode.NEW_FILES: ("⚠️ ASC MHL verified, with unknown files: {target}", "warning"),
+    ExitCode.NEW_FILES: ("⚠️  ASC MHL verified, with unknown files: {target}", "warning"),
     ExitCode.NO_HISTORY: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.MODIFIED_MANIFEST: ("❌ ASC MHL verification failed: {target}", "error"),
     ExitCode.NO_CHAIN: ("❌ ASC MHL verification failed: {target}", "error"),
@@ -495,7 +738,7 @@ _ASCMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("📝 ASC MHL schema valid: {target}", "success"),
     ExitCode.ERROR: ("🚨 ASC MHL schema check error: {target}", "warning"),
     ExitCode.SCHEMA_NONCOMPLIANT: (
-        "⚠️ ASC MHL schema non-compliant: {target} does not match the ASC MHL schema.",
+        "⚠️  ASC MHL schema non-compliant: {target} does not match the ASC MHL schema.",
         "error",
     ),
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
@@ -508,7 +751,7 @@ _DIFF_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.ERROR: ("🚨 Cannot diff: {target}", "warning"),
     ExitCode.MISSING: ("❌ Differences found: {target}", "error"),
     ExitCode.SIZE_MISMATCH: ("❌ Differences found: {target}", "error"),
-    ExitCode.NEW_FILES: ("⚠️ No differences, with unknown files: {target}", "warning"),
+    ExitCode.NEW_FILES: ("⚠️  No differences, with unknown files: {target}", "warning"),
     ExitCode.NO_HISTORY: ("❌ Diff failed: {target}", "error"),
     ExitCode.MODIFIED_MANIFEST: ("❌ Diff failed: {target}", "error"),
     ExitCode.NO_CHAIN: ("❌ Diff failed: {target}", "error"),
@@ -546,7 +789,19 @@ def _manifest_result(item: DiscoveredItem, report: VerifyReport, table: "dict[in
         manifest_status=mstatus,
         manifest_error=merror,
         file_results=report.entries,
+        subset=report.subset,
     )
+
+
+def _target(label: str, report: VerifyReport) -> str:
+    """
+    What a status line names: the item, and for a subset run how many of its
+    recorded files the subset covered.
+    """
+    scope = report.subset
+    if scope is None:
+        return label
+    return f"{label} ({scope.label})"
 
 
 def verify_item(
@@ -556,32 +811,48 @@ def verify_item(
     emit: "Callable[[StatusLine], None] | None" = None,
     on_bytes: "Callable[[int], None] | None" = None,
     directory_hashes: bool = False,
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
     """
     Verify one discovered item with the right dialect engine. Read-only: nothing
     is ever written.
 
     An ASC MHL History is verified as a flatten → Manifest Verify (spec
-    5.6.7/5.6.4): the consolidated records are checked in memory, and the
-    append duty of a History Verify does not arise. Recording a verification
-    as a new generation is `generate`'s job. `selection` picks the recorded
-    format(s) to check (None: the single fastest; VERIFY_ALL; or a list of
-    names - a file recording none of them fails, never skipped). `emit`, if
-    given, receives a StatusLine per manifest for the CLI to render; `on_bytes`
-    advances a progress bar as each file is hashed (per chunk, possibly from
-    worker threads). `directory_hashes` also compares an ASC MHL item's
-    recorded directory hashes (classic MHLs record none). Validating against
-    the XSDs is schema_check_file's job, file by file.
+    5.6.7/5.6.4): the consolidated records are checked in memory, and the append
+    duty of a History Verify does not arise. Recording a verification as a new
+    generation is `generate`'s job. `selection` picks the recorded format(s) to
+    check (None: the single fastest; VERIFY_ALL; or a list of names - a file
+    recording none of them fails, never skipped). `emit`, if given, receives a
+    StatusLine per manifest for the CLI to render; `on_bytes` advances a
+    progress bar as each file is hashed (per chunk, possibly from worker
+    threads). `directory_hashes` also compares an ASC MHL item's recorded
+    directory hashes (classic MHLs record none). Validating against the XSDs is
+    schema_check_file's job, file by file.
+
+    `subset` narrows the verify to a select subset of the item's data set (spec
+    5.6.4), paths relative to the item's root; a subset path that matches
+    nothing raises SubsetError before any byte is read. `on_total`, if given,
+    receives the byte volume about to be hashed, once the engine's checks have
+    passed.
 
     Returns (exit_code, ManifestResult | None). ManifestResult is None when a
     classic item cannot be verified as a manifest at all (unreadable, not one,
     malformed XML, a standalone ASC MHL manifest met in a walk).
     """
     if isinstance(item, AscmhlHistory):
-        return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes, directory_hashes)
+        return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes, directory_hashes, subset, on_total)
     if isinstance(item, StandaloneManifest):
-        return _verify_standalone_item(item, verbose, selection, emit, on_bytes, directory_hashes)
-    return _verify_classic_item(item, verbose, selection, emit, on_bytes)
+        return _verify_standalone_item(item, verbose, selection, emit, on_bytes, directory_hashes, subset, on_total)
+    return _verify_classic_item(item, verbose, selection, emit, on_bytes, subset, on_total)
+
+
+def item_root(item: DiscoveredItem) -> Path:
+    """
+    The media directory an item's records are relative to: what a subset of it
+    is relative to.
+    """
+    return item.path.parent if isinstance(item, ClassicManifest) else item.root
 
 
 def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -> int:
@@ -609,6 +880,8 @@ def _verify_classic_item(
     selection: "str | list[str] | None",
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
     """Classic manifest: verify via the shared engine."""
     try:
@@ -617,6 +890,8 @@ def _verify_classic_item(
             algorithm=selection,
             on_progress=on_bytes,
             parsed=item.try_parsed(),
+            subset=subset,
+            on_total=on_total,
         )
     except classic_verify.AscManifestError:
         _emit(emit, _STANDALONE_ASC_RESULTS, ExitCode.ERROR, item.label, _findings([_STANDALONE_ASC_HINT]))
@@ -630,7 +905,7 @@ def _verify_classic_item(
     except classic_verify.MalformedManifestError as exc:
         _emit(emit, _CLASSICMHL_RESULTS, ExitCode.MALFORMED_XML, item.label, _findings([exc.reason]))
         return ExitCode.MALFORMED_XML, None
-    _emit(emit, _CLASSICMHL_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+    _emit(emit, _CLASSICMHL_RESULTS, report.code, _target(item.label, report), render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _CLASSICMHL_RESULTS)
 
 
@@ -641,6 +916,8 @@ def _verify_standalone_item(
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
     directory_hashes: bool = False,
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
     """
     Standalone ASC MHL manifest: a Manifest Verify (spec 5.6.4) of the data
@@ -655,8 +932,10 @@ def _verify_standalone_item(
         history=item.try_history(),
         manifest=item.path,
         directory_hashes=directory_hashes,
+        subset=subset,
+        on_total=on_total,
     )
-    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, _target(item.label, report), render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
@@ -667,6 +946,8 @@ def _verify_ascmhl_item(
     emit: "Callable[[StatusLine], None] | None",
     on_bytes: "Callable[[int], None] | None",
     directory_hashes: bool = False,
+    subset: "Subset | None" = None,
+    on_total: "Callable[[int], None] | None" = None,
 ) -> "tuple[int, ManifestResult | None]":
     """ASC MHL History: a flatten → Manifest Verify via the shared engine."""
     report = verify_ascmhl(
@@ -675,8 +956,10 @@ def _verify_ascmhl_item(
         on_progress=on_bytes,
         history=item.try_history(),
         directory_hashes=directory_hashes,
+        subset=subset,
+        on_total=on_total,
     )
-    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+    _emit(emit, _ASCMHL_VERIFY_RESULTS, report.code, _target(item.label, report), render_verify_tagged(report, verbose))
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
@@ -696,7 +979,7 @@ def verify_status_line(report: VerifyReport, label: str, verbose: bool, kind: Ve
     The StatusLine of a verify whose report was produced away from discovery,
     rendered exactly as a discovered item of `kind` is.
     """
-    return StatusLine(_KIND_TABLES[kind], report.code, label, render_verify_tagged(report, verbose))
+    return StatusLine(_KIND_TABLES[kind], report.code, _target(label, report), render_verify_tagged(report, verbose))
 
 
 # -----------------------------------------------------------------------------
@@ -721,7 +1004,7 @@ def diff_item(
     if isinstance(item, AscmhlHistory | StandaloneManifest):
         manifest = item.path if isinstance(item, StandaloneManifest) else None
         report = diff_ascmhl(item.root, history=item.try_history(), manifest=manifest)
-        _emit(emit, _DIFF_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+        _emit(emit, _DIFF_RESULTS, report.code, item.label, render_diff_tagged(report, verbose))
         return report.code
     try:
         report = diff_classic(str(item.path), parsed=item.try_parsed(), exclude_patterns=exclude_patterns)
@@ -737,5 +1020,5 @@ def diff_item(
     except classic_verify.MalformedManifestError as exc:
         _emit(emit, _CLASSIC_DIFF_RESULTS, ExitCode.MALFORMED_XML, item.label, _findings([exc.reason]))
         return ExitCode.MALFORMED_XML
-    _emit(emit, _CLASSIC_DIFF_RESULTS, report.code, item.label, render_verify_tagged(report, verbose))
+    _emit(emit, _CLASSIC_DIFF_RESULTS, report.code, item.label, render_diff_tagged(report, verbose))
     return report.code

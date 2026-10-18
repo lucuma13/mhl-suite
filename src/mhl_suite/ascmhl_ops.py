@@ -70,6 +70,7 @@ from mhl_suite.verify import (
     FileRecord,
     HashComparison,
     Status,
+    SubsetScope,
     VerifyEntry,
     VerifyReport,
     diff_exit_code,
@@ -80,6 +81,8 @@ from mhl_suite.verify import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from mhl_suite.subset import Subset
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
 
@@ -433,24 +436,49 @@ def _packinglist_path(destination: Path, op_start: datetime) -> Path:
     return path
 
 
-def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple[Path, Path]":
+@dataclass(frozen=True)
+class FlattenResult:
+    """
+    What a flatten wrote: the packing list, the collection it was recorded in,
+    and the subset it covered (None for the whole History).
+    """
+
+    packinglist: Path
+    collection: Path
+    subset: "SubsetScope | None" = None
+
+
+def flatten_ascmhl(
+    root_path: "str | Path", destination: "str | Path", *, subset: "Subset | None" = None
+) -> FlattenResult:
     """
     Consolidate the history rooted at `root_path` (nested histories included)
     into one standalone packing-list manifest in `destination`, and record it in
-    `destination`'s ascmhl_collection.xml (spec 5.6.7 + 5.5). Returns (packing
-    list path, collection path).
+    `destination`'s ascmhl_collection.xml (spec 5.6.7 + 5.5).
 
     Per file: the earliest entry per hash format, actions preserved, `failed`
     entries skipped; size, dates and previousPath each from the most recent
     record that vouched and carries it. Directory hashes are not consolidated.
     The source history is not modified. process=flatten marks the output.
+
+    `subset` narrows the packing list to the recorded files it covers, matched
+    against the records alone. A subset path matching no record raises
+    SubsetError before anything is written.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     history = load_history(root)  # chain gate; HistoryError propagates
     # Every recorded file's fold, media-directory-relative (previousPath too);
     # directories are not consolidated, nor files with nothing usable left.
-    recorded = collect_recorded(history, IgnoreMatcher(history))
-    records = [r.record() for r in recorded if not r.is_directory and r.entries]
+    ignore = IgnoreMatcher(history)
+    files = [r for r in collect_recorded(history, ignore) if not r.is_directory]
+    scope = None
+    if subset is not None:
+        recorded_paths = [r.path for r in files]
+        subset.check(root, recorded_paths, ignored=ignore.match_file, walks_disk=False, known=lambda: recorded_paths)
+        selected = [r for r in files if subset.covers(r.path)]
+        scope = SubsetScope(subset.paths, selected=len(selected), total=len(files))
+        files = selected
+    records = [r.record() for r in files if r.entries]
 
     op_start = datetime.now(UTC)
     destination_dir = Path(os.path.abspath(os.fspath(destination)))
@@ -480,4 +508,4 @@ def flatten_ascmhl(root_path: "str | Path", destination: "str | Path") -> "tuple
         raise AscmhlGenerateError(
             f"cannot be written: {exc.strerror or exc}", subject=collection, code=ExitCode.ERROR
         ) from exc
-    return packinglist, collection
+    return FlattenResult(packinglist, collection, scope)

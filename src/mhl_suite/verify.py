@@ -172,6 +172,23 @@ def unscannable_directory_entry(path: str, reason: str) -> VerifyEntry:
     return VerifyEntry(path=path, status=Status.ERROR, error=ErrorKind.IO, detail=f"cannot scan directory: {reason}")
 
 
+@dataclass(frozen=True)
+class SubsetScope:
+    """
+    What a subset run covered: the scope-relative paths it was narrowed to, and
+    how many of the manifest's recorded files they selected.
+    """
+
+    paths: "tuple[str, ...]"
+    selected: int
+    total: int
+
+    @property
+    def label(self) -> str:
+        """The parenthetical a status line carries: `subset: 2 of 3 files`."""
+        return f"subset: {self.selected:,} of {self.total:,} {'file' if self.total == 1 else 'files'}"
+
+
 @dataclass
 class VerifyReport:
     """
@@ -188,7 +205,7 @@ class VerifyReport:
     over without a finding shown under verbose only. `size_only_mode` records
     that the run checked sizes rather than hashes, so renderers can distinguish
     a size-only *run* from a size-only *entry* (a classic <null> record inside a
-    hash run).
+    hash run). `subset` is set when the run was narrowed to a select subset.
     """
 
     entries: list[VerifyEntry] = field(default_factory=list)
@@ -196,6 +213,7 @@ class VerifyReport:
     notices: list[str] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     size_only_mode: bool = False
+    subset: "SubsetScope | None" = None
 
 
 def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -> ExitCode:
@@ -751,6 +769,14 @@ def render_verify_tagged(report: VerifyReport, verbose: bool) -> list[RenderedLi
     return _render_lines(report, verbose, new_files_recorded=False, unknown_warns=True)
 
 
+def render_diff_tagged(report: VerifyReport, verbose: bool) -> list[RenderedLine]:
+    """
+    The lines of a diff report (spec 5.6.3): unknown files are part of what a
+    diff is run to see, so each is listed whether `verbose` is set or not.
+    """
+    return _render_lines(report, verbose, new_files_recorded=False, unknown_warns=True, list_unknown=True)
+
+
 def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool = False) -> list[str]:
     """
     Render the report of a verify-and-append run (ASC MHL generate, spec
@@ -762,16 +788,16 @@ def render_generate_lines(report: VerifyReport, verbose: bool, *, streamed: bool
     return [line.text for line in _render_lines(report, verbose, new_files_recorded=True, streamed=streamed)]
 
 
-def _unknown_file_lines(report: VerifyReport, verbose: bool) -> list[str]:
+def _unknown_file_lines(report: VerifyReport, verbose: bool, *, list_unknown: bool = False) -> list[str]:
     """
-    Verify's warning for unknown files, then unknown directories: under verbose
-    one line per path; otherwise one count line for the files, pointing at -v,
-    and nothing for the directories.
+    The warning lines for unknown files, then unknown directories: one line per
+    path when `verbose` or `list_unknown` (diff) is set; otherwise one count
+    line for the files, pointing at -v, and nothing for the directories.
     """
     unknown = [e for e in report.entries if e.status == Status.NEW]
-    if verbose:
+    if verbose or list_unknown:
         files = [e for e in unknown if not e.is_directory]
-        dirs = [e for e in unknown if e.is_directory]
+        dirs = [e for e in unknown if e.is_directory] if verbose else []
         return [f"[WARNING] {failure_label(e)}: {e.display_path}" for e in files + dirs]
     n_files = sum(1 for e in unknown if not e.is_directory)
     if not n_files:
@@ -786,6 +812,7 @@ def _render_lines(
     new_files_recorded: bool,
     streamed: bool = False,
     unknown_warns: bool = False,
+    list_unknown: bool = False,
 ) -> list[RenderedLine]:
     out = [RenderedLine(notice, finding=True) for notice in report.notices]
     progress: list[str] = []
@@ -822,7 +849,7 @@ def _render_lines(
         if verbose:
             findings.extend(detail_lines(e))
     if unknown_warns:
-        findings.extend(_unknown_file_lines(report, verbose))
+        findings.extend(_unknown_file_lines(report, verbose, list_unknown=list_unknown))
     out.extend(RenderedLine(line, finding=True) for line in findings)
     return out
 

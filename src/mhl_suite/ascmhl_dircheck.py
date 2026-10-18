@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mhl_suite.ascmhl_history import History
     from mhl_suite.osutils import DirNode
     from mhl_suite.record import HashEntry
+    from mhl_suite.subset import Subset
     from mhl_suite.verify import DiskIndex
 
 # The report path of a history's own root directory (its <roothash>).
@@ -165,6 +166,7 @@ def verify_directories(
     file_entries: "list[VerifyEntry]",
     disk: "DiskIndex",
     on_progress: "Callable[[int], None] | None" = None,
+    subset: "Subset | None" = None,
 ) -> "list[VerifyEntry]":
     """
     Check the directories of the walked `tree` against `history`. `unreadable`
@@ -174,11 +176,15 @@ def verify_directories(
     format a directory needs; the rest - unknown files, files checked in another
     format or not hashed at all - are hashed here. A file that cannot be read
     leaves its ancestors uncompared: its own finding stands elsewhere.
+
+    With `subset`, only a directory lying wholly inside it (`subset.covers`) is
+    compared or reported new: a directory the subset only partly covers folds a
+    walk pruned to the subset, so its pair would be wrong.
     """
     levels = sorted(history.walk(), key=lambda level: len(level[0]))
     pairs: dict[str, DirPair] = {}
     entries: list[VerifyEntry] = []
-    nodes = list(tree.walk())
+    nodes = [node for node in tree.walk() if subset is None or subset.covers(node.rel)]
     for node in nodes:
         if not node.rel:
             pair = recorded_root_pair(history)

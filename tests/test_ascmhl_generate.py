@@ -7,6 +7,7 @@ nested propagation per 5.3.2) and interop by letting the reference `ascmhl`
 library read and extend packages we generated.
 """
 
+import os
 import re
 import sys
 from datetime import UTC, datetime
@@ -33,9 +34,12 @@ from mhl_suite.ascmhl_generate import (
 )
 from mhl_suite.ascmhl_history import Generation, History
 from mhl_suite.record import HashEntry, MediaRecord, iso_timestamp
+from mhl_suite.subset import Subset, SubsetError
 from mhl_suite.verify import Status
 from mhl_suite.xsd_check import ascmhl_schema_report
 from tests.helpers import asc_hash_record, make_asc_package, make_package, make_tree, statuses
+
+XXH64_X = "5c80c09683041123"  # xxh64 of b"x"
 
 
 def generate(root, *, algorithms=("xxh64",), **kwargs):
@@ -793,3 +797,286 @@ def _dir_entry(path, content, structure):
         dir_content=[HashEntry(fmt, digest, "original") for fmt, digest in content],
         dir_structure=[HashEntry(fmt, digest, "original") for fmt, digest in structure],
     )
+
+
+class TestGenerateSubset:
+    """
+    generate narrowed to a select subset of an existing history: the generation
+    it appends records the files the subset covers and nothing else, and what
+    lies outside is neither read nor reported.
+    """
+
+    @staticmethod
+    def _day(tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3"})
+        generate(root)
+        return root
+
+    @staticmethod
+    def _run(root, *paths, ignore_patterns=(), **kwargs):
+        options = GenerateOptions(algorithms=("xxh64",), ignore_patterns=ignore_patterns)
+        result = generate_ascmhl(root, options, subset=Subset.parse([Path(root) / p for p in paths], root), **kwargs)
+        check_package_files(Path(root))
+        return result
+
+    @staticmethod
+    def _actions(manifest):
+        """{path: actions} of the <hash> records a written generation holds."""
+        generation = ascmhl_history.parse_generation_manifest(manifest, 0)
+        return {rec.path: {e.action for e in rec.entries} for rec in generation.records}
+
+    def test_subset_generation_records_only_the_selected_files(self, tmp_path):
+        root = self._day(tmp_path)
+        (root / "B002" / "C3.mov").write_bytes(b"XX")  # outside the subset: not read,
+        (root / "B002" / "late.mov").write_bytes(b"late")  # not recorded
+        totals: list[int] = []
+        result = self._run(root, "A001", on_total=totals.append)
+        assert (result.generate_code, totals) == (0, [4])
+        assert generate_statuses(result) == {"A001/C1.mov": Status.OK, "A001/C2.mov": Status.OK}
+        assert self._actions(manifest_of(result, root)) == {"A001/C1.mov": {"verified"}, "A001/C2.mov": {"verified"}}
+        assert result.report.notices[0] == "[NOTICE] subset: 2 files hashed, nothing else read"
+        assert len(ascmhl_history.load_history(root).generations) == 2
+
+    def test_subset_records_new_files_as_original(self, tmp_path):
+        """A file added to a managed data set is recorded without checking the
+        rest (Guidelines 2.1.3)."""
+        root = self._day(tmp_path)
+        (root / "B002" / "C3.mov").write_bytes(b"XX")
+        make_tree(root, {"Reports/report.pdf": b"pdf"})
+        result = self._run(root, "Reports/report.pdf")
+        assert (result.generate_code, generate_statuses(result)) == (0, {"Reports/report.pdf": Status.NEW})
+        assert self._actions(manifest_of(result, root)) == {"Reports/report.pdf": {"original"}}
+
+    def test_failures_inside_the_subset_keep_their_codes(self, tmp_path):
+        root = self._day(tmp_path)
+        (root / "A001" / "C1.mov").write_bytes(b"XX")
+        (root / "A001" / "C2.mov").unlink()
+        result = self._run(root, "A001")
+        assert result.generate_code == 11
+        assert generate_statuses(result) == {"A001/C1.mov": Status.MISMATCH, "A001/C2.mov": Status.MISSING}
+        assert self._actions(manifest_of(result, root)) == {"A001/C1.mov": {"failed"}}
+
+    def test_a_nested_history_is_appended_and_referenced_and_the_rest_left_alone(self, tmp_path):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "B002/C3.mov": b"b3", "notes.txt": b"n"})
+        for history_root in (root / "A001", root / "B002", root):
+            generate(history_root)
+        b002_before = len(ascmhl_history.load_history(root / "B002").generations)
+        result = self._run(root, "A001/C1.mov")
+        assert result.generate_code == 0
+        a001 = manifest_of(result, root / "A001")
+        assert self._actions(a001) == {"C1.mov": {"verified"}}
+        top = manifest_of(result, root)
+        assert self._actions(top) == {}  # a reference to A001's new generation only
+        assert f"A001/ascmhl/{a001.name}" in top.read_text()
+        assert len(result.manifests_written) == 2  # B002 untouched
+        assert len(ascmhl_history.load_history(root / "B002").generations) == b002_before
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
+    def test_what_a_subset_cannot_honour_is_refused_before_any_byte_is_read(self, tmp_path):
+        root = self._day(tmp_path)
+        with pytest.raises(
+            SubsetError, match=re.escape(f"'{root / 'ghost.mov'}' is neither recorded in the history nor on disk")
+        ):
+            self._run(root, "A001", "ghost.mov")
+
+        fresh = tmp_path / "fresh"
+        make_tree(fresh, {"a.mov": b"a"})
+        with pytest.raises(SubsetError, match="has no ASC MHL history") as exc:
+            generate_ascmhl(fresh, subset=Subset.parse([fresh / "a.mov"], fresh))
+        assert "spec 5.6.2" in str(exc.value)
+        assert not (fresh / "ascmhl").exists()
+        assert len(ascmhl_history.load_history(root).generations) == 1  # nothing appended above either
+
+    def test_ignore_patterns_go_where_a_full_run_records_them_in_the_histories_the_subset_reaches(self, tmp_path):
+        """
+        `-e` with a subset heals a deliberate deletion while hashing only its
+        folder ([[ignore-patterns-deletions-and-nested-scope]]): the pattern is
+        recorded, the record stays, and the next verify is clean. A path the new
+        pattern excludes is refused with that reason, not "neither recorded nor
+        on disk".
+        """
+        root = self._day(tmp_path)
+        (root / "A001" / "C2.mov").unlink()
+        totals: list[int] = []
+        result = self._run(root, "A001", ignore_patterns=("/A001/C2.mov",), on_total=totals.append)
+        assert (result.generate_code, totals) == (0, [2])  # C1.mov alone was hashed
+        assert generate_statuses(result) == {"A001/C1.mov": Status.OK}
+        assert "/A001/C2.mov" in ascmhl_history.load_history(root).latest_ignore_patterns()
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+        with pytest.raises(SubsetError, match="is excluded by the history's ignore patterns"):
+            self._run(root, "A001/C1.mov", ignore_patterns=("/A001/C1.mov",))
+
+    def test_a_pattern_reaching_a_nested_history_the_subset_leaves_alone_is_refused(self, tmp_path):
+        """
+        Spec 5.3.2: an ignore update affects the entire data set and is
+        propagated into nested histories with new generations. One that names
+        the unreached root itself stays the parent's wholesale exclusion, and
+        one anchored elsewhere never gets there.
+        """
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "B002/x.mov": b"b", "B002/junk.tmp": b"j", "notes.txt": b"n"})
+        generate(root / "B002")
+        generate(root)
+        with pytest.raises(SubsetError) as exc:
+            self._run(root, "A001", ignore_patterns=("*.tmp",))
+        assert exc.value.code == 2
+        assert "-e '*.tmp' also applies to the nested history at 'B002', which the subset does not reach" in str(
+            exc.value
+        )
+        assert "Add 'B002' to the subset" in str(exc.value)
+        assert len(ascmhl_history.load_history(root).generations) == 1  # refused before anything was written
+
+        result = self._run(root, "B002/x.mov", ignore_patterns=("*.tmp",))  # B002 reached: it records the pattern
+        assert result.generate_code == 0
+        assert "*.tmp" in ascmhl_history.load_history(root / "B002").latest_ignore_patterns()
+        assert "*.tmp" in ascmhl_history.load_history(root).latest_ignore_patterns()
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
+        b002_before = len(ascmhl_history.load_history(root / "B002").generations)
+        result = self._run(root, "A001", ignore_patterns=("/B002/", "/A001/sub/*.tmp", "/Other/*.tmp"))
+        assert result.generate_code == 0
+        recorded = set(ascmhl_history.load_history(root).latest_ignore_patterns())
+        assert {"/B002/", "/A001/sub/*.tmp", "/Other/*.tmp"} <= recorded
+        assert len(ascmhl_history.load_history(root / "B002").generations) == b002_before
+
+    def test_directory_hashes_are_recorded_for_covered_directories_only_and_no_roothash(self, tmp_path):
+        """
+        A directory hash folds over everything beneath its directory, so a
+        subset generation records one for a directory it wholly covers, none for
+        the partly covered ancestors, and no <roothash> at all: that "represents
+        the entire managed data set" (spec 6.4.3). A mismatch in a covered
+        directory warns (12); the partial ones never raise one.
+        """
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/sub/C1.mov": b"a1", "A001/C2.mov": b"a2", "B002/C3.mov": b"b3", "notes.txt": b"n"})
+        generate(root, directory_hashes=True)
+        options = GenerateOptions(algorithms=("xxh64",), directory_hashes=True)
+        sub = Subset.parse([root / "A001" / "sub"], root)
+        result = generate_ascmhl(root, options, subset=sub)
+        check_package_files(root)
+        assert (result.generate_code, result.report.code) == (0, 0)
+        manifest = manifest_of(result, root)
+        assert "<roothash>" not in manifest.read_text()
+        generation = ascmhl_history.parse_generation_manifest(manifest, 0)
+        assert [r.path for r in generation.records if r.is_directory] == ["A001/sub"]
+        # The reference reads the History (its `verify -dh` crashes on any generation
+        # without <roothash> - its own `create -n` output included - a reference bug).
+        verified = CliRunner().invoke(commands.verify, [str(root)])
+        assert verified.exit_code == 0, verified.output
+
+        (root / "B002" / "late.mov").write_bytes(b"late")  # B002's and the root's pairs have moved
+        (root / "A001" / "sub" / "D1.mov").write_bytes(b"d1")  # and sub's, inside the subset
+        result = generate_ascmhl(root, options, subset=sub)
+        check_package_files(root)
+        assert (result.generate_code, result.report.code) == (0, 12)
+        assert [e.path for e in result.report.entries if e.warning] == ["A001/sub"]
+        assert ascmhl_history.verify_ascmhl(root, directory_hashes=True).code == 12  # B002 and the root, as before
+
+        result = generate_ascmhl(root, options, subset=Subset.parse([root / "notes.txt"], root))
+        assert result.report.notices[-1] == "[NOTICE] directory hashes: no directory lies wholly inside the subset"
+        records = ascmhl_history.parse_generation_manifest(manifest_of(result, root), 0).records
+        assert not any(r.is_directory for r in records)
+
+    def test_a_nested_history_inside_a_covered_directory_takes_the_child_roothash(self, tmp_path):
+        """Spec 6.5.2 Note 1: the nested root's pair is the child's fresh
+        roothash, and the child does get one."""
+        root = tmp_path / "Day01"
+        make_tree(root, {"Cards/A001/C1.mov": b"a1", "Cards/A001/C2.mov": b"a2", "notes.txt": b"n"})
+        generate(root / "Cards" / "A001", directory_hashes=True)
+        generate(root, directory_hashes=True)
+        options = GenerateOptions(algorithms=("xxh64",), directory_hashes=True)
+        result = generate_ascmhl(root, options, subset=Subset.parse([root / "Cards"], root))
+        check_package_files(root)
+        assert result.generate_code == 0
+        child = manifest_of(result, root / "Cards" / "A001").read_text()
+        child_roothash = block(r"<roothash>.*?</roothash>", child)
+        top = manifest_of(result, root).read_text()
+        assert "<roothash>" not in top
+        parent_a001 = block(r"<path[^>]*>Cards/A001</path>.*?</directoryhash>", block(r"<hashes>.*?</hashes>", top))
+        for digest in re.findall(r">([0-9a-f]{16})<", child_roothash):
+            assert digest in parent_a001
+
+        # Only a file of the nested History: its root is partial, so the parent records nothing for it.
+        result = generate_ascmhl(root, options, subset=Subset.parse([root / "Cards" / "A001" / "C1.mov"], root))
+        check_package_files(root)
+        assert "<roothash>" not in manifest_of(result, root / "Cards" / "A001").read_text()
+        assert "<directoryhash>" not in manifest_of(result, root).read_text()
+
+    def test_subset_generations_interoperate_with_the_reference_tool(self, tmp_path):
+        root = self._day(tmp_path)
+        make_tree(root, {"Reports/report.pdf": b"pdf"})
+        self._run(root, "A001/C2.mov", "Reports")
+        verified = CliRunner().invoke(commands.verify, [str(root)])
+        assert verified.exit_code == 0, verified.output
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
+
+class TestSuppliedDigests:
+    """
+    `precomputed` only supplies digests: nothing is read, and what gets recorded
+    is the whole scope - or the subset's choice alone.
+    """
+
+    @staticmethod
+    def _no_hashing(monkeypatch):
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("a run with supplied digests must read nothing")
+
+        monkeypatch.setattr("mhl_suite.record.compute_entries", refuse)
+        monkeypatch.setattr("mhl_suite.ascmhl_generate.compute_entries", refuse)
+
+    def test_a_subset_with_supplied_digests_records_it_alone_and_reads_nothing(self, tmp_path, monkeypatch):
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "B002/C3.mov": b"b3", "notes.txt": b"n"})
+        for history_root in (root / "A001", root / "B002", root):
+            generate(history_root)
+        b002_before = len(ascmhl_history.load_history(root / "B002").generations)
+        (root / "A001" / "C2.mov").write_bytes(b"a2")
+        self._no_hashing(monkeypatch)
+        digests = {
+            "A001/C1.mov": [HashEntry("xxh64", xxhash.xxh64(b"a1").hexdigest())],
+            "A001/C2.mov": [HashEntry("xxh64", xxhash.xxh64(b"a2").hexdigest())],
+        }
+        result = generate_ascmhl(
+            root, GenerateOptions(process="transfer"), precomputed=digests, subset=Subset(tuple(digests))
+        )
+        check_package_files(root)
+        assert result.generate_code == 0
+        assert generate_statuses(result) == {"A001/C1.mov": Status.OK, "A001/C2.mov": Status.NEW}
+        assert result.report.notices[0] == "[NOTICE] subset: 2 files recorded from supplied digests, nothing read"
+        a001 = manifest_of(result, root / "A001")
+        assert {
+            r.path: {e.action for e in r.entries} for r in ascmhl_history.parse_generation_manifest(a001, 0).records
+        } == {
+            "C1.mov": {"verified"},
+            "C2.mov": {"original"},
+        }
+        top = ascmhl_history.parse_generation_manifest(manifest_of(result, root), 0)
+        assert top.records == []  # a reference to A001's new generation only
+        assert len(ascmhl_history.load_history(root / "B002").generations) == b002_before  # left alone
+        assert ascmhl_history.verify_ascmhl(root).code == 0
+
+    def test_every_walked_file_needs_a_digest_matched_by_bytes_or_identity(self, tmp_path, monkeypatch):
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x", "b.txt": b"y"})
+        generate(root)
+        self._no_hashing(monkeypatch)
+        with pytest.raises(AscmhlGenerateError, match=re.escape("no digest was supplied for 1 file in scope: b.txt")):
+            generate_ascmhl(root, precomputed={"a.txt": [HashEntry("xxh64", XXH64_X)]})
+        assert len(ascmhl_history.load_history(root).generations) == 1  # nothing written
+
+        nfc, nfd = "ros\u00e9.txt", "rose\u0301.txt"
+        (root / nfd).write_bytes(b"r")
+        walked = next(n for n in os.listdir(root) if n.startswith("ros"))
+        other = nfc if walked == nfd else nfd  # the key in the other form still finds the file
+        digests = {
+            "a.txt": [HashEntry("xxh64", XXH64_X)],
+            "b.txt": [HashEntry("xxh64", xxhash.xxh64(b"y").hexdigest())],
+            other: [HashEntry("xxh64", xxhash.xxh64(b"r").hexdigest())],
+        }
+        result = generate_ascmhl(root, precomputed=digests)
+        assert result.generate_code == 0
+        assert {e.path for e in result.report.entries} == {"a.txt", "b.txt", walked}
+        assert walked.encode() in manifest_of(result, root).read_bytes()

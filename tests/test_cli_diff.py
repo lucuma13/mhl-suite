@@ -33,20 +33,17 @@ def sealed_roll(mhl, root, spec):
 class TestDiff:
     def test_diff_reports_unknown_files_without_writing(self, mhl, tmp_path):
         """
-        An unknown file is 21, a warning as in verify: counted by default,
-        listed under -v.
+        An unknown file is 21, a warning as in verify, and diff always lists
+        it - showing what changed is what diff is for.
         """
         root = generated_tree(mhl, tmp_path, {"a.txt": b"x"})
         (root / "new.txt").write_bytes(b"n")
         rc, _, err = mhl(["diff", root])
         assert rc == 21
-        assert f"⚠️ No differences, with unknown files: {root}" in err
-        assert "[WARNING] 1 unknown file (list with -v)" in err
-        assert "new.txt" not in err
-        assert "⚠️ No differences found, but unknown files were found. See details above." in err
+        assert f"⚠️  No differences, with unknown files: {root}" in err
+        assert "[WARNING] unknown file: new.txt" in err
+        assert "⚠️  No differences found, but unknown files were found. See details above." in err
         assert "❌" not in err
-        rc, _, err = mhl(["diff", "-v", root])
-        assert (rc, "[WARNING] unknown file: new.txt" in err) == (21, True)
         assert generation_count(root) == 1
 
     def test_diff_reports_missing_files(self, mhl, tmp_path):
@@ -81,7 +78,7 @@ class TestDiff:
         (root / "new.txt").write_bytes(b"n")
         for member in (next((root / "ascmhl").glob("*.mhl")), root / "ascmhl" / "ascmhl_chain.xml"):
             rc, _, err = mhl(["diff", member])
-            assert (rc, f"⚠️ No differences, with unknown files: {root}" in err) == (21, True), member
+            assert (rc, f"⚠️  No differences, with unknown files: {root}" in err) == (21, True), member
         assert generation_count(root) == 1
 
     def test_standalone_manifest_diffs_against_the_named_root(self, mhl, tmp_path):
