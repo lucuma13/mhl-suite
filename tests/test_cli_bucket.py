@@ -287,13 +287,6 @@ class TestBucketArguments:
         assert mhl(["generate", URL, "-a", "md5"])[0] == 0
         assert mhl(["generate", "classic", URL, "-a", "md5"])[0] == 0
 
-    def test_a_bare_bucket_url_names_the_verbs(self, mhl):
-        rc, _, err = mhl(["gs://bkt/x"])
-        assert rc == 2
-        assert "'gs://bkt/x' is a bucket prefix; name the verb:" in err
-        assert "mhl verify gs://bkt/x" in err
-        assert "mhl generate classic gs://bkt/x" in err
-
     def test_without_gcloud_the_prerequisite_is_named(self, mhl, tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path / "empty"))
         rc, _, err = mhl(["verify", URL])

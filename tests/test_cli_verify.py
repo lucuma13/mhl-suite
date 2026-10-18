@@ -435,30 +435,6 @@ class TestVerifyTarget:
         assert rc == 0
         assert f"No MHL files found under '{root}'" in err
 
-    def test_bare_manifest_verifies(self, mhl, tmp_path):
-        """
-        `mhl <file>.mhl` is `mhl verify <file>.mhl`: same verdicts, same output.
-        """
-        make_tree(tmp_path, {"a.bin": b"original"})
-        manifest = seal_helper(mhl, tmp_path)
-        rc, out, _ = mhl([manifest])
-        assert rc == 0
-        assert "All MHL manifests have been successfully verified." in out
-        (tmp_path / "a.bin").write_bytes(b"ORIGINAL")  # same size: the hash check catches it
-        rc, _, err = mhl([manifest])
-        assert rc == 11
-        assert "[ERROR] hash mismatch: a.bin" in err
-
-
-class TestBareDirectory:
-    def test_bare_directory_is_refused_naming_the_verbs(self, mhl, tmp_path):
-        make_tree(tmp_path, {"a.mov": b"a"})
-        rc, out, err = mhl([tmp_path])
-        assert (rc, out) == (2, "")
-        for verb in ("generate", "generate classic", "verify"):
-            assert f"mhl {verb} {tmp_path}" in err
-        assert os.listdir(tmp_path) == ["a.mov"]
-
 
 # ---------------------------------------------------------------------------
 # -a / --algorithm
@@ -857,12 +833,6 @@ class TestVerifyArguments:
         assert rc == 2
         assert "did you mean" in err.lower()
         assert "rosé_nfd.mhl" in err
-
-    def test_default_path_is_cwd(self, mhl, monkeypatch, tmp_path):
-        called_with = self._spy_run(monkeypatch)
-        monkeypatch.chdir(tmp_path)
-        assert mhl(["verify"])[0] == 0
-        assert called_with["src"] == tmp_path.resolve()
 
     def test_options_are_forwarded_to_run(self, mhl, monkeypatch, tmp_path):
         """The path resolved, -v, -r, --directory-hashes and the merged -a selection reach _run."""

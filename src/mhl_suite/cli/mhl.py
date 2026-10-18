@@ -6,8 +6,8 @@ The engines never print or exit: they return results or raise MhlError, and
 this module renders them and maps them to exit codes.
 
     mhl generate [asc]|classic <directory>- generate a classic MHL manifest or an ASC MHL history
-    mhl verify [path] [-r]                - verify MHLs, both dialects, read-only
-    mhl diff [path] [-r]                  - unknown/missing files and size differences, no hashing
+    mhl verify <path> [-r]                - verify MHLs, both dialects, read-only
+    mhl diff <path> [-r]                  - unknown/missing files and size differences, no hashing
     mhl flatten <directory> <dest>        - consolidate an ASC MHL history into a packing list
     mhl refactor [asc]|classic <src...>   - write an MHL from transfer reports or from a different version MHL
     mhl rename <old> <new>                - rename and update every MHL recording it
@@ -237,9 +237,7 @@ def walk_path(*, schema: bool = False, subset_hint: bool = False) -> "Callable[[
     argparse type= for the path verify, diff and xsd walk, resolved absolute. A
     usage error when it does not exist or when it is a file that is not one of
     the accepted types - with `subset_hint` (verify), pointing at --subset when
-    that file lies inside an ASC MHL history. argparse applies the type to the
-    string default too, so `.` goes through the same check. A cloud URL is
-    refused here.
+    that file lies inside an ASC MHL history. A cloud URL is refused here.
     """
     accepted = (".mhl", ".xml") if schema else (".mhl",)
     what = "a .mhl or .xml file" if schema else "a .mhl file"
@@ -1413,35 +1411,6 @@ def parse_and_run(parser: argparse.ArgumentParser) -> None:
     args.func(args)
 
 
-def dispatch_bare_argument(parser: argparse.ArgumentParser) -> None:
-    """
-    The bare-invocation rule: with no verb, a .mhl file is verified, and a
-    directory - or a bucket prefix - is refused. Leading global flags are
-    looked past, so `mhl -v <file>` works like `mhl <file> -v`.
-    """
-    raw = sys.argv[1:]
-    at = next((i for i, t in enumerate(raw) if t not in _GLOBAL_FLAGS), len(raw))
-    if at == len(raw) or raw[at] in _SUBCOMMANDS or raw[at].startswith("-"):
-        return
-    target = raw[at]
-    if is_bucket_url(target):
-        parser.error(
-            f"'{target}' is a bucket prefix; name the verb:\n"
-            f"  mhl generate {target}           verify its ASC MHL History from metadata and append a generation\n"
-            f"  mhl generate classic {target}   write a classic MHL of its objects from metadata\n"
-            f"  mhl verify {target}             verify its MHLs (-r: every MHL under it)"
-        )
-    elif os.path.isdir(target):
-        parser.error(
-            f"'{target}' is a directory; name the verb:\n"
-            f"  mhl generate {target}           create or extend an ASC MHL history\n"
-            f"  mhl generate classic {target}   write a classic MHL\n"
-            f"  mhl verify {target}             verify its MHLs (-r: every MHL under it)"
-        )
-    elif target.lower().endswith(".mhl"):
-        sys.argv[at + 1 : at + 1] = ["verify"]
-
-
 def default_dialect() -> None:
     """
     generate and refactor name the dialect they write as a subcommand, `asc`
@@ -1738,17 +1707,15 @@ def _add_walk_arguments(
             nargs="?",
             default=None,
             type=verify_target,
-            help="an MHL file, a directory whose MHLs to take (default: current directory), "
+            help="an MHL file, a directory whose MHLs to take, "
             "or a bucket prefix (gs://bucket/prefix) whose ASC MHL History to verify from object metadata; "
             "omitted with --subset, which infers each path's MHL",
         )
     else:
         parser.add_argument(
             "path",
-            nargs="?",
-            default=".",
             type=walk_path(),
-            help="an MHL file, or a directory whose MHLs to take (default: current directory)",
+            help="an MHL file, or a directory whose MHLs to take",
         )
     parser.add_argument("-r", "--recursive", action="store_true", help="search the directory's whole tree for MHLs")
     if root_help is not None:
@@ -1835,7 +1802,7 @@ def _verify_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None
         _verify_subset_args(parser, a)
         return
     if a.path is None:
-        a.path = verify_target(".")
+        parser.error(_REQUIRED_PATH)
     if isinstance(a.path, BucketUrl):
         _verify_bucket_options(parser, a)
         verify_bucket_prefix(a.path, a.verbose, a.recursive)
@@ -1974,7 +1941,6 @@ def _refactor_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> No
 def _main() -> None:
     parser, subparsers, global_opts = build_parser("mhl", metadata("mhl-suite")["Summary"])
     takes_algorithm = _add_parsers(subparsers, global_opts)
-    dispatch_bare_argument(parser)
     default_dialect()
     hint_algorithm_flag(
         {

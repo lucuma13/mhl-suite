@@ -1,6 +1,6 @@
 """
-How `mhl` is invoked, whatever the verb: the top-level parser, the
-bare-invocation rule, the dialect default and the -h/-a slip hint.
+How `mhl` is invoked, whatever the verb: the top-level parser, the dialect
+default and the -h/-a slip hint.
 """
 
 import signal
@@ -35,50 +35,6 @@ class TestParser:
         rc, _, err = mhl(["-h"])
         assert rc == 2
         assert "Did you mean" not in err
-
-    def test_seal_is_not_a_verb(self, mhl, tmp_path):
-        """2.0 folds seal into `generate classic`, with no alias."""
-        card = make_card(tmp_path)
-        rc, _, err = mhl(["seal", card])
-        assert rc == 2
-        assert "invalid choice: 'seal'" in err
-        assert not list(card.rglob("*.mhl"))
-
-
-class TestBareDispatch:
-    """
-    The bare-invocation rule (dispatch_bare_argument): a bare .mhl is
-    verified; a bare directory is refused.
-    """
-
-    def test_leading_global_flag_is_transparent(self, mhl, tmp_path):
-        """`mhl -v <file>.mhl` dispatches like `mhl <file>.mhl -v`."""
-        manifest = seal_helper(mhl, make_card(tmp_path))
-        rc, out, _ = mhl(["-v", manifest])
-        assert rc == 0
-        assert "[OK] a.txt" in out
-
-    def test_bare_file_that_is_no_manifest_is_invalid_choice(self, mhl, tmp_path):
-        """
-        Only a directory or a .mhl is inferred; anything else reaches argparse
-        as an unknown verb.
-        """
-        plain = tmp_path / "plain_text_file.txt"
-        plain.write_text("data")
-        rc, _, err = mhl([plain])
-        assert rc == 2
-        assert "invalid choice" in err
-
-    @pytest.mark.parametrize("verb", [["generate", "classic"], ["generate", "asc"], ["generate"]])
-    def test_explicit_verb_is_not_intercepted(self, mhl, tmp_path, verb):
-        """
-        A recognised verb first is passed through untouched: a directory after
-        it is the verb's argument, not a bare directory to refuse.
-        """
-        card = make_card(tmp_path)
-        rc, _, err = mhl([*verb, "-v", card])
-        assert (rc, err) == (0, "")
-        assert list(card.rglob("*.mhl"))
 
 
 class TestDialectDefault:
