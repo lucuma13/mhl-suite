@@ -58,9 +58,9 @@ class TestVerifyBucket:
             "✅ ASC MHL verified: gs://bkt/show/day/A001",
             "✅ ASC MHL verified: gs://bkt/show/day/B002",
         ]
-        rc, _, err = mhl(["verify", "gs://bkt/show/day"])  # without -r: the prefix itself holds no History
-        assert rc == 30
-        assert "'gs://bkt/show/day' has no ASC MHL history" in err
+        rc, out, err = mhl(["verify", "gs://bkt/show/day"])  # without -r: the prefix itself holds no MHL
+        assert (rc, out) == (0, "")
+        assert err == "No MHL files directly under 'gs://bkt/show/day' (2 found below; use -r for recursive search)\n"
 
     def test_an_unknown_prefix_is_not_found(self, mhl, bucket):
         rc, _, err = mhl(["verify", "gs://bkt/show/Z999"])

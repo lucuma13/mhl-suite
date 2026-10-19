@@ -575,15 +575,20 @@ def verify_bucket(
     *,
     recursive: bool = False,
     on_phase: "Callable[[str], None] | None" = None,
+    on_nothing_found: "Callable[[int], None] | None" = None,
 ) -> "Generator[BucketVerification]":
     """
     Verify the manifests at `url` against the objects under it - discovery's
     rule over the mirror: the History rooted at the prefix and the classic
     manifests directly under it, and with `recursive` every one beneath it
     (nested Histories folded into their parent) - yielding one
-    BucketVerification per manifest, in path order. A prefix with no manifest
-    yields the engine's NO_HISTORY report (30). Reports read as a drive's: paths
-    relative to the manifest, notices naming the bucket.
+    BucketVerification per manifest, in path order. Reports read as a drive's:
+    paths relative to the manifest, notices naming the bucket.
+
+    A prefix holding no manifest where it was looked yields nothing, as
+    discovery finds nothing in such a directory, and `on_nothing_found` is told
+    how many a recursive search finds (0 with `recursive`) - what -r would
+    reach, counted in the mirror, which holds every manifest beneath the prefix.
 
     A classic manifest is verified by the same engine through the resolve and
     digest seams (classic_verify.verify_classic): its records found among the
@@ -592,12 +597,11 @@ def verify_bucket(
     """
     with _mirror(store, url, on_phase) as (root, tree):
         items = discover(root, recursive=recursive)
-        _phase(on_phase, "comparing…")
         if not items:
-            report = verify_ascmhl(root, selection=[MD5], walk=tree.walk, digests=tree.digests)
-            report.notices = [_rebase(notice, root, url) for notice in report.notices]
-            yield BucketVerification(str(url), "asc", report)
+            if on_nothing_found is not None:
+                on_nothing_found(0 if recursive else len(discover(root, recursive=True)))
             return
+        _phase(on_phase, "comparing…")
         for item in items:
             if isinstance(item, AscmhlHistory):
                 report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests)

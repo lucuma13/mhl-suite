@@ -665,16 +665,23 @@ def verify_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool) -> None
     classic manifests directly under it; every one beneath it with `recursive`
     - verified from the objects' md5 metadata (mhl_suite.bucket.verify_bucket),
     each rendered as a local one is, the pass closed by the same summary line
-    and exit-code rule.
+    and exit-code rule. A prefix holding none gets a directory's warning, exit 0.
     """
+    below: list[int] = []  # told only when nothing was found: what -r would reach
     try:
         store = GcloudStore.resolve(url)
         exit_status = _verify_bucket_pass(
-            lambda on_phase: verify_bucket(store, url, recursive=recursive, on_phase=on_phase), verbose
+            lambda on_phase: verify_bucket(
+                store, url, recursive=recursive, on_phase=on_phase, on_nothing_found=below.append
+            ),
+            verbose,
         )
     except MhlError as e:
         sys.exit(fail(e))
-    _log_summary(exit_status, [], verbose=verbose)
+    if below:
+        _warn_nothing_found(url, below[0])
+    else:
+        _log_summary(exit_status, [], verbose=verbose)
     sys.exit(exit_status)
 
 
@@ -720,7 +727,7 @@ def _item_display_name(item: DiscoveredItem) -> str:
     return item.latest.name if isinstance(item, AscmhlHistory) else item.path.name
 
 
-def _warn_nothing_found(src: Path, below: int, hint: "str | None" = None) -> None:
+def _warn_nothing_found(src: "Path | BucketUrl", below: int, hint: "str | None" = None) -> None:
     """
     The warning for a directory holding no MHL file where it was looked for;
     `below` counts what a recursive search would find, which -r then reaches.

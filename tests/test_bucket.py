@@ -175,8 +175,9 @@ class TestVerifyBucket:
             ("gs://bkt/show/day/A001", "asc", 0),
             ("gs://bkt/show/day/B002", "asc", 0),
         ]
-        _, report = one(store, BucketUrl("bkt", "show/day"))  # the prefix itself holds no History
-        assert (report.code, report.notices) == (30, ["'gs://bkt/show/day' has no ASC MHL history"])
+        found = []
+        assert list(verify_bucket(store, BucketUrl("bkt", "show/day"), on_nothing_found=found.append)) == []
+        assert found == [2]  # the prefix itself holds no History: what -r reaches is told instead
 
     def test_an_xxh64_only_history_is_hash_not_stored_for_every_file(self, store, tmp_path):
         upload_tree(store.bucket("bkt"), sealed(tmp_path, algorithms=("xxh64",)), URL.prefix)
