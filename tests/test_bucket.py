@@ -1,6 +1,7 @@
 """
 mhl_suite.bucket over the in-process fake store: the listing as the tree the
-engines walk, verify's findings from metadata alone, and generate's appended
+engines walk, verify's and diff's findings from metadata alone, the schema
+check and flatten over the mirrored manifests, and generate's appended
 generations with their push rules. Histories are written by the real engine
 on a local tree and "uploaded" into the fake bucket.
 """
@@ -14,11 +15,15 @@ import pytest
 
 from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.ascmhl_generate import GenerateOptions, generate_ascmhl
-from mhl_suite.ascmhl_history import load_history
+from mhl_suite.ascmhl_history import HistoryError, load_history, verify_ascmhl
 from mhl_suite.bucket import (
     BucketTree,
+    diff_bucket,
+    flatten_bucket,
+    flatten_bucket_subset,
     generate_bucket,
     generate_bucket_subset,
+    schema_check_bucket,
     seal_bucket,
     verify_bucket,
     verify_bucket_subset,
@@ -751,3 +756,177 @@ class TestSealBucket:
             seal_bucket(store, self.RAW, ["xxh64"])
         with pytest.raises(MhlError, match="only be sealed by md5"):
             seal_bucket(store, self.RAW, ["md5", "xxh64"])
+
+
+class TestDiffBucket:
+    """
+    `mhl diff gs://…`: the manifests diffed against the listing alone - names
+    and sizes through the walk seam, no digest read.
+    """
+
+    def _one(self, store, url, **kwargs):
+        ((label, kind, report),) = list(diff_bucket(store, url, **kwargs))
+        return label, kind, report
+
+    def test_a_clean_bucket_diffs_clean_whatever_its_digests(self, store, uploaded):
+        label, kind, report = self._one(store, URL)
+        assert (label, kind, report.code, report.entries) == ("gs://bkt/show/A001", "asc", 0, [])
+        # A composite upload carries no md5Hash: verify cannot check it, diff does not need to.
+        uploaded.put("show/A001/Clips/a.mov", b"aaaa", composite=True)
+        assert (self._one(store, URL)[2].code, one(store, URL)[1].code) == (0, 11)
+
+    def test_findings_are_the_drives_ranked_as_diff_ranks_them(self, store, uploaded):
+        uploaded.put("show/A001/Clips/extra.mov", b"ee")
+        _, _, report = self._one(store, URL)
+        assert (report.code, [(e.path, e.status) for e in report.entries]) == (21, [("Clips/extra.mov", Status.NEW)])
+        uploaded.put("show/A001/Clips/b.mov", b"bb")  # another size
+        _, _, report = self._one(store, URL)
+        entry = by_path(report)["Clips/b.mov"]
+        assert (report.code, failure_label(entry), entry.recorded_size, entry.actual_size) == (
+            13,
+            "size mismatch",
+            6,
+            2,
+        )
+        uploaded.delete("show/A001/notes.txt")
+        _, _, report = self._one(store, URL)
+        assert (report.code, by_path(report)["notes.txt"].status) == (10, Status.MISSING)
+
+    def test_a_recorded_directory_is_present_as_a_prefix_and_missing_without_one(self, store, tmp_path):
+        bucket = store.bucket("bkt")
+        upload_tree(bucket, sealed(tmp_path, directory_hashes=True), URL.prefix)
+        _, _, report = self._one(store, URL)
+        assert (report.code, report.entries) == (0, [])
+        for name in bucket.names("show/A001/Clips"):
+            bucket.delete(name)
+        _, _, report = self._one(store, URL)
+        missing = [(e.path, e.is_directory) for e in report.entries if e.status == Status.MISSING]
+        assert (report.code, missing) == (10, [("Clips/a.mov", False), ("Clips/b.mov", False), ("Clips", True)])
+
+    def test_a_classic_manifest_is_diffed_over_what_a_seal_of_the_prefix_records(self, store, tmp_path):
+        bucket = store.bucket("bkt")
+        upload_tree(bucket, classic_card(tmp_path), URL.prefix)
+        (manifest,) = (n for n in bucket.names(URL.prefix) if n.endswith(".mhl"))
+        label, kind, report = self._one(store, URL)
+        assert (label, kind, report.code, report.entries) == (f"gs://bkt/{manifest}", "classic", 0, [])
+        bucket.put("show/A001/Clips/scratch.tmp", b"t")
+        bucket.put("show/A001/.DS_Store", b"junk")  # OS junk, no unknown file
+        _, _, report = self._one(store, URL)
+        assert (report.code, [e.path for e in report.entries]) == (21, ["Clips/scratch.tmp"])
+        assert self._one(store, URL, exclude_patterns=("*.tmp",))[2].code == 0
+
+    def test_a_bucket_seal_diffs_clean_with_its_own_exclusions(self, store):
+        bucket = store.bucket("bkt")
+        for name, data in CARD.items():
+            bucket.put(f"show/RAW/{name}", data)
+        bucket.put("show/RAW/.DS_Store", b"junk")
+        raw = BucketUrl("bkt", "show/RAW")
+        outcome = seal_bucket(store, raw, exclude_patterns=("/notes.txt",))
+        label, kind, report = self._one(store, raw, exclude_patterns=("/notes.txt",))
+        assert (label, kind, report.code, report.entries) == (outcome.manifest, "classic", 0, [])
+        _, _, report = self._one(store, raw)  # without the seal's patterns the left-out object is unknown
+        assert (report.code, [e.path for e in report.entries]) == (21, ["notes.txt"])
+
+    def test_a_loose_asc_manifest_is_told_apart(self, store, tmp_path):
+        root = sealed(tmp_path)
+        (generation,) = (root / "ascmhl").glob("*.mhl")
+        store.bucket("bkt").put("show/A001/packinglist.mhl", generation.read_bytes())
+        _, kind, report = self._one(store, URL)
+        assert (kind, report.code) == ("standalone", 1)
+
+    def test_recursion_and_an_empty_prefix_follow_verify(self, store, tmp_path):
+        bucket = nested_show(store, tmp_path)
+        bucket.put("show/C/x.txt", b"xx")  # another size, in the classic card
+        results = list(diff_bucket(store, BucketUrl("bkt", "show"), recursive=True))
+        assert [(v.label[: len("gs://bkt/show/X")], v.kind, v.report.code) for v in results] == [
+            ("gs://bkt/show/C", "classic", 13),
+            ("gs://bkt/show/P", "asc", 0),
+        ]
+        found = []
+        assert list(diff_bucket(store, BucketUrl("bkt", "show"), on_nothing_found=found.append)) == []
+        assert found == [2]
+
+
+class TestSchemaCheckBucket:
+    """
+    `mhl xsd gs://…`: the mirrored manifests validated each on its own, named as
+    the objects they stand for.
+    """
+
+    def _check(self, store, url, **kwargs):
+        lines = []
+        codes = schema_check_bucket(store, url, emit=lines.append, **kwargs)
+        return codes, [(sl.label, sl.code) for sl in lines]
+
+    def test_validates_every_mirrored_file_naming_the_object(self, store, uploaded):
+        (manifest,) = manifests(uploaded, URL.prefix)
+        codes, lines = self._check(store, URL)
+        assert (codes, lines) == (
+            [0, 0],
+            [(f"gs://bkt/{manifest}", 0), (f"gs://bkt/{URL.prefix}/ascmhl/ascmhl_chain.xml", 0)],
+        )
+        uploaded.put(manifest, b"not xml at all")
+        codes, lines = self._check(store, URL)
+        assert (codes, lines[0]) == ([40, 0], (f"gs://bkt/{manifest}", 40))
+
+    def test_recursion_and_an_empty_prefix_follow_the_schema_walk(self, store, tmp_path):
+        nested_show(store, tmp_path)
+        codes, lines = self._check(store, BucketUrl("bkt", "show"), recursive=True)
+        assert codes == [0] * 6  # C's classic manifest; Card's two generations and chain; P's generation and chain
+        assert [label[len("gs://bkt/show/") :].split("/")[0] for label, _ in lines] == ["C", *["P"] * 5]
+        assert all(label.endswith((".mhl", ".xml")) for label, _ in lines)
+        found = []
+        assert self._check(store, BucketUrl("bkt", "show"), on_nothing_found=found.append) == ([], [])
+        assert found == [6]
+
+
+class TestFlattenBucket:
+    """
+    `mhl flatten gs://… DIR`: the mirrored History consolidated into a packing
+    list in a local directory; the bucket is only read.
+    """
+
+    def test_writes_a_packing_list_of_the_bucket_history_locally(self, store, uploaded, tmp_path):
+        out = tmp_path / "out"
+        result = flatten_bucket(store, URL, out)
+        assert (result.packinglist.parent, result.collection, result.subset) == (
+            out,
+            out / "ascmhl_collection.xml",
+            None,
+        )
+        assert re.fullmatch(r"packinglist__\d{4}-\d{2}-\d{2}_\d{6}Z\.mhl", result.packinglist.name)
+        text = result.packinglist.read_text("utf-8")
+        assert ("<process>flatten</process>" in text, 'filesystem="gcs"' in text) == (True, True)
+        assert result.collection.exists()
+        # The packing list stands for the data set wherever its bytes are: the
+        # local tree the bucket was filled from verifies against it.
+        report = verify_ascmhl(tmp_path / "local" / "A001", manifest=result.packinglist)
+        assert (report.code, sorted(e.path for e in report.entries)) == (0, sorted(CARD))
+        assert store.puts == []
+
+    def test_a_prefix_with_no_history_is_refused_naming_the_bucket(self, store, tmp_path):
+        store.bucket("bkt").put("show/RAW/x.mov", b"x")
+        with pytest.raises(HistoryError) as info:
+            flatten_bucket(store, BucketUrl("bkt", "show/RAW"), tmp_path / "out")
+        assert (str(info.value), info.value.code) == ("'gs://bkt/show/RAW' has no ASC MHL history", 30)
+        assert not (tmp_path / "out").exists()
+
+    def test_a_subset_consolidates_the_selected_records_of_the_closest_history(self, store, uploaded, tmp_path):
+        result = flatten_bucket_subset(store, ["gs://bkt/show/A001/Clips"], tmp_path / "out")
+        assert scope_label(result) == "subset: 2 of 3 files"
+        text = result.packinglist.read_text("utf-8")
+        assert ("Clips/a.mov" in text, "Clips/b.mov" in text, "notes.txt" in text) == (True, True, False)
+        uploaded.put("show/A001/stray.tmp", b"s")
+        with pytest.raises(
+            SubsetError, match=re.escape("'gs://bkt/show/A001/stray.tmp' is not recorded in the history")
+        ):
+            flatten_bucket_subset(store, ["gs://bkt/show/A001/stray.tmp"], tmp_path / "out")
+        with pytest.raises(SubsetError, match="is neither recorded in the history nor in the bucket"):
+            flatten_bucket_subset(store, ["gs://bkt/show/A001/Clips/zzz.mov"], tmp_path / "out")
+
+    def test_a_subset_spanning_two_histories_is_refused(self, store, uploaded, tmp_path):
+        nested_show(store, tmp_path)
+        urls = ["gs://bkt/show/A001/notes.txt", "gs://bkt/show/P/top.txt"]
+        with pytest.raises(SubsetError, match="the subset spans several: 'gs://bkt/show/A001', 'gs://bkt/show/P'"):
+            flatten_bucket_subset(store, urls, tmp_path / "out")
+        assert not (tmp_path / "out").exists()

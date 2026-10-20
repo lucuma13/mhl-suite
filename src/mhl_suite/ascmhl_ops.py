@@ -42,6 +42,7 @@ from mhl_suite.ascmhl_generate import (
 from mhl_suite.ascmhl_history import (
     ASCMHL_FOLDER,
     CHAIN_FILENAME,
+    DiskScan,
     History,
     HistoryError,
     IgnoreMatcher,
@@ -50,7 +51,6 @@ from mhl_suite.ascmhl_history import (
     load_manifest,
     merged_ignore_patterns,
     resolve_file,
-    scan_disk_files,
     scope_path,
 )
 from mhl_suite.osutils import (
@@ -58,14 +58,13 @@ from mhl_suite.osutils import (
     filename_timestamp,
     replace_file,
     resolve_on_disk,
-    seal_context,
     unreadable_message,
     walk_tree,
 )
+from mhl_suite.osutils import seal_context as volume_context
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import (
-    DiskIndex,
     ErrorKind,
     FileRecord,
     HashComparison,
@@ -80,8 +79,9 @@ from mhl_suite.verify import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from mhl_suite.osutils import TreeWalk
     from mhl_suite.subset import Subset
 
 COLLECTION_FILENAME = "ascmhl_collection.xml"
@@ -93,7 +93,11 @@ COLLECTION_FILENAME = "ascmhl_collection.xml"
 
 
 def diff_ascmhl(
-    root_path: "str | Path", *, history: "History | None" = None, manifest: "str | Path | None" = None
+    root_path: "str | Path",
+    *,
+    history: "History | None" = None,
+    manifest: "str | Path | None" = None,
+    walk: "TreeWalk | None" = None,
 ) -> VerifyReport:
     """
     Diff (spec 5.6.3) the media directory rooted at `root_path` against its
@@ -117,22 +121,21 @@ def diff_ascmhl(
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)
-
-    disk = DiskIndex()
-    for rel, abs_path, stat_result in scan_disk_files(root, ignore, disk.on_skip):
-        disk.add(rel, abs_path, stat_result.st_size)
+    disk = DiskScan(root, ignore, walk)
 
     files = [FileRecord(path=r.path, recorded_size=r.size) for r in recorded if not r.is_directory]
     entries = diff_records(root, files, disk)
 
-    # Recorded directories (directory hashes) can only be missing. Byte-exact
-    # first; the NFC fallback only while no other record shares the identity.
+    # Recorded directories (directory hashes) can only be missing: the walked
+    # directories are consulted first, then the disk - byte-exact, with the NFC
+    # fallback only while no other record shares the identity.
     recorded_identities = Counter(unicodedata.normalize("NFC", r.path) for r in recorded)
     dir_index: dict[str, dict[str, str | None]] = {}
     entries.extend(
         VerifyEntry(path=r.path, status=Status.MISSING, is_directory=True)
         for r in recorded
         if r.is_directory
+        and r.path not in disk.dirs
         and resolve_on_disk(
             str(root),
             r.path.replace("/", os.sep),
@@ -408,7 +411,7 @@ def record_rename_ascmhl(plan: AscmhlRenamePlan) -> "tuple[Path, Callable[[], No
         process="in-place",
         ignore_patterns=merged_ignore_patterns(history.latest_ignore_patterns()),
         records=plan.records,
-        seal_context=seal_context(os.fspath(history.root)),
+        seal_context=volume_context(os.fspath(history.root)),
     )
     existed = target.exists()
     try:
@@ -449,7 +452,11 @@ class FlattenResult:
 
 
 def flatten_ascmhl(
-    root_path: "str | Path", destination: "str | Path", *, subset: "Subset | None" = None
+    root_path: "str | Path",
+    destination: "str | Path",
+    *,
+    subset: "Subset | None" = None,
+    seal_context: "Mapping[str, str] | None" = None,
 ) -> FlattenResult:
     """
     Consolidate the history rooted at `root_path` (nested histories included)
@@ -463,7 +470,10 @@ def flatten_ascmhl(
 
     `subset` narrows the packing list to the recorded files it covers, matched
     against the records alone. A subset path matching no record raises
-    SubsetError before anything is written.
+    SubsetError before anything is written. `seal_context`, when given, is
+    recorded as the packing list's sealcontext instead of the source history's
+    own volume facts (osutils.seal_context) - a History read from a mirror of a
+    bucket names the bucket, not the mirror.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     history = load_history(root)  # chain gate; HistoryError propagates
@@ -491,7 +501,7 @@ def flatten_ascmhl(
         records=records,  # the writer orders <hashes> (mhl_suite.sorting)
         # Context of the *source* history's volume - the packing list's paths
         # were read there, not at the destination it is written to.
-        seal_context=seal_context(os.fspath(history.root)),
+        seal_context=dict(seal_context) if seal_context is not None else volume_context(os.fspath(history.root)),
     )
     try:
         write_manifest(packinglist, manifest)

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import BinaryIO
 
+    from mhl_suite.osutils import TreeWalk
     from mhl_suite.subset import Subset
     from mhl_suite.verify import Digests
 
@@ -321,7 +322,11 @@ def verify_classic(
 
 
 def diff_classic(
-    mhl_file: str, *, parsed: "ParsedManifest | None" = None, exclude_patterns: "Sequence[str]" = ()
+    mhl_file: str,
+    *,
+    parsed: "ParsedManifest | None" = None,
+    exclude_patterns: "Sequence[str]" = (),
+    walk: "TreeWalk | None" = None,
 ) -> VerifyReport:
     """
     Diff `mhl_file` against the directory it lives in: missing files, unknown
@@ -332,7 +337,8 @@ def diff_classic(
     that directory records (classic_seal.sealable_files: OS metadata, this
     manifest itself and `exclude_patterns` excluded). A seal's exclude patterns
     are only noted in its free-text <log>. A record without <size> is only
-    existence-checked.
+    existence-checked. `walk` is the walk seam (osutils.TreeWalk): the
+    filesystem walk, or a bucket's listing.
     """
     if parsed is None:
         parsed = parse_classic_manifest(mhl_file)
@@ -340,7 +346,7 @@ def diff_classic(
     base = os.path.dirname(mhl_path)
 
     disk = verify_core.DiskIndex()
-    for abs_path, rel, stat_result in sealable_files(base, mhl_path, disk.on_skip, exclude_patterns):
+    for abs_path, rel, stat_result in sealable_files(base, mhl_path, disk.on_skip, exclude_patterns, walk=walk):
         disk.add(rel, abs_path, stat_result.st_size)
     entries = verify_core.diff_records(base, parsed.records, disk)
     entries.sort(key=lambda e: sort_key(e.path))

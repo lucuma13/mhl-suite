@@ -1,9 +1,10 @@
 """
-`mhl verify` and `mhl generate` on a bucket prefix: the manifests under
-`gs://bucket/prefix` verified against the objects beneath them from their
-metadata alone, (generate asc) a generation appended to the History recording
-what was compared, and (generate classic) a classic MHL of the objects written
-at the prefix. No media byte is ever moved.
+`mhl verify`, `diff`, `xsd`, `flatten` and `generate` on a bucket prefix: the
+manifests under `gs://bucket/prefix` verified or diffed against the objects
+beneath them from their metadata alone, validated against the schemas,
+consolidated into a local packing list, (generate asc) a generation appended to
+the History recording what was compared, and (generate classic) a classic MHL
+of the objects written at the prefix. No media byte is ever moved.
 
 How it maps onto the engines - two seams, no second verify:
 
@@ -11,11 +12,12 @@ How it maps onto the engines - two seams, no second verify:
      the prefix into a temp directory at its relative place; discovery and
      load_history() then see the manifests as on disk, nested Histories
      included, and the chain gate (spec 5.4) runs first exactly as it does for a
-     drive.
+     drive. xsd and flatten read nothing else.
   2. The walk seam. BucketTree builds, from the listing, the same DirNode tree
      osutils.walk_tree builds from a directory - files with synthesised stats
      (size, mtime), listing prefixes as directories - rooted at the mirror, so
      the resolver, the ignore rules and the completeness pass run untouched.
+     diff needs nothing beyond it.
   3. The hash seam. BucketTree.digests answers each resolved path with the
      object's md5 (the only MHL algorithm GCS computes); an object with no
      md5Hash raises OSError there.
@@ -33,9 +35,9 @@ How it maps onto the engines - two seams, no second verify:
      md5-only and no-md5Hash rules apply.
   6. A subset (`--subset gs://bucket/…`) infers each URL's MHL by walking up its
      prefixes with discovery's own rule, the manifests met mirrored once, and
-     runs verify or generate per MHL over the listing narrowed to the URLs - the
-     tree doubling as the subset's names, so a URL that matches nothing is
-     refused before any comparison.
+     runs verify, generate or flatten per MHL over the listing narrowed to the
+     URLs - the tree doubling as the subset's names, so a URL that matches
+     nothing is refused before any comparison.
 """
 
 import contextlib
@@ -52,18 +54,27 @@ from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ALGORITHMS
 from mhl_suite.ascmhl_generate import AscmhlGenerateError, GenerateOptions, GenerateResult, generate_ascmhl
 from mhl_suite.ascmhl_history import ASCMHL_FOLDER, CHAIN_FILENAME, verify_ascmhl
-from mhl_suite.classic_seal import SealError, SealResult, exclude_spec, exclusion_note, seal_classic_records
+from mhl_suite.ascmhl_ops import FlattenResult, diff_ascmhl, flatten_ascmhl
+from mhl_suite.classic_seal import SealError, SealResult, exclusion_note, seal_classic_records, sealable_files
 from mhl_suite.classic_verify import (
     AscManifestError,
     MalformedManifestError,
     NotManifestError,
     UnreadableManifestError,
+    diff_classic,
     verify_classic,
 )
-from mhl_suite.discovery import AscmhlHistory, DiskLevels, discover, infer_subset_groups, item_root
+from mhl_suite.discovery import (
+    AscmhlHistory,
+    DiskLevels,
+    discover,
+    infer_subset_groups,
+    item_root,
+    schema_check_file,
+    schema_targets,
+)
 from mhl_suite.errors import MhlError
 from mhl_suite.gcloud import BucketEntry, BucketUrl, PreconditionFailed
-from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import DirNode, relative_posix, seal_context
 from mhl_suite.record import HashEntry, MediaRecord, file_dates, iso_timestamp
 from mhl_suite.subset import Subset, SubsetError
@@ -72,7 +83,7 @@ from mhl_suite.verify import DiskIndex, VerifyReport
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterator, Sequence
 
-    from mhl_suite.discovery import DiscoveredItem, VerifiedKind
+    from mhl_suite.discovery import DiscoveredItem, StatusLine, VerifiedKind
     from mhl_suite.gcloud import Store
     from mhl_suite.hashing import Hasher
     from mhl_suite.osutils import OnSkip
@@ -560,13 +571,62 @@ def _bucket_subset(url: BucketUrl, tree: BucketTree, typed: "list[str]") -> "Sub
 
 class BucketVerification(NamedTuple):
     """
-    One manifest of a bucket verified: what it is called, what kind it is, and
-    the report.
+    One manifest of a bucket verified or diffed: what it is called, what kind
+    it is, and the report.
     """
 
     label: str  # the bucket URL of the History's root, or of the classic manifest object
     kind: "VerifiedKind"
     report: VerifyReport
+
+
+def _manifests_at(
+    store: "Store",
+    url: BucketUrl,
+    *,
+    recursive: bool,
+    on_phase: "Callable[[str], None] | None",
+    on_nothing_found: "Callable[[int], None] | None",
+) -> "Generator[tuple[Path, BucketTree, DiscoveredItem]]":
+    """
+    The manifests at `url` - discovery's rule over the mirror: the History
+    rooted at the prefix and the classic manifests directly under it, and with
+    `recursive` every one beneath it (nested Histories folded into their
+    parent) - each with the mirror root and the tree over the listing, in path
+    order. The mirror lives while the generator does.
+
+    A prefix holding no manifest where it was looked yields nothing, as
+    discovery finds nothing in such a directory, and `on_nothing_found` is told
+    how many a recursive search finds (0 with `recursive`) - what -r would
+    reach, counted in the mirror, which holds every manifest beneath the prefix.
+    """
+    with _mirror(store, url, on_phase) as (root, tree):
+        items = discover(root, recursive=recursive)
+        if not items:
+            if on_nothing_found is not None:
+                on_nothing_found(0 if recursive else len(discover(root, recursive=True)))
+            return
+        _phase(on_phase, "comparing…")
+        for item in items:
+            yield root, tree, item
+
+
+def _label(url: BucketUrl, root: Path, item: "DiscoveredItem") -> str:
+    """
+    What an item of the mirror at `root` is called: the URL of a History's root,
+    or of a classic manifest object.
+    """
+    if isinstance(item, AscmhlHistory):
+        return str(url.join(relative_posix(os.fspath(item.root), os.fspath(root))))
+    return url.object_url(relative_posix(os.fspath(item.path), os.fspath(root)))
+
+
+def _rebased(report: VerifyReport, root: Path, url: BucketUrl) -> VerifyReport:
+    """
+    `report` with its notices naming the bucket instead of the mirror at `root`.
+    """
+    report.notices = [_rebase(notice, root, url) for notice in report.notices]
+    return report
 
 
 def verify_bucket(
@@ -578,39 +638,43 @@ def verify_bucket(
     on_nothing_found: "Callable[[int], None] | None" = None,
 ) -> "Generator[BucketVerification]":
     """
-    Verify the manifests at `url` against the objects under it - discovery's
-    rule over the mirror: the History rooted at the prefix and the classic
-    manifests directly under it, and with `recursive` every one beneath it
-    (nested Histories folded into their parent) - yielding one
+    Verify the manifests at `url` against the objects under it, yielding one
     BucketVerification per manifest, in path order. Reports read as a drive's:
     paths relative to the manifest, notices naming the bucket.
-
-    A prefix holding no manifest where it was looked yields nothing, as
-    discovery finds nothing in such a directory, and `on_nothing_found` is told
-    how many a recursive search finds (0 with `recursive`) - what -r would
-    reach, counted in the mirror, which holds every manifest beneath the prefix.
-
-    A classic manifest is verified by the same engine through the resolve and
-    digest seams (classic_verify.verify_classic): its records found among the
-    objects, its md5 compared with theirs. One that cannot be read as a manifest
-    is reported as discovery reports it on a drive.
     """
-    with _mirror(store, url, on_phase) as (root, tree):
-        items = discover(root, recursive=recursive)
-        if not items:
-            if on_nothing_found is not None:
-                on_nothing_found(0 if recursive else len(discover(root, recursive=True)))
-            return
-        _phase(on_phase, "comparing…")
-        for item in items:
-            if isinstance(item, AscmhlHistory):
-                report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests)
-                label, kind = str(url.join(relative_posix(os.fspath(item.root), os.fspath(root)))), "asc"
-            else:
-                report, kind = _verify_classic_object(tree, item.path)
-                label = url.object_url(relative_posix(os.fspath(item.path), os.fspath(root)))
-            report.notices = [_rebase(notice, root, url) for notice in report.notices]
-            yield BucketVerification(label, kind, report)
+    passes = _manifests_at(store, url, recursive=recursive, on_phase=on_phase, on_nothing_found=on_nothing_found)
+    for root, tree, item in passes:
+        if isinstance(item, AscmhlHistory):
+            report, kind = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests), "asc"
+        else:
+            report, kind = _verify_classic_object(tree, item.path)
+        yield BucketVerification(_label(url, root, item), kind, _rebased(report, root, url))
+
+
+def diff_bucket(
+    store: "Store",
+    url: BucketUrl,
+    *,
+    recursive: bool = False,
+    exclude_patterns: "Sequence[str]" = (),
+    on_phase: "Callable[[str], None] | None" = None,
+    on_nothing_found: "Callable[[int], None] | None" = None,
+) -> "Generator[BucketVerification]":
+    """
+    Diff the manifests at `url` against the objects under it - the manifests
+    verify_bucket takes, each diffed alone: unknown objects, missing ones and
+    recorded sizes that differ, judged from the listing alone. No digest is
+    read, so an object with no md5Hash is diffed like any other.
+    `exclude_patterns` apply to classic manifests, as `diff -e` does on a drive;
+    a History keeps its recorded ignore patterns.
+    """
+    passes = _manifests_at(store, url, recursive=recursive, on_phase=on_phase, on_nothing_found=on_nothing_found)
+    for root, tree, item in passes:
+        if isinstance(item, AscmhlHistory):
+            report, kind = diff_ascmhl(item.root, walk=tree.walk), "asc"
+        else:
+            report, kind = _diff_classic_object(tree, item.path, exclude_patterns)
+        yield BucketVerification(_label(url, root, item), kind, _rebased(report, root, url))
 
 
 def verify_bucket_subset(
@@ -635,27 +699,18 @@ def verify_bucket_subset(
             else:
                 report, kind = _verify_classic_object(tree, item.path, subset)
                 label = url.object_url(item.path.name)
-            report.notices = [_rebase(notice, item_root(item), url) for notice in report.notices]
-            yield BucketVerification(label, kind, report)
+            yield BucketVerification(label, kind, _rebased(report, item_root(item), url))
 
 
-def _verify_classic_object(
-    tree: BucketTree, manifest: Path, subset: "Subset | None" = None
-) -> "tuple[VerifyReport, VerifiedKind]":
+def _classic_report(run: "Callable[[], VerifyReport]") -> "tuple[VerifyReport, VerifiedKind]":
     """
-    One classic manifest of the mirror verified against the objects, or the
-    report that says why it could not be: not a manifest / unreadable (1),
+    The report `run` makes of one classic manifest of the mirror, or the one
+    that says why it could not be read as one: not a manifest / unreadable (1),
     malformed XML (40), a standalone ASC MHL manifest (1, with the --root hint
     a drive gets - not available for a bucket, so the kind says what it is).
     """
     try:
-        report = verify_classic(
-            os.fspath(manifest),
-            algorithm=[MD5],
-            resolved=tree.resolver(manifest.parent),
-            digests=tree.digests,
-            subset=subset,
-        )
+        return run(), "classic"
     except AscManifestError:
         return VerifyReport(code=ExitCode.ERROR), "standalone"
     except MalformedManifestError as exc:
@@ -664,7 +719,126 @@ def _verify_classic_object(
         return VerifyReport(code=ExitCode.ERROR), "classic"
     except UnreadableManifestError as exc:
         return VerifyReport(code=ExitCode.ERROR, notices=[str(exc)]), "classic"
-    return report, "classic"
+
+
+def _verify_classic_object(
+    tree: BucketTree, manifest: Path, subset: "Subset | None" = None
+) -> "tuple[VerifyReport, VerifiedKind]":
+    """
+    One classic manifest of the mirror verified against the objects through the
+    resolve and digest seams.
+    """
+    return _classic_report(
+        lambda: verify_classic(
+            os.fspath(manifest),
+            algorithm=[MD5],
+            resolved=tree.resolver(manifest.parent),
+            digests=tree.digests,
+            subset=subset,
+        )
+    )
+
+
+def _diff_classic_object(
+    tree: BucketTree, manifest: Path, exclude_patterns: "Sequence[str]"
+) -> "tuple[VerifyReport, VerifiedKind]":
+    """
+    One classic manifest of the mirror diffed against the objects through the
+    walk seam.
+    """
+    return _classic_report(lambda: diff_classic(os.fspath(manifest), exclude_patterns=exclude_patterns, walk=tree.walk))
+
+
+# -----------------------------------------------------------------------------
+# xsd
+# -----------------------------------------------------------------------------
+
+
+def schema_check_bucket(
+    store: "Store",
+    url: BucketUrl,
+    *,
+    recursive: bool = False,
+    emit: "Callable[[StatusLine], None] | None" = None,
+    on_phase: "Callable[[str], None] | None" = None,
+    on_nothing_found: "Callable[[int], None] | None" = None,
+) -> list[int]:
+    """
+    Validate the MHL files at `url` against the XSD each one's kind calls for -
+    discovery's schema rule over the mirror: the manifests directly at the
+    prefix and in its History folder, with `recursive` every one beneath it,
+    each on its own - emitting one StatusLine per file naming the object, and
+    returning their codes in path order. A prefix holding none where it was
+    looked returns nothing and tells `on_nothing_found` what -r would reach, as
+    verify_bucket does.
+    """
+    with _mirror(store, url, on_phase) as (root, _tree):
+        targets = schema_targets(root, recursive=recursive)
+        if not targets:
+            if on_nothing_found is not None:
+                on_nothing_found(0 if recursive else len(schema_targets(root, recursive=True)))
+            return []
+        _phase(on_phase, "validating…")
+        return [
+            schema_check_file(path, emit, label=url.object_url(relative_posix(os.fspath(path), os.fspath(root))))
+            for path in targets
+        ]
+
+
+# -----------------------------------------------------------------------------
+# flatten
+# -----------------------------------------------------------------------------
+
+
+def flatten_bucket(
+    store: "Store", url: BucketUrl, destination: "str | Path", *, on_phase: "Callable[[str], None] | None" = None
+) -> FlattenResult:
+    """
+    Consolidate the History rooted at `url` into a packing list in the local
+    directory `destination`, recorded in its ascmhl_collection.xml, as
+    flatten_ascmhl does from a directory. The bucket is not written to. Raises
+    ascmhl_history.HistoryError for a prefix with no History or a broken one,
+    re-addressed to the bucket, and whatever the store cannot do.
+    """
+    with _mirror(store, url, on_phase) as (root, _tree):
+        return _flatten_in_mirror(url, root, destination, on_phase)
+
+
+def flatten_bucket_subset(
+    store: "Store",
+    urls: "Sequence[str]",
+    destination: "str | Path",
+    *,
+    on_phase: "Callable[[str], None] | None" = None,
+) -> FlattenResult:
+    """
+    flatten --subset on a bucket: the History is the closest one above the URLs
+    - one History, as on a drive (SubsetError when they span several) - and the
+    packing list covers the records the URLs select.
+    """
+    with _subset_mirror(store, urls, on_phase, histories_only=True) as (levels, groups):
+        if len(groups) > 1:
+            roots = ", ".join(f"'{levels.url_of(item_root(item))}'" for item, _ in groups)
+            raise SubsetError(f"a packing list consolidates one ASC MHL history; the subset spans several: {roots}")
+        ((item, typed),) = groups
+        url, tree = levels.tree_for(item)
+        return _flatten_in_mirror(url, item_root(item), destination, on_phase, _bucket_subset(url, tree, typed))
+
+
+def _flatten_in_mirror(
+    url: BucketUrl,
+    root: Path,
+    destination: "str | Path",
+    on_phase: "Callable[[str], None] | None",
+    subset: "Subset | None" = None,
+) -> FlattenResult:
+    """One flatten of the mirrored History at `root` (the data set at `url`) into `destination`."""
+    _phase(on_phase, "consolidating…")
+    try:
+        return flatten_ascmhl(root, destination, subset=subset, seal_context=_bucket_context(root))
+    except MhlError as err:
+        _rebase_error(err, root, url)
+        raise
 
 
 # -----------------------------------------------------------------------------
@@ -774,7 +948,7 @@ def _generate_in_mirror(
     except MhlError as err:
         _rebase_error(err, root, url)
         raise
-    result.report.notices = [_rebase(notice, root, url) for notice in result.report.notices]
+    _rebased(result.report, root, url)
     generations = _push(store, url, root, tree, result.manifests_written, on_phase)
     return BucketGeneration(result, generations)
 
@@ -868,12 +1042,6 @@ def seal_bucket(
     if tuple(algorithms) not in ((), (MD5,)):
         raise SealError("a bucket can only be sealed by md5")
     output, below = _output_prefix(url, output)
-    spec = exclude_spec(exclude_patterns)
-
-    def _skip(abs_path: str, rel: str, is_dir: bool) -> bool:
-        return is_os_junk(os.path.basename(abs_path)) or (
-            spec is not None and spec.match_file(rel + "/" if is_dir else rel)
-        )
 
     with _mirror(store, url, on_phase, require_md5=True, below=below) as (root, tree):
         out_dir = root.parents[below.count("/")] if below else root
@@ -881,8 +1049,9 @@ def seal_bucket(
         digests = tree.precomputed()
         records = [
             MediaRecord(path=rel, size=st.st_size, last_modification_date=file_dates(st)[1], entries=digests[rel])
-            for node in tree.walk(os.fspath(root), skip=_skip).walk()
-            for _abs_path, rel, st in node.files
+            for _abs_path, rel, st in sealable_files(
+                os.fspath(root), None, exclude_patterns=exclude_patterns, walk=tree.walk
+            )
         ]
         provenance = "; ".join(
             p for p in (f"md5 from the object metadata of {url}", exclusion_note(exclude_patterns)) if p

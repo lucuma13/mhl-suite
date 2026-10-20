@@ -861,7 +861,7 @@ class TestRecordedSet:
 
 class TestDiskScanIdentityAmbiguity:
     """
-    _DiskScan's NFC-equivalence fallback refuses to guess: an identity carried
+    DiskScan's NFC-equivalence fallback refuses to guess: an identity carried
     by two coexisting walked names (possible only on a normalization-sensitive
     filesystem, so the scan is stubbed) matches nothing, and allow_fallback
     False restricts a lookup to literal bytes. Names are explicit escapes -
@@ -874,7 +874,7 @@ class TestDiskScanIdentityAmbiguity:
         monkeypatch.setattr(verify, "walk_tree", lambda root, skip, on_skip: tree)
         # A real (empty) matcher - the stub above never consults it.
         ignore = verify.IgnoreMatcher(verify.History(root=Path("/vol"), generations=[]))
-        return verify._DiskScan(Path("/vol"), ignore=ignore)
+        return verify.DiskScan(Path("/vol"), ignore=ignore)
 
     def test_coexisting_equivalents_tombstone_the_fallback(self, monkeypatch):
         nfd = "A\u030a.txt"  # A + combining ring

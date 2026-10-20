@@ -31,6 +31,7 @@ from mhl_suite.algorithms import CLASSIC_NAMES, FORMAT_ORDER, NULL_TAG, classic_
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import (
+    TreeWalk,
     colliding_identity_groups,
     current_username,
     discard,
@@ -89,13 +90,16 @@ class SealResult:
 
 def sealable_files(
     root: str,
-    mhl_path: str,
+    mhl_path: "str | None",
     on_skip: "Callable[[str, str, bool], None] | None" = None,
     exclude_patterns: "Sequence[str]" = (),
+    *,
+    walk: "TreeWalk | None" = None,
 ) -> Iterator[tuple[str, str, os.stat_result]]:
     """
-    Walk `root` recursively (osutils.walk_tree) and yield (absolute_path, posix
-    rel, stat_result) for every file a classic seal of `root` records.
+    Walk `root` recursively (osutils.walk_tree, or `walk` - the walk seam) and
+    yield (absolute_path, posix rel, stat_result) for every file a classic seal
+    of `root` records.
 
     Order-agnostic: callers sort (mhl_suite.sorting.sort_key).
 
@@ -103,7 +107,8 @@ def sealable_files(
       * OS-generated metadata (see mhl_suite.ignorelist), which the system
         rewrites on its own and would break re-verification
       * paths matching `exclude_patterns` (gitignore syntax)
-      * `mhl_path`, the manifest itself (so we don't hash what we're writing)
+      * `mhl_path`, the manifest itself (so we don't hash what we're writing);
+        None when the manifest does not lie in the walked tree
       * whatever scan_directory skips: unreadable directories, entries that are
         not regular files, entries that vanish mid-walk
 
@@ -125,7 +130,7 @@ def sealable_files(
             return True
         return abs_path == mhl_path  # never hash the manifest being written
 
-    for node in walk_tree(root, skip=_skip, on_skip=on_skip).walk():
+    for node in (walk or walk_tree)(root, skip=_skip, on_skip=on_skip).walk():
         yield from node.files
 
 

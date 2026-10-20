@@ -855,7 +855,7 @@ def item_root(item: DiscoveredItem) -> Path:
     return item.path.parent if isinstance(item, ClassicManifest) else item.root
 
 
-def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -> int:
+def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None", *, label: "str | None" = None) -> int:
     """
     Validate exactly `path` against the XSD its kind calls for - a classic or
     ASC MHL manifest by its root element, a chain/collection .xml against the
@@ -870,7 +870,7 @@ def schema_check_file(path: Path, emit: "Callable[[StatusLine], None] | None") -
     else:
         code, lines = xsd_check.classic_schema_report(path)
         table = _CLASSICMHL_SCHEMA_RESULTS
-    _emit(emit, table, code, str(path), _findings(lines))
+    _emit(emit, table, code, label if label is not None else str(path), _findings(lines))
     return code
 
 
@@ -963,14 +963,20 @@ def _verify_ascmhl_item(
     return report.code, _manifest_result(item, report, _ASCMHL_VERIFY_RESULTS)
 
 
-# What a verify produced away from discovery stands for (mhl_suite.bucket):
-# an ASC MHL History, a classic manifest, or a standalone ASC MHL manifest met
-# where a classic one was expected - each with its discovered kind's table.
+# What a verify or diff produced away from discovery stands for
+# (mhl_suite.bucket): an ASC MHL History, a classic manifest, or a standalone
+# ASC MHL manifest met where a classic one was expected - each with its
+# discovered kind's table.
 VerifiedKind = Literal["asc", "classic", "standalone"]
 _KIND_TABLES: "dict[str, dict[int, tuple[str, str]]]" = {
     "asc": _ASCMHL_VERIFY_RESULTS,
     "classic": _CLASSICMHL_RESULTS,
     "standalone": _STANDALONE_ASC_RESULTS,
+}
+_DIFF_KIND_TABLES: "dict[str, dict[int, tuple[str, str]]]" = {
+    "asc": _DIFF_RESULTS,
+    "classic": _CLASSIC_DIFF_RESULTS,
+    "standalone": _STANDALONE_ASC_DIFF_RESULTS,
 }
 
 
@@ -980,6 +986,14 @@ def verify_status_line(report: VerifyReport, label: str, verbose: bool, kind: Ve
     rendered exactly as a discovered item of `kind` is.
     """
     return StatusLine(_KIND_TABLES[kind], report.code, _target(label, report), render_verify_tagged(report, verbose))
+
+
+def diff_status_line(report: VerifyReport, label: str, verbose: bool, kind: VerifiedKind = "asc") -> StatusLine:
+    """
+    The StatusLine of a diff whose report was produced away from discovery,
+    rendered exactly as a discovered item of `kind` is.
+    """
+    return StatusLine(_DIFF_KIND_TABLES[kind], report.code, label, render_diff_tagged(report, verbose))
 
 
 # -----------------------------------------------------------------------------

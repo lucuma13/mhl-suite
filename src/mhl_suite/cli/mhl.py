@@ -49,8 +49,12 @@ from mhl_suite.ascmhl_history import ASCMHL_FOLDER
 from mhl_suite.ascmhl_ops import enclosing_history_root, flatten_ascmhl
 from mhl_suite.bucket import (
     MD5,
+    diff_bucket,
+    flatten_bucket,
+    flatten_bucket_subset,
     generate_bucket,
     generate_bucket_subset,
+    schema_check_bucket,
     seal_bucket,
     verify_bucket,
     verify_bucket_subset,
@@ -80,6 +84,7 @@ from mhl_suite.discovery import (
     classic_mhls_in,
     classify,
     diff_item,
+    diff_status_line,
     discover,
     hashlist_dialect,
     infer_subset_targets,
@@ -132,6 +137,7 @@ from mhl_suite.verify import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
+    from mhl_suite.ascmhl_ops import FlattenResult
     from mhl_suite.bucket import BucketGeneration, BucketVerification
     from mhl_suite.cli.toolkit import Bar, ConsoleLike, NullBar
 
@@ -198,6 +204,11 @@ def _render_status(sl: StatusLine, console: "ConsoleLike | None" = None) -> None
 _VERIFY_HEADING = "🔎 Verifying… "
 _GENERATE_ASC_HEADING = "📝 Generating… "
 _GENERATE_CLASSIC_HEADING = "🔏 Generating… "
+# diff, xsd and flatten pace no bar on a drive; on a bucket their phase labels
+# (listing, reading the manifests) ride the same live line, cleared at the end.
+_DIFF_HEADING = "🔎 Diffing… "
+_XSD_HEADING = "📝 Validating… "
+_FLATTEN_HEADING = "📦 Flattening… "
 
 
 class _HashingHooks(NamedTuple):
@@ -234,16 +245,15 @@ def _hashing_progress(heading: str, path: str, verbose: bool) -> "Generator[_Has
 
 def walk_path(*, schema: bool = False, subset_hint: bool = False) -> "Callable[[str], Path]":
     """
-    argparse type= for the path verify, diff and xsd walk, resolved absolute. A
-    usage error when it does not exist or when it is a file that is not one of
-    the accepted types - with `subset_hint` (verify), pointing at --subset when
-    that file lies inside an ASC MHL history. A cloud URL is refused here.
+    argparse type= for the local path verify, diff and xsd walk, resolved
+    absolute. A usage error when it does not exist or when it is a file that is
+    not one of the accepted types - with `subset_hint` (verify), pointing at
+    --subset when that file lies inside an ASC MHL history.
     """
     accepted = (".mhl", ".xml") if schema else (".mhl",)
     what = "a .mhl or .xml file" if schema else "a .mhl file"
 
     def vet(value: str) -> Path:
-        _no_bucket(value)
         src = existing(value)
         if src.is_file() and src.suffix.lower() not in accepted and not is_chain_file(src):
             hint = _subset_hint(src) if subset_hint else None
@@ -267,9 +277,10 @@ def _subset_hint(path: Path) -> "str | None":
 def root_path(value: str) -> Path:
     """
     argparse type= for --root (verify, diff): an existing directory, resolved
-    absolute - the media a standalone ASC MHL manifest describes.
+    absolute - the media a standalone ASC MHL manifest describes. A bucket URL
+    is refused here.
     """
-    _no_bucket(value)
+    _no_bucket(value, "--root takes a directory")
     src = existing(value)
     if not src.is_dir():
         raise argparse.ArgumentTypeError(f"'{src}' is not a directory")
@@ -278,17 +289,16 @@ def root_path(value: str) -> Path:
 
 def history_path(verb: str) -> "Callable[[str], str]":
     """
-    argparse type= for the `path` of generate asc/flatten: the media directory
-    carrying an ASC MHL history - given directly, or by any of its generation
-    files. A directory is left to the engine, except that flatten refuses one
-    holding classic MHLs and no history; a classic manifest is refused by name.
-    generate asc takes a directory, so a file that is no manifest is reported as
-    not one. A cloud URL is refused here.
+    argparse type= for the local `path` of generate asc/flatten: the media
+    directory carrying an ASC MHL history - given directly, or by any of its
+    generation files. A directory is left to the engine, except that flatten
+    refuses one holding classic MHLs and no history; a classic manifest is
+    refused by name. generate asc takes a directory, so a file that is no
+    manifest is reported as not one.
     """
     only_asc = f"{verb} works on ASC MHL histories only"
 
     def vet(value: str) -> str:
-        _no_bucket(value)
         if not os.path.exists(value):
             raise argparse.ArgumentTypeError(not_found_message(value))
         if not os.path.isfile(value):
@@ -321,24 +331,25 @@ def history_path(verb: str) -> "Callable[[str], str]":
 # -----------------------------------------------------------------------------
 # GCS bucket targets
 # -----------------------------------------------------------------------------
-# verify and generate take a bucket prefix.
+# verify, diff, xsd, flatten and generate take a bucket prefix as their path;
+# every other argument that names a place refuses one, saying what it takes.
 
 
-def _bucket_refusal(value: str) -> str:
-    return f"'{value}' is a bucket URL; only `mhl verify` and `mhl generate` take one"
+def _bucket_refusal(value: str, clause: str) -> str:
+    return f"'{value}' is a bucket URL; {clause}"
 
 
-def _no_bucket(value: str) -> None:
+def _no_bucket(value: str, clause: str) -> None:
     """The usage error of an argparse type= that does not take a bucket URL."""
     if is_bucket_url(value):
-        raise argparse.ArgumentTypeError(_bucket_refusal(value))
+        raise argparse.ArgumentTypeError(_bucket_refusal(value, clause))
 
 
-def _refuse_buckets(parser: argparse.ArgumentParser, *values: "str | None") -> None:
+def _refuse_buckets(parser: argparse.ArgumentParser, clause: str, *values: "str | None") -> None:
     """The usage error of a verb whose plain-string arguments do not take a bucket URL."""
     for value in values:
         if value is not None and is_bucket_url(value):
-            parser.error(_bucket_refusal(value))
+            parser.error(_bucket_refusal(value, clause))
 
 
 def bucket_url(value: str) -> BucketUrl:
@@ -354,9 +365,24 @@ def verify_target(value: str) -> "Path | BucketUrl":
     return bucket_url(value) if is_bucket_url(value) else walk_path(subset_hint=True)(value)
 
 
+def diff_target(value: str) -> "Path | BucketUrl":
+    """argparse type= for diff's path: a bucket prefix, else walk_path's local path."""
+    return bucket_url(value) if is_bucket_url(value) else walk_path()(value)
+
+
+def xsd_target(value: str) -> "Path | BucketUrl":
+    """argparse type= for xsd's path: a bucket prefix, else walk_path's local path."""
+    return bucket_url(value) if is_bucket_url(value) else walk_path(schema=True)(value)
+
+
 def generate_target(value: str) -> "str | BucketUrl":
     """argparse type= for generate asc's path: a bucket prefix, else history_path's local one."""
     return bucket_url(value) if is_bucket_url(value) else history_path("generate asc")(value)
+
+
+def flatten_target(value: str) -> "str | BucketUrl":
+    """argparse type= for flatten's path: a bucket prefix, else history_path's local one."""
+    return bucket_url(value) if is_bucket_url(value) else history_path("flatten")(value)
 
 
 def classic_target(value: str) -> "str | BucketUrl":
@@ -681,7 +707,7 @@ def verify_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool) -> None
     if below:
         _warn_nothing_found(url, below[0])
     else:
-        _log_summary(exit_status, [], verbose=verbose)
+        _log_summary(exit_status, [], verbose=verbose, diff_cmd=_diff_command(url, None, recursive))
     sys.exit(exit_status)
 
 
@@ -715,6 +741,94 @@ def _verify_bucket_pass(run: "Callable[[Callable[[str], None]], Iterable[BucketV
             exit_status = _pass_code(exit_status, report.code)
         bar.finish(exit_status)
     return exit_status
+
+
+def diff_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool, patterns: tuple[str, ...]) -> None:
+    """
+    diff on a bucket prefix: the manifests verify takes there, each diffed
+    against the object listing (mhl_suite.bucket.diff_bucket) and rendered as a
+    local one is, the pass closed by diff's summary line and exit-code rule. A
+    prefix holding none gets a directory's warning, exit 0.
+    """
+    below: list[int] = []
+    codes: list[int] = []
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_DIFF_HEADING) as bar:
+            passes = diff_bucket(
+                store,
+                url,
+                recursive=recursive,
+                exclude_patterns=patterns,
+                on_phase=_phase_label(bar),
+                on_nothing_found=below.append,
+            )
+            for label, kind, report in passes:
+                _render_status(diff_status_line(report, label, verbose, kind), bar.console)
+                codes.append(report.code)
+            bar.finish(_pass_exit_status(codes))
+    except MhlError as e:
+        sys.exit(fail(e))
+    if below:
+        _warn_nothing_found(url, below[0])
+        sys.exit(0)
+    sys.exit(_close_diff(codes))
+
+
+def schema_check_bucket_prefix(url: BucketUrl, recursive: bool) -> int:
+    """
+    xsd on a bucket prefix: the MHL files there validated each on its own and
+    rendered as a local one is; the closing line and exit code are the schema
+    check's. A prefix holding none gets a directory's warning, exit 0.
+    """
+    below: list[int] = []
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_XSD_HEADING) as bar:
+            codes = schema_check_bucket(
+                store,
+                url,
+                recursive=recursive,
+                emit=lambda sl: _render_status(sl, bar.console),
+                on_phase=_phase_label(bar),
+                on_nothing_found=below.append,
+            )
+            bar.finish(next((code for code in codes if code), 0))
+    except MhlError as e:
+        sys.exit(fail(e))
+    if below:
+        _warn_nothing_found(url, below[0])
+        return 0
+    return _close_schema_check(codes)
+
+
+def flatten_bucket_prefix(url: BucketUrl, destination: str, verbose: bool) -> None:
+    """
+    flatten on a bucket prefix: the History there consolidated into a packing
+    list in the local directory `destination` (mhl_suite.bucket.flatten_bucket),
+    reported as a local flatten is.
+    """
+    try:
+        store = GcloudStore.resolve(url)
+        with live_bar(_FLATTEN_HEADING) as bar:
+            result = flatten_bucket(store, url, destination, on_phase=_phase_label(bar))
+    except MhlError as e:
+        sys.exit(fail(e))
+    _print_flatten(result, verbose)
+
+
+def flatten_bucket_urls(urls: "tuple[str, ...]", destination: str, verbose: bool) -> None:
+    """
+    `flatten --subset gs://…`: the History is the closest one above the URLs,
+    the packing list covers the records they select.
+    """
+    try:
+        store = GcloudStore.resolve(BucketUrl.parse(urls[0]))
+        with live_bar(_FLATTEN_HEADING) as bar:
+            result = flatten_bucket_subset(store, urls, destination, on_phase=_phase_label(bar))
+    except MhlError as e:
+        sys.exit(fail(e))
+    _print_flatten(result, verbose)
 
 
 # -----------------------------------------------------------------------------
@@ -890,7 +1004,7 @@ def _run_targets(
     return exit_status, manifest_results
 
 
-def _diff_command(src: Path, manifest: "Path | None", recursive: bool) -> str:
+def _diff_command(src: "Path | BucketUrl", manifest: "Path | None", recursive: bool) -> str:
     """The `mhl diff` invocation matching a verify pass's target."""
     if manifest is not None:
         return f"mhl diff {shlex.quote(str(manifest))} --root {shlex.quote(str(src))}"
@@ -905,6 +1019,14 @@ def _pass_code(exit_status: int, code: int) -> int:
     """
     if exit_status == 0 or (exit_status in WARNINGS and code != 0 and code not in WARNINGS):
         return code
+    return exit_status
+
+
+def _pass_exit_status(codes: "Iterable[int]") -> int:
+    """A pass's exit code over its items' codes, in order."""
+    exit_status = 0
+    for code in codes:
+        exit_status = _pass_code(exit_status, code)
     return exit_status
 
 
@@ -953,17 +1075,20 @@ def _schema_check(src: Path, recursive: bool) -> int:
     """
     Validate the MHL files at `src` (every one under it with `recursive`, or
     `src` itself) against the XSD its kind calls for, one status line per file
-    (see discovery.schema_targets). Returns the first non-zero code in path
-    order - verify's rule - with every file checked all the same.
+    (see discovery.schema_targets), every file checked all the same.
     """
     targets = schema_targets(src, recursive=recursive)
     if not targets:
         _warn_nothing_found(src, 0 if recursive else len(schema_targets(src, recursive=True)))
         return 0
-    exit_status = 0
-    for path in targets:
-        code = schema_check_file(path, emit=_render_status)
-        exit_status = exit_status or code
+    return _close_schema_check([schema_check_file(path, emit=_render_status) for path in targets])
+
+
+def _close_schema_check(codes: "list[int]") -> int:
+    """
+    The closing line of a schema check over its files' codes, and its exit code.
+    """
+    exit_status = next((code for code in codes if code), 0)
     if exit_status == 0:
         log_success("✨️ All MHL files are schema valid.")
     else:
@@ -1059,22 +1184,25 @@ def diff(
     Diff the MHLs at `src` - verify's discovery rule, or `src` against a
     standalone `manifest` - each alone: unknown, missing and size-differing
     files. `patterns` exclude paths from a classic manifest's unknown files, as
-    a `generate classic -e` left them out. Exits with the first non-zero code (unknown
-    files, a warning, yield to a later failure); the closing line tells found
-    differences from items that could not be diffed at all.
+    a `generate classic -e` left them out. Exits with the pass's code.
     """
     items = _pass_items(src, recursive, manifest)
     if not items:
         sys.exit(0)
     if patterns and any(isinstance(item, AscmhlHistory | StandaloneManifest) for item in items):
         _notice("exclude patterns apply to classic MHLs only; ASC MHLs use their recorded ignore patterns")
-    exit_status = 0
-    differences = undiffable = False
-    for item in items:
-        code = diff_item(item, verbose, emit=_render_status, exclude_patterns=patterns)
-        exit_status = _pass_code(exit_status, code)
-        differences = differences or code in _DIFF_FINDING_CODES
-        undiffable = undiffable or code not in (ExitCode.OK, ExitCode.NEW_FILES, *_DIFF_FINDING_CODES)
+    sys.exit(_close_diff([diff_item(item, verbose, emit=_render_status, exclude_patterns=patterns) for item in items]))
+
+
+def _close_diff(codes: "list[int]") -> int:
+    """
+    The closing line of a diff pass over its items' codes, and its exit code:
+    the first non-zero one. The line tells found differences from items that
+    could not be diffed at all.
+    """
+    exit_status = _pass_exit_status(codes)
+    differences = any(code in _DIFF_FINDING_CODES for code in codes)
+    undiffable = any(code not in (ExitCode.OK, ExitCode.NEW_FILES, *_DIFF_FINDING_CODES) for code in codes)
     if exit_status == 0:
         log_success("✨️ No differences found.")
     elif exit_status == ExitCode.NEW_FILES:
@@ -1085,7 +1213,7 @@ def diff(
         log_error("❌ Some MHL files could not be diffed. See details above.")
     else:
         log_error("❌ Differences found for some of the MHL files. See details above.")
-    sys.exit(exit_status)
+    return exit_status
 
 
 def flatten(path: str, destination: str, verbose: bool, subset: "Subset | None" = None) -> None:
@@ -1097,6 +1225,14 @@ def flatten(path: str, destination: str, verbose: bool, subset: "Subset | None" 
         result = flatten_ascmhl(path, destination, subset=subset)
     except MhlError as e:
         sys.exit(fail(e))
+    _print_flatten(result, verbose)
+
+
+def _print_flatten(result: "FlattenResult", verbose: bool) -> None:
+    """
+    What a flatten wrote: the packing list (and its subset), the collection
+    under -v.
+    """
     label = "" if result.subset is None else f" ({result.subset.label})"
     print(f"Created packing list: {result.packinglist}{label}")
     if verbose:
@@ -1571,7 +1707,13 @@ def _add_parsers(
 
     verify_p = subparsers.add_parser("verify", help="verify MHLs, read-only (both dialects)", parents=[global_opts])
     _add_walk_arguments(
-        verify_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes", buckets=True
+        verify_p,
+        path_type=verify_target,
+        path_help="an MHL file, a directory whose MHLs to take, "
+        "or a bucket prefix (gs://bucket/prefix) whose MHLs to verify from object metadata; "
+        "omitted with --subset, which infers each path's MHL",
+        optional=True,
+        root_help="the directory a standalone ASC MHL manifest describes",
     )
     verify_p.add_argument(
         "-a",
@@ -1596,7 +1738,13 @@ def _add_parsers(
         help="report unknown, missing and size-differing files, no hashing (both dialects)",
         parents=[global_opts],
     )
-    _add_walk_arguments(diff_p, schema=False, root_help="the directory a standalone ASC MHL manifest describes")
+    _add_walk_arguments(
+        diff_p,
+        path_type=diff_target,
+        path_help="an MHL file, a directory whose MHLs to take, "
+        "or a bucket prefix (gs://bucket/prefix) whose MHLs to diff against the object listing",
+        root_help="the directory a standalone ASC MHL manifest describes",
+    )
     add_exclude_arguments(diff_p, help_suffix=", as given to generate classic (classic MHLs only)")
     diff_p.set_defaults(func=lambda a: _diff_args(diff_p, a))
 
@@ -1607,21 +1755,29 @@ def _add_parsers(
         "path",
         nargs="?",
         default=None,
-        type=history_path("flatten"),
-        help="directory carrying an ascmhl history, or a generation .mhl; omitted with --subset, which infers it",
+        type=flatten_target,
+        help="directory carrying an ascmhl history, a generation .mhl, or a bucket prefix (gs://bucket/prefix); "
+        "omitted with --subset, which infers it",
     )
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
     add_subset_argument(flatten_p, "consolidate only this file or directory, from the closest history holding it")
 
     def run_flatten(a: argparse.Namespace) -> None:
-        _refuse_buckets(flatten_p, a.destination, *a.subset)
+        _refuse_buckets(flatten_p, "flatten writes the packing list into a directory", a.destination)
         if a.subset:
+            bucket = _bucket_subset(flatten_p, a)
             if a.path is not None:
                 _subset_path_refusal(flatten_p, "flatten", a, tail=a.destination)
+            if bucket:
+                flatten_bucket_urls(tuple(a.subset), a.destination, a.verbose)
+                return
             flatten_subset(tuple(a.subset), a.destination, a.verbose)
             return
         if a.path is None:
             flatten_p.error(_REQUIRED_PATH)
+        if isinstance(a.path, BucketUrl):
+            flatten_bucket_prefix(a.path, a.destination, a.verbose)
+            return
         flatten(a.path, a.destination, a.verbose)
 
     flatten_p.set_defaults(func=run_flatten)
@@ -1680,50 +1836,42 @@ def _add_parsers(
     rename_p.add_argument("new", help="new path")
 
     def run_rename(a: argparse.Namespace) -> None:
-        _refuse_buckets(rename_p, a.old, a.new)
+        _refuse_buckets(rename_p, "mhl rename does not take one", a.old, a.new)
         rename(a.old, a.new, a.verbose)
 
     rename_p.set_defaults(func=run_rename)
 
     xsd_p = subparsers.add_parser("xsd", help="validate against the XML Schema Definition", parents=[global_opts])
-    _add_walk_arguments(xsd_p, schema=True)
-    xsd_p.set_defaults(func=lambda a: sys.exit(_schema_check(a.path, a.recursive)))
+    _add_walk_arguments(
+        xsd_p,
+        path_type=xsd_target,
+        path_help="a .mhl manifest or ascmhl_chain/collection .xml, a directory whose MHL files to check, "
+        "or a bucket prefix (gs://bucket/prefix)",
+    )
+    xsd_p.set_defaults(func=lambda a: sys.exit(_xsd_exit_status(a)))
 
     return {"generate asc": generate_asc_p, "generate classic": generate_classic_p, "verify": verify_p}
 
 
 def _add_walk_arguments(
-    parser: argparse.ArgumentParser, *, schema: bool, root_help: "str | None" = None, buckets: bool = False
+    parser: argparse.ArgumentParser,
+    *,
+    path_type: "Callable[[str], object]",
+    path_help: str,
+    optional: bool = False,
+    root_help: "str | None" = None,
 ) -> None:
     """
-    The path and discovery options of verify, diff and xsd: a named
-    file is that file, a directory the MHLs whose scope it is, and --recursive
-    every one under it. --root (verify, diff) names the media a standalone ASC
-    MHL manifest describes. With `buckets` (verify) the path may be a
-    gs://bucket/prefix.
+    The path and discovery options of verify, diff and xsd - one rule: a named
+    file is that file, a directory (or a bucket prefix) the MHLs whose scope it
+    is, and --recursive every one under it. `path_type` vets the verb's path;
+    `optional` (verify) lets --subset stand in for it. --root (verify, diff)
+    names the media a standalone ASC MHL manifest describes.
     """
-    if schema:
-        parser.add_argument(
-            "path",
-            type=walk_path(schema=True),
-            help="a .mhl manifest or ascmhl_chain/collection .xml, or a directory whose MHL files to check",
-        )
-    elif buckets:
-        parser.add_argument(
-            "path",
-            nargs="?",
-            default=None,
-            type=verify_target,
-            help="an MHL file, a directory whose MHLs to take, "
-            "or a bucket prefix (gs://bucket/prefix) whose ASC MHL History to verify from object metadata; "
-            "omitted with --subset, which infers each path's MHL",
-        )
+    if optional:
+        parser.add_argument("path", nargs="?", default=None, type=path_type, help=path_help)
     else:
-        parser.add_argument(
-            "path",
-            type=walk_path(),
-            help="an MHL file, or a directory whose MHLs to take",
-        )
+        parser.add_argument("path", type=path_type, help=path_help)
     parser.add_argument("-r", "--recursive", action="store_true", help="search the directory's whole tree for MHLs")
     if root_help is not None:
         parser.add_argument("--root", default=None, metavar="DIR", type=root_path, help=root_help)
@@ -1747,6 +1895,7 @@ def _standalone_pair(parser: argparse.ArgumentParser, a: argparse.Namespace) -> 
 
 _BUCKET_MD5_ONLY = "a bucket can only be verified by md5, the one MHL format GCS computes"
 _BUCKET_SEAL_MD5_ONLY = "a bucket can only be sealed by md5, the one MHL format GCS computes"
+_BUCKET_ROOT = "--root pairs a standalone manifest with a local directory; a bucket prefix holds its History"
 
 # What --subset cannot be combined with, and why (spec 5.6.4's select subset is
 # a run over files - on a drive or in a bucket - whose MHLs are inferred from
@@ -1824,7 +1973,7 @@ def _verify_bucket_options(parser: argparse.ArgumentParser, a: argparse.Namespac
     nothing.
     """
     if a.root is not None:
-        parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
+        parser.error(_BUCKET_ROOT)
     if a.report:
         parser.error("--report writes the report into the verified directory; a bucket has none")
     if a.directory_hashes:
@@ -1871,7 +2020,7 @@ def _verify_subset_args(parser: argparse.ArgumentParser, a: argparse.Namespace) 
                 "--root pairs a standalone ASC MHL manifest with the directory it describes; name the manifest"
             )
         if isinstance(a.path, BucketUrl):
-            parser.error("--root pairs a standalone manifest with a local directory; a bucket prefix holds its History")
+            parser.error(_BUCKET_ROOT)
         root, manifest = _standalone_pair(parser, a)
         standalone = (root, cast("Path", manifest))
     elif a.path is not None:
@@ -1914,12 +2063,23 @@ def _generate_bucket_options(
 
 
 def _diff_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    if isinstance(a.path, BucketUrl):
+        if a.root is not None:
+            parser.error(_BUCKET_ROOT)
+        diff_bucket_prefix(a.path, a.verbose, a.recursive, tuple(a.exclude))
+        return
     src, manifest = _standalone_pair(parser, a)
     diff(src, a.verbose, manifest, a.recursive, tuple(a.exclude))
 
 
+def _xsd_exit_status(a: argparse.Namespace) -> int:
+    if isinstance(a.path, BucketUrl):
+        return schema_check_bucket_prefix(a.path, a.recursive)
+    return _schema_check(a.path, a.recursive)
+
+
 def _refactor_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
-    _refuse_buckets(parser, *a.source, a.root, getattr(a, "output_dir", None))
+    _refuse_buckets(parser, "mhl refactor does not take one", *a.source, a.root, getattr(a, "output_dir", None))
     patterns = tuple(a.exclude) if a.dialect == "classic" else ()
     try:
         kinds = [source_kind(source).kind for source in a.source]

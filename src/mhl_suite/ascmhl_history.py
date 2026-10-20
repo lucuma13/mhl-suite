@@ -894,28 +894,6 @@ def history_byte_total(history: History) -> int:
 # -----------------------------------------------------------------------------
 
 
-def scan_disk_files(
-    root: Path,
-    ignore: IgnoreMatcher,
-    on_skip: "Callable[[str, str, bool], None] | None" = None,
-) -> "Iterator[tuple[str, str, os.stat_result]]":
-    """
-    Yield (rel, abs_path, lstat) for every non-ignored file under `root` - the
-    media-directory-relative posix path, the real on-disk absolute path, and the
-    entry's stat. Ignore patterns see directories with a trailing slash, as
-    gitignore matching expects.
-
-    `on_skip`, if given, is called as on_skip(rel, reason, is_warning) for
-    everything the walk passes over: an unreadable directory ('.' for the root
-    itself; is_warning=True, the reason being the OS error) - a silently dropped
-    directory would leave any unknown files inside it undetected, so the caller
-    must be able to surface it.
-    """
-    tree = walk_tree(os.fspath(root), skip=_ignored_by(ignore), on_skip=on_skip)
-    for abs_path, rel, stat_result in tree.ordered_files():
-        yield rel, abs_path, stat_result
-
-
 def _ignored_by(ignore: IgnoreMatcher, subset: "Subset | None" = None) -> "Callable[[str, str, bool], bool]":
     """
     The walk_tree skip rule of `ignore`: directories are matched with a trailing
@@ -930,12 +908,15 @@ def _ignored_by(ignore: IgnoreMatcher, subset: "Subset | None" = None) -> "Calla
     return skip
 
 
-class _DiskScan(DiskIndex):
+class DiskScan(DiskIndex):
     """
-    One scandir pass over the managed data set, shared by the hash and
-    completeness phases so a verify walks (and stats) the tree exactly once.
-    Lookups are verify.DiskIndex's (literal bytes, then an unambiguous NFC
-    match; a miss falls back to resolve_on_disk). `walk` is the walk seam
+    One scandir pass over the managed data set - verify's, shared by its hash
+    and completeness phases so the tree is walked (and stat-ed) exactly once,
+    and diff's. Lookups are verify.DiskIndex's (literal bytes, then an
+    unambiguous NFC match; a miss falls back to resolve_on_disk); `dirs` are the
+    directories walked, media-directory-relative, and `skipped`/`unreadable`
+    what the walk passed over. Ignore patterns see directories with a trailing
+    slash, as gitignore matching expects. `walk` is the walk seam
     (osutils.TreeWalk): the filesystem walk, or a bucket's listing. With
     `subset`, the pass enters only the directories leading into it and keeps
     only what it covers.
@@ -954,7 +935,7 @@ class _DiskScan(DiskIndex):
 
 
 def _completeness_entries(
-    root: Path, recorded: "list[ResolvedFile]", verifiable_paths: set[str], disk: _DiskScan
+    root: Path, recorded: "list[ResolvedFile]", verifiable_paths: set[str], disk: DiskScan
 ) -> list[VerifyEntry]:
     """
     The completeness pass over everything the hash phase didn't settle.
@@ -970,7 +951,7 @@ def _completeness_entries(
     """
     entries: list[VerifyEntry] = []
     recorded_paths = {r.path for r in recorded}
-    # NFC-equivalence matching is gated on unambiguity (see _DiskScan): a record
+    # NFC-equivalence matching is gated on unambiguity (see DiskScan): a record
     # falls back only while no other record shares its identity, and a disk file
     # counts as recorded beyond an exact hit only while it and exactly one
     # record are the sole carriers of that identity. Ambiguity on either side
@@ -1105,7 +1086,7 @@ def verify_ascmhl(
     # One disk scan feeds both phases: the hash phase resolves paths and sizes
     # from it instead of stat-ing each record, and the completeness pass reuses
     # it instead of walking again.
-    disk = _DiskScan(root, ignore, walk, subset)
+    disk = DiskScan(root, ignore, walk, subset)
     scope = None
     if subset is not None:
         selected = [r.path for r in recorded if not r.is_directory]

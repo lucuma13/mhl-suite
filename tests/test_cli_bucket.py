@@ -1,7 +1,8 @@
 """
-`mhl verify gs://…` and `mhl generate gs://…` through the CLI, over the fake
-gcloud on PATH: the rendering, the exit codes, the refusals of every other verb
-and of the options a bucket has no use for, and the prerequisite errors.
+`mhl verify|diff|xsd|flatten|generate gs://…` through the CLI, over the fake
+gcloud on PATH: the rendering, the exit codes, the refusals of the arguments
+that take no bucket URL and of the options a bucket has no use for, and the
+prerequisite errors.
 """
 
 import os
@@ -38,9 +39,9 @@ class TestVerifyBucket:
         rc, _, err = mhl(["verify", URL])
         assert rc == 21
         assert (
-            "⚠️  All MHL manifests have been verified, but unknown files were found. Re-run with -v to list them."
+            "⚠️  All MHL manifests have been verified, but unknown files were found. "
+            f"Re-run with -v, or run 'mhl diff {URL}' to list them."
         ) in err
-        assert "mhl diff" not in err
         bucket.put("show/A001/Clips/a.mov", b"AAAA")
         rc, _, err = mhl(["verify", URL])
         assert rc == 11
@@ -230,24 +231,126 @@ class TestBucketSubset:
         assert f"Use: mhl generate --subset {URL}/Clips" in err
 
 
+class TestDiffBucket:
+    def test_a_clean_prefix_reads_as_a_local_diff(self, mhl, bucket):
+        rc, out, err = mhl(["diff", URL])
+        assert (rc, err) == (0, "")
+        assert out == f"✅ No differences: {URL}\n✨️ No differences found.\n"
+
+    def test_findings_render_as_a_drives(self, mhl, bucket):
+        bucket.put("show/A001/Clips/extra.mov", b"ee")
+        bucket.put("show/A001/Clips/b.mov", b"bb")
+        bucket.delete("show/A001/notes.txt")
+        rc, _, err = mhl(["diff", URL, "-v"])
+        assert rc == 10
+        assert f"❌ Differences found: {URL}" in err
+        assert "[ERROR] missing file: notes.txt" in err
+        assert "[ERROR] size mismatch: Clips/b.mov" in err
+        assert "[WARNING] unknown file: Clips/extra.mov" in err
+        assert "❌ Differences found for some of the MHL files. See details above." in err
+
+    def test_an_object_without_md5hash_is_diffed_like_any_other(self, mhl, bucket):
+        bucket.put("show/A001/Clips/a.mov", b"aaaa", composite=True)
+        assert mhl(["verify", URL])[0] == 11
+        assert mhl(["diff", URL])[0] == 0
+
+    def test_a_classic_manifest_takes_the_seals_exclusions(self, mhl, fake_gcloud):
+        bucket = fake_gcloud.bucket("bkt")
+        for name, data in CARD.items():
+            bucket.put(f"show/RAW/{name}", data)
+        url = "gs://bkt/show/RAW"
+        assert mhl(["generate", "classic", url, "-e", "*.txt"])[0] == 0
+        rc, _, err = mhl(["diff", url])
+        assert (rc, "[WARNING] unknown file: notes.txt" in err) == (21, True)
+        assert "⚠️  No differences found, but unknown files were found." in err
+        rc, out, _ = mhl(["diff", url, "-e", "*.txt"])
+        assert (rc, out.startswith(f"✅ No differences: {url}/RAW_")) == (0, True)
+
+    def test_recursion_and_an_empty_prefix_follow_verify(self, mhl, fake_gcloud, tmp_path):
+        bucket = fake_gcloud.bucket("bkt")
+        upload_tree(bucket, sealed_tree(tmp_path / "local" / "A001", CARD), "show/day/A001")
+        upload_tree(bucket, sealed_tree(tmp_path / "local" / "B002", {"x.txt": b"x"}), "show/day/B002")
+        rc, out, _ = mhl(["diff", "-r", "gs://bkt/show/day"])
+        assert (rc, out.splitlines()[:2]) == (
+            0,
+            ["✅ No differences: gs://bkt/show/day/A001", "✅ No differences: gs://bkt/show/day/B002"],
+        )
+        rc, out, err = mhl(["diff", "gs://bkt/show/day"])
+        assert (rc, out) == (0, "")
+        assert err == "No MHL files directly under 'gs://bkt/show/day' (2 found below; use -r for recursive search)\n"
+        rc, _, err = mhl(["diff", "gs://bkt/show/Z999"])
+        assert (rc, err) == (2, "Error: 'gs://bkt/show/Z999' not found\n")
+
+
+class TestXsdBucket:
+    def test_every_mirrored_file_is_validated_naming_the_object(self, mhl, bucket):
+        (manifest,) = (n for n in bucket.names("show/A001/ascmhl") if n.endswith(".mhl"))
+        rc, out, err = mhl(["xsd", URL])
+        assert (rc, err) == (0, "")
+        assert out == (
+            f"📝 ASC MHL schema valid: gs://bkt/{manifest}\n"
+            f"📝 ASC MHL schema valid: {URL}/ascmhl/ascmhl_chain.xml\n"
+            "✨️ All MHL files are schema valid.\n"
+        )
+        bucket.put(manifest, b"not xml at all")
+        rc, _, err = mhl(["xsd", URL])
+        assert rc == 40
+        assert f"🚨 Malformed XML: gs://bkt/{manifest} cannot be parsed." in err
+        assert "❌ Schema check failed for some of the MHL files. See details above." in err
+
+    def test_an_empty_prefix_warns_as_a_directory_does(self, mhl, fake_gcloud, tmp_path):
+        bucket = fake_gcloud.bucket("bkt")
+        upload_tree(bucket, sealed_tree(tmp_path / "local" / "A001", CARD), "show/day/A001")
+        rc, out, err = mhl(["xsd", "gs://bkt/show/day"])
+        assert (rc, out) == (0, "")
+        assert err == "No MHL files directly under 'gs://bkt/show/day' (2 found below; use -r for recursive search)\n"
+        assert mhl(["xsd", "-r", "gs://bkt/show/day"])[0] == 0
+
+
+class TestFlattenBucket:
+    def test_writes_the_packing_list_into_the_local_directory(self, mhl, bucket, tmp_path):
+        out_dir = tmp_path / "out"
+        rc, out, err = mhl(["flatten", URL, str(out_dir), "-v"])
+        assert (rc, err) == (0, "")
+        assert re.fullmatch(
+            rf"Created packing list: {re.escape(str(out_dir))}/packinglist__\S+\.mhl\n"
+            rf"Updated collection: {re.escape(str(out_dir))}/ascmhl_collection.xml\n",
+            out,
+        )
+        (packinglist,) = out_dir.glob("*.mhl")
+        assert 'filesystem="gcs"' in packinglist.read_text("utf-8")
+        assert mhl(["verify", str(packinglist), "--root", str(tmp_path / "local" / "A001")])[0] == 0
+        assert [n for n in bucket.names("show/A001") if "packinglist" in n] == []  # the bucket is only read
+
+    def test_a_subset_names_the_records_it_covers(self, mhl, bucket, tmp_path):
+        rc, out, _ = mhl(["flatten", "--subset", f"{URL}/Clips", str(tmp_path / "out")])
+        assert (rc, out.endswith(" (subset: 2 of 3 files)\n")) == (0, True)
+        rc, _, err = mhl(["flatten", "--subset", "gs://bkt/show/RAW/x.mov", str(tmp_path / "out")])
+        assert (rc, err.startswith("Error: 'gs://bkt/show/RAW/x.mov' has no ASC MHL history above it")) == (2, True)
+
+    def test_a_prefix_with_no_history_is_refused_naming_the_bucket(self, mhl, fake_gcloud, tmp_path):
+        fake_gcloud.bucket("bkt").put("show/RAW/x.mov", b"x")
+        rc, _, err = mhl(["flatten", "gs://bkt/show/RAW", str(tmp_path / "out")])
+        assert (rc, err) == (30, "Error: 'gs://bkt/show/RAW' has no ASC MHL history\n")
+
+
 class TestBucketArguments:
     @pytest.mark.parametrize(
-        "argv",
+        ("argv", "clause"),
         [
-            ["diff", "gs://bkt/x"],
-            ["xsd", "gs://bkt/x"],
-            ["flatten", "gs://bkt/x", "dest"],
-            ["flatten", ".", "gs://bkt/x"],
-            ["refactor", "gs://bkt/x"],
-            ["refactor", "classic", "report.txt", "--root", "gs://bkt/x"],
-            ["rename", "gs://bkt/a", "gs://bkt/b"],
-            ["verify", ".", "--root", "gs://bkt/x"],
+            (["flatten", URL, "gs://bkt/out"], "flatten writes the packing list into a directory"),
+            (["flatten", ".", "gs://bkt/out"], "flatten writes the packing list into a directory"),
+            (["refactor", "gs://bkt/x"], "mhl refactor does not take one"),
+            (["refactor", "classic", "report.txt", "--root", "gs://bkt/x"], "mhl refactor does not take one"),
+            (["rename", "gs://bkt/a", "gs://bkt/b"], "mhl rename does not take one"),
+            (["verify", ".", "--root", "gs://bkt/x"], "--root takes a directory"),
+            (["diff", ".", "--root", "gs://bkt/x"], "--root takes a directory"),
         ],
     )
-    def test_every_other_verb_refuses_a_bucket_url_by_name(self, mhl, argv):
+    def test_what_takes_no_bucket_url_says_so_by_name(self, mhl, argv, clause):
         rc, _, err = mhl(argv)
         assert rc == 2
-        assert "is a bucket URL; only `mhl verify` and `mhl generate` take one" in err
+        assert f"is a bucket URL; {clause}" in err
 
     @pytest.mark.parametrize(
         ("argv", "reason"),
@@ -276,6 +379,8 @@ class TestBucketArguments:
             (["generate", "classic", URL, "-o", "gs://other/show"], "is not in the sealed prefix's bucket"),
             (["verify", "gs://"], "names no bucket"),
             (["generate", "gs://bkt/a/../b"], "is not a plain prefix"),
+            (["diff", URL, "--root", "."], "--root pairs a standalone manifest with a local"),
+            (["flatten", "--subset", f"{URL}/Clips", "--subset", ".", "out"], "not both in one run"),
         ],
     )
     def test_options_a_bucket_has_no_use_for_are_usage_errors(self, mhl, argv, reason):
@@ -302,10 +407,16 @@ class TestBucketArguments:
 
 
 class TestBucketProgress:
-    def test_a_terminal_shows_phase_labels_and_no_paced_bar(self, mhl_tty, live_bars, bucket):
+    def test_a_terminal_shows_phase_labels_and_no_paced_bar(self, mhl_tty, live_bars, bucket, tmp_path):
         """User, 2026-10-15: phase labels on the status line only - nothing to pace a bar with."""
         assert mhl_tty(["verify", URL])[0] == 0
         assert mhl_tty(["generate", URL])[0] == 0
-        verify_bar, generate_bar = live_bars
+        assert mhl_tty(["diff", URL])[0] == 0
+        assert mhl_tty(["xsd", URL])[0] == 0
+        assert mhl_tty(["flatten", URL, str(tmp_path / "out")])[0] == 0
+        verify_bar, generate_bar, diff_bar, xsd_bar, flatten_bar = live_bars
         assert (verify_bar.paced, verify_bar._shown) == (False, ("comparing…", "dim"))
         assert (generate_bar.paced, generate_bar._shown) == (False, ("appending generation 1/1…", "dim"))
+        assert (diff_bar.paced, diff_bar._shown) == (False, ("comparing…", "dim"))
+        assert (xsd_bar.paced, xsd_bar._shown) == (False, ("validating…", "dim"))
+        assert (flatten_bar.paced, flatten_bar._shown) == (False, ("consolidating…", "dim"))
