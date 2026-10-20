@@ -14,8 +14,6 @@ from datetime import datetime
 from pathlib import Path
 
 import xxhash
-from ascmhl import commands
-from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite.algorithms import ALGORITHMS, asc_canonical_name
@@ -28,21 +26,24 @@ def get_hash(filepath, name, on_progress=None):
     return get_hashes(filepath, [ALGORITHMS[name].factory], on_progress=on_progress)[0]
 
 
-def make_package(root, files, hash_format="xxh64"):
+def make_package(root, files, hash_format="xxh64", **options):
     """
-    Create *files* (rel path -> bytes) under *root* and seal an ASC MHL package.
+    Create *files* (rel path -> bytes) under *root* and generate an ASC MHL
+    History for it (appending a generation when one exists).
 
-    `create` runs with its default directory hashes, so the resulting package
-    carries both file and directory hash entries - the latter is what the `-dh`
-    directory-hash verify path checks.
+    Directory hashes are on, so the package carries both file and directory
+    hash entries - the latter is what the `-dh` directory-hash verify path
+    checks. `options` are further GenerateOptions fields.
     """
     root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
     for rel, content in files.items():
         f = root / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(content)
-    result = CliRunner().invoke(commands.create, [str(root), "-h", hash_format])
-    assert result.exit_code == 0, result.output
+    options.setdefault("directory_hashes", True)
+    result = generate_ascmhl(root, GenerateOptions(algorithms=(hash_format,), **options))
+    assert result.generate_code == 0, result.report.notices
     return root
 
 

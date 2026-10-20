@@ -8,7 +8,7 @@ test_classic_seal; here we pin the classification itself.
 
 import pathspec
 import pytest
-from pathspec.patterns.gitwildmatch import GitWildMatchPattern
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 from mhl_suite import ignorelist
 
@@ -67,7 +67,7 @@ class TestOsJunkPatterns:
     must classify exactly as is_os_junk does, at any depth.
     """
 
-    spec = pathspec.PathSpec.from_lines(GitWildMatchPattern, ignorelist.OS_JUNK_PATTERNS)
+    spec = pathspec.PathSpec.from_lines(GitIgnoreSpecPattern, ignorelist.OS_JUNK_PATTERNS)
 
     @pytest.mark.parametrize("name", [*sorted(ignorelist.OS_JUNK_NAMES), "._MyClip.mov", ".disk_label_2x"])
     def test_every_junk_name_matches_at_any_depth(self, name):

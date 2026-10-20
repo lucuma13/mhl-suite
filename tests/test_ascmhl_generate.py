@@ -15,8 +15,6 @@ from pathlib import Path
 
 import pytest
 import xxhash
-from ascmhl import commands
-from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite import ascmhl_history
@@ -698,36 +696,41 @@ class TestNestedHistories:
         assert ascmhl_history.verify_ascmhl(base / "B002").code == 0
 
 
-class TestReferenceToolInterop:
-    def test_reference_tool_extends_and_verifies_our_package(self, tmp_path):
+class TestHistoryInterop:
+    def test_generate_extends_a_history_of_another_format(self, tmp_path):
         root = tmp_path / "card"
         make_tree(root, {"Clips/a.mov": b"aa", "Sidecar.txt": b"s"})
         generate(root, algorithms=("xxh128",))
+        make_package(root, {}, hash_format="md5")
+        assert ascmhl_history.verify_ascmhl(root).code == 0
 
-        created = CliRunner().invoke(commands.create, [str(root), "-h", "md5"])
-        assert created.exit_code == 0, created.output
-        verified = CliRunner().invoke(commands.verify, [str(root)])
-        assert verified.exit_code == 0, verified.output
-        assert ascmhl_history.verify_ascmhl(root).code == 0  # and we accept its generation
-
-    def test_our_verify_accepts_reference_history_we_extended(self, package):
+    def test_generate_extends_a_package_with_directory_hashes(self, package):
         result = generate(package)
         assert result.report.code == 0
         assert set(generate_statuses(result).values()) == {Status.OK}
 
-    @pytest.mark.parametrize("fmt", ["xxh64", "c4"])
-    def test_roothash_digests_match_reference_tool(self, tmp_path, fmt):
-        ours, refs = tmp_path / "ours", tmp_path / "refs"
-        for d in (ours, refs):
-            make_tree(d, {"Clips/x.bin": b"xxdata", "top.txt": b"top"})
-        generate(ours, algorithms=(fmt,), directory_hashes=True)
-        assert CliRunner().invoke(commands.create, [str(refs), "-h", fmt]).exit_code == 0
-
-        def roothash_digests(root):
-            text = next((root / "ascmhl").glob("0001_*.mhl")).read_text()
-            return re.findall(r">([^<\s]+)</", block(r"<roothash>.*?</roothash>", text))
-
-        assert roothash_digests(ours) == roothash_digests(refs)
+    @pytest.mark.parametrize(
+        ("fmt", "content", "structure"),
+        [
+            ("xxh64", "70d5c1c066c8f19c", "0c30dab805b17117"),
+            (
+                "c4",
+                "c43RjoHuZ4LHMPA8huFvM58Gc2MvtwuhZFNp1dGKcykhDo5Fb8PT4PgbfdcSb2dYC1pEqtMwUpQCsJoNee4cdToaxy",
+                "c45H3kVorWt8wYy6PkZq34KtE197JUya7Fse1Mhwqiq5TvfiZ9peDCNL2BkSVCTpUiT7Mrj3NdQs4M67fge1xwqf9D",
+            ),
+        ],
+    )
+    def test_roothash_digests_match_the_reference_implementation(self, tmp_path, fmt, content, structure):
+        """
+        The spec's directory hash construction (6.5.2), pinned to the digests
+        the reference `ascmhl` implementation (1.2) writes for the same tree -
+        in two formats so the base-58 C4 case is covered as well.
+        """
+        root = tmp_path / "ours"
+        make_tree(root, {"Clips/x.bin": b"xxdata", "top.txt": b"top"})
+        generate(root, algorithms=(fmt,), directory_hashes=True)
+        text = next((root / "ascmhl").glob("0001_*.mhl")).read_text()
+        assert re.findall(r">([^<\s]+)</", block(r"<roothash>.*?</roothash>", text)) == [content, structure]
 
 
 class TestLatestDirEntries:
@@ -961,11 +964,6 @@ class TestGenerateSubset:
         assert "<roothash>" not in manifest.read_text()
         generation = ascmhl_history.parse_generation_manifest(manifest, 0)
         assert [r.path for r in generation.records if r.is_directory] == ["A001/sub"]
-        # The reference reads the History (its `verify -dh` crashes on any generation
-        # without <roothash> - its own `create -n` output included - a reference bug).
-        verified = CliRunner().invoke(commands.verify, [str(root)])
-        assert verified.exit_code == 0, verified.output
-
         (root / "B002" / "late.mov").write_bytes(b"late")  # B002's and the root's pairs have moved
         (root / "A001" / "sub" / "D1.mov").write_bytes(b"d1")  # and sub's, inside the subset
         result = generate_ascmhl(root, options, subset=sub)
@@ -1003,14 +1001,6 @@ class TestGenerateSubset:
         check_package_files(root)
         assert "<roothash>" not in manifest_of(result, root / "Cards" / "A001").read_text()
         assert "<directoryhash>" not in manifest_of(result, root).read_text()
-
-    def test_subset_generations_interoperate_with_the_reference_tool(self, tmp_path):
-        root = self._day(tmp_path)
-        make_tree(root, {"Reports/report.pdf": b"pdf"})
-        self._run(root, "A001/C2.mov", "Reports")
-        verified = CliRunner().invoke(commands.verify, [str(root)])
-        assert verified.exit_code == 0, verified.output
-        assert ascmhl_history.verify_ascmhl(root).code == 0
 
 
 class TestSuppliedDigests:

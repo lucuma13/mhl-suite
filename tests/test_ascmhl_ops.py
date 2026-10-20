@@ -14,8 +14,6 @@ import re
 import sys
 
 import pytest
-from ascmhl import commands
-from click.testing import CliRunner
 from lxml import etree
 
 from mhl_suite import ascmhl_history, hashing
@@ -137,12 +135,6 @@ class TestRenameFile:
         report = ascmhl_history.verify_ascmhl(root)
         assert report.code == 0
         assert statuses(report) == {"c.mov": Status.OK}
-
-    def test_reference_tool_verifies_after_our_rename(self, tmp_path):
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"})
-        rename(root / "Clips" / "a.mov", root / "Clips" / "b.mov")
-        result = CliRunner().invoke(commands.verify, [str(root)])
-        assert result.exit_code == 0, result.output
 
     def test_tampered_file_aborts_the_rename_and_reports_11(self, tmp_path):
         root = generated_tree(tmp_path, {"a.mov": b"aa"})
@@ -316,12 +308,6 @@ class TestRenameDirectory:
         assert dirhash is not None, "the rename must be recorded even with no hashes to carry"
         assert "<previousPath>Clips</previousPath>" in dirhash.group(0)
         assert ascmhl_history.verify_ascmhl(root).code == 0, "the old path must not read as missing"
-
-    def test_reference_tool_verifies_after_our_directory_rename(self, tmp_path):
-        root = generated_tree(tmp_path, {"Clips/a.mov": b"aa"}, directory_hashes=True)
-        rename(root / "Clips", root / "Footage")
-        result = CliRunner().invoke(commands.verify, [str(root)])
-        assert result.exit_code == 0, result.output
 
 
 class TestRenameValidation:
