@@ -92,6 +92,7 @@ from mhl_suite.discovery import (
     item_root,
     schema_check_file,
     schema_targets,
+    subset_groups_at,
     verify_item,
     verify_status_line,
 )
@@ -121,7 +122,7 @@ from mhl_suite.refactor_report import (
 )
 from mhl_suite.rename import rename as rename_item
 from mhl_suite.report import ManifestResult, open_report, render_report
-from mhl_suite.subset import Subset, SubsetError
+from mhl_suite.subset import Subset, SubsetError, scope_relative
 from mhl_suite.update_checker import run_with_update_check
 from mhl_suite.verify import (
     VERIFY_ALL,
@@ -589,6 +590,34 @@ def generate_asc_subset(
     sys.exit(exit_status)
 
 
+def generate_asc_at(
+    path: str,
+    subset_paths: "tuple[str, ...]",
+    algorithms: tuple[str, ...],
+    directory_hashes: bool,
+    patterns: tuple[str, ...],
+    verbose: bool,
+) -> None:
+    """
+    `generate PATH --subset`: the History at `path` is the one updated - the
+    paths' closest Histories beneath it get their records, and every History
+    between them and `path` a fresh reference (spec 5.3.2) - so there is no
+    inference; each path must lie inside `path`.
+    """
+    sys.exit(generate_asc(path, algorithms, directory_hashes, patterns, verbose, _parsed_subset(subset_paths, path)))
+
+
+def _parsed_subset(subset_paths: "tuple[str, ...]", root: str) -> "Subset | None":
+    """
+    The subset `subset_paths` make of the data set at `root`; a path outside it
+    fails the run (2).
+    """
+    try:
+        return Subset.parse(subset_paths, root)
+    except MhlError as e:
+        sys.exit(fail(e))
+
+
 # -----------------------------------------------------------------------------
 # gs:// runs
 # -----------------------------------------------------------------------------
@@ -602,17 +631,29 @@ def _phase_label(bar: "Bar | NullBar") -> "Callable[[str], None]":
     return lambda text: bar.show(text, "dim")
 
 
-def generate_asc_bucket(url: BucketUrl, algorithms: tuple[str, ...], patterns: tuple[str, ...], verbose: bool) -> None:
+def generate_asc_bucket(
+    url: BucketUrl,
+    algorithms: tuple[str, ...],
+    patterns: tuple[str, ...],
+    verbose: bool,
+    subset_urls: "tuple[str, ...]" = (),
+) -> None:
     """
     generate asc on a bucket prefix: the History there verified from the
-    objects' md5 metadata and a generation appended per History folder.
+    objects' md5 metadata and a generation appended per History folder;
+    `subset_urls` (PATH with --subset) narrow it to the objects they select.
     """
     options = GenerateOptions(algorithms=algorithms, ignore_patterns=patterns)
     try:
         store = GcloudStore.resolve(url)
         with live_bar(_GENERATE_ASC_HEADING) as bar:
             outcome = generate_bucket(
-                store, url, options, on_phase=_phase_label(bar), on_line=line_sink(verbose, bar.console)
+                store,
+                url,
+                options,
+                subset_urls=subset_urls or None,
+                on_phase=_phase_label(bar),
+                on_line=line_sink(verbose, bar.console),
             )
             bar.finish(int(outcome.result.generate_code))
     except MhlError as e:
@@ -711,16 +752,17 @@ def verify_bucket_prefix(url: BucketUrl, verbose: bool, recursive: bool) -> None
     sys.exit(exit_status)
 
 
-def verify_bucket_urls(urls: "tuple[str, ...]", verbose: bool) -> None:
+def verify_bucket_urls(urls: "tuple[str, ...]", verbose: bool, at: "BucketUrl | None" = None) -> None:
     """
     `verify --subset gs://…`: the MHLs recording the URLs are inferred over the
-    bucket's prefixes and each is verified over its URLs, rendered as a prefix
-    is, the closing line a subset's.
+    bucket's prefixes - or, with `at` (PATH), taken from that prefix - and each
+    is verified over its URLs, rendered as a prefix is, the closing line a
+    subset's.
     """
     try:
-        store = GcloudStore.resolve(BucketUrl.parse(urls[0]))
+        store = GcloudStore.resolve(at or BucketUrl.parse(urls[0]))
         exit_status = _verify_bucket_pass(
-            lambda on_phase: verify_bucket_subset(store, urls, on_phase=on_phase), verbose
+            lambda on_phase: verify_bucket_subset(store, urls, at=at, on_phase=on_phase), verbose
         )
     except MhlError as e:
         sys.exit(fail(e))
@@ -802,16 +844,19 @@ def schema_check_bucket_prefix(url: BucketUrl, recursive: bool) -> int:
     return _close_schema_check(codes)
 
 
-def flatten_bucket_prefix(url: BucketUrl, destination: str, verbose: bool) -> None:
+def flatten_bucket_prefix(url: BucketUrl, destination: str, verbose: bool, subset_urls: "tuple[str, ...]" = ()) -> None:
     """
     flatten on a bucket prefix: the History there consolidated into a packing
     list in the local directory `destination` (mhl_suite.bucket.flatten_bucket),
-    reported as a local flatten is.
+    reported as a local flatten is; `subset_urls` narrow the packing list to the
+    records they select.
     """
     try:
         store = GcloudStore.resolve(url)
         with live_bar(_FLATTEN_HEADING) as bar:
-            result = flatten_bucket(store, url, destination, on_phase=_phase_label(bar))
+            result = flatten_bucket(
+                store, url, destination, subset_urls=subset_urls or None, on_phase=_phase_label(bar)
+            )
     except MhlError as e:
         sys.exit(fail(e))
     _print_flatten(result, verbose)
@@ -1129,13 +1174,15 @@ def verify_subset(
     report: bool,
     directory_hashes: bool = False,
     standalone: "tuple[Path, Path] | None" = None,
+    at: "Path | None" = None,
 ) -> None:
     """
     `verify --subset`: the MHLs recording the paths are inferred and each is
     verified over its paths, or - with `standalone`, the (root, manifest) pair
-    named with --root - that one manifest over the paths inside its root. With
-    `report`, the report goes into the root every MHL shares; paths spanning
-    several roots are refused (2) before any byte is read.
+    named with --root - that one manifest over the paths inside its root, or -
+    with `at` (PATH) - the MHLs there that record them. With `report`, the
+    report goes into the root every MHL shares; paths spanning several roots
+    are refused (2) before any byte is read.
     """
     started_at = datetime.now().astimezone()
     try:
@@ -1143,6 +1190,8 @@ def verify_subset(
         if standalone is not None:
             root, manifest = standalone
             targets = [(StandaloneManifest(path=manifest, root=root), Subset.parse(subset_paths, root))]
+        elif at is not None:
+            targets = _subset_targets_at(subset_paths, at)
         else:
             targets = [(target.item, target.subset) for target in infer_subset_targets(subset_paths)]
         roots = list(dict.fromkeys(item_root(item) for item, _ in targets))
@@ -1157,6 +1206,25 @@ def verify_subset(
     if report:
         _write_report(roots[0], started_at, manifest_results, exit_status)
     sys.exit(exit_status)
+
+
+def _subset_targets_at(subset_paths: "tuple[str, ...]", at: Path) -> "list[tuple[DiscoveredItem, Subset | None]]":
+    """
+    `verify PATH --subset`: the MHLs at `at` - a directory's History and classic
+    manifests, or the one MHL file named - that record the paths, each with its
+    subset (discovery.subset_groups_at); every path must lie inside their data
+    set. SubsetError (2) for a PATH holding no MHL.
+    """
+    items = discover(at)
+    if not items:
+        raise SubsetError(f"no MHL files found under '{at}' to verify the subset against")
+    level = os.fspath(at if at.is_dir() else item_root(items[0]))
+    located = []
+    for typed in subset_paths:
+        scope_relative(typed, level)
+        located.append((os.path.abspath(typed), typed))
+    groups = subset_groups_at(located, level, items, str(at))
+    return [(item, Subset.parse(typed, item_root(item))) for item, typed in groups]
 
 
 def _write_report(src: Path, started_at: datetime, manifest_results: "list[ManifestResult]", exit_status: int) -> None:
@@ -1631,7 +1699,7 @@ def _add_parsers(
         default=None,
         type=generate_target,
         help="directory to generate a generation for, a generation .mhl, or a bucket prefix (gs://bucket/prefix); "
-        "omitted with --subset, which infers each path's history",
+        "with --subset, the history to update (default: the closest one above each path)",
     )
     generate_asc_p.add_argument(
         "-a",
@@ -1711,7 +1779,7 @@ def _add_parsers(
         path_type=verify_target,
         path_help="an MHL file, a directory whose MHLs to take, "
         "or a bucket prefix (gs://bucket/prefix) whose MHLs to verify from object metadata; "
-        "omitted with --subset, which infers each path's MHL",
+        "with --subset, the MHL to verify the paths against (default: inferred from each path)",
         optional=True,
         root_help="the directory a standalone ASC MHL manifest describes",
     )
@@ -1757,7 +1825,7 @@ def _add_parsers(
         default=None,
         type=flatten_target,
         help="directory carrying an ascmhl history, a generation .mhl, or a bucket prefix (gs://bucket/prefix); "
-        "omitted with --subset, which infers it",
+        "with --subset, the history to consolidate (default: the closest one holding the paths)",
     )
     flatten_p.add_argument("destination", help="directory to write the packing list and collection into")
     add_subset_argument(flatten_p, "consolidate only this file or directory, from the closest history holding it")
@@ -1766,12 +1834,17 @@ def _add_parsers(
         _refuse_buckets(flatten_p, "flatten writes the packing list into a directory", a.destination)
         if a.subset:
             bucket = _bucket_subset(flatten_p, a)
-            if a.path is not None:
-                _subset_path_refusal(flatten_p, "flatten", a, tail=a.destination)
+            _same_medium(flatten_p, a, bucket)
             if bucket:
-                flatten_bucket_urls(tuple(a.subset), a.destination, a.verbose)
+                if a.path is not None:
+                    flatten_bucket_prefix(a.path, a.destination, a.verbose, tuple(a.subset))
+                else:
+                    flatten_bucket_urls(tuple(a.subset), a.destination, a.verbose)
                 return
-            flatten_subset(tuple(a.subset), a.destination, a.verbose)
+            if a.path is not None:
+                flatten(a.path, a.destination, a.verbose, _parsed_subset(tuple(a.subset), a.path))
+            else:
+                flatten_subset(tuple(a.subset), a.destination, a.verbose)
             return
         if a.path is None:
             flatten_p.error(_REQUIRED_PATH)
@@ -1902,6 +1975,7 @@ _BUCKET_ROOT = "--root pairs a standalone manifest with a local directory; a buc
 # the paths).
 _SUBSET_RECURSIVE = "--subset infers each path's MHL; there is no directory for -r to search"
 _SUBSET_MIXED = "--subset takes local paths or gs:// URLs, not both in one run"
+_SUBSET_MIXED_PATH = "PATH and --subset are both local paths or both gs:// URLs, not one of each"
 _REQUIRED_PATH = "the following arguments are required: path"
 
 
@@ -1916,26 +1990,18 @@ def add_subset_argument(parser: argparse.ArgumentParser, help_text: str) -> None
         action="append",
         default=[],
         metavar="PATH",
-        help=f"{help_text} (repeatable; absolute, relative to the current directory or gs://…; no PATH given)",
+        help=f"{help_text} (repeatable; absolute, relative to the current directory or gs://…; "
+        "inside PATH when one is given)",
     )
 
 
-def _subset_path_refusal(parser: argparse.ArgumentParser, verb: str, a: argparse.Namespace, tail: str = "") -> None:
+def _same_medium(parser: argparse.ArgumentParser, a: argparse.Namespace, bucket: bool) -> None:
     """
-    A PATH together with --subset is a usage error: the subset's paths name the
-    data set, so the hint joins them into the form that works - `tail` being the
-    verb's other positional (flatten's destination), kept after them.
+    A PATH with --subset names the MHL the paths are judged from, so both are
+    local or both are cloud bucket URLs; mixing them is a usage error.
     """
-    base = str(a.path)
-
-    def under_path(p: str) -> str:
-        if is_bucket_url(p):
-            return p
-        return f"{base}/{p}" if isinstance(a.path, BucketUrl) else os.path.join(base, p)
-
-    joined = " ".join(f"--subset {shlex.quote(under_path(p))}" for p in a.subset)
-    use = f"mhl {verb} {joined}" + (f" {shlex.quote(tail)}" if tail else "")
-    parser.error(f"--subset takes no PATH: its paths name the data set and its MHL is inferred\n  Use: {use}")
+    if a.path is not None and isinstance(a.path, BucketUrl) != bucket:
+        parser.error(_SUBSET_MIXED_PATH)
 
 
 def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
@@ -2001,17 +2067,17 @@ def _bucket_subset(parser: argparse.ArgumentParser, a: argparse.Namespace) -> bo
 
 def _verify_subset_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> None:
     """
-    `verify --subset`: ordinary paths, or bucket URLs, and no PATH - except a
-    standalone manifest, which walking up cannot find, named with --root as
-    ever.
+    `verify --subset`: ordinary paths, or bucket URLs; PATH, when given, names
+    the MHL (or the directory whose MHLs) the paths are verified against - a
+    standalone manifest, which walking up cannot find, with --root as ever.
     """
     if a.recursive:
         parser.error(_SUBSET_RECURSIVE)
-    if _bucket_subset(parser, a):
-        if a.path is not None:
-            _subset_path_refusal(parser, "verify", a)
+    bucket = _bucket_subset(parser, a)
+    _same_medium(parser, a, bucket)
+    if bucket:
         _verify_bucket_options(parser, a)
-        verify_bucket_urls(tuple(a.subset), a.verbose)
+        verify_bucket_urls(tuple(a.subset), a.verbose, at=a.path)
         return
     standalone = None
     if a.root is not None:
@@ -2019,14 +2085,16 @@ def _verify_subset_args(parser: argparse.ArgumentParser, a: argparse.Namespace) 
             parser.error(
                 "--root pairs a standalone ASC MHL manifest with the directory it describes; name the manifest"
             )
-        if isinstance(a.path, BucketUrl):
-            parser.error(_BUCKET_ROOT)
         root, manifest = _standalone_pair(parser, a)
         standalone = (root, cast("Path", manifest))
-    elif a.path is not None:
-        _subset_path_refusal(parser, "verify", a)
     verify_subset(
-        tuple(a.subset), a.verbose, combine_selection(a.algorithm), a.report, a.directory_hashes, standalone=standalone
+        tuple(a.subset),
+        a.verbose,
+        combine_selection(a.algorithm),
+        a.report,
+        a.directory_hashes,
+        standalone=standalone,
+        at=None if standalone else a.path,
     )
 
 
@@ -2035,13 +2103,18 @@ def _generate_asc_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -
     patterns = tuple(a.exclude)
     if a.subset:
         bucket = _bucket_subset(parser, a)
-        if a.path is not None:
-            _subset_path_refusal(parser, "generate", a)
+        _same_medium(parser, a, bucket)
         if bucket:
             _generate_bucket_options(parser, a, algorithms)
-            generate_asc_bucket_urls(tuple(a.subset), algorithms, patterns, a.verbose)
+            if a.path is not None:
+                generate_asc_bucket(a.path, algorithms, patterns, a.verbose, tuple(a.subset))
+            else:
+                generate_asc_bucket_urls(tuple(a.subset), algorithms, patterns, a.verbose)
             return
-        generate_asc_subset(tuple(a.subset), algorithms, a.directory_hashes, patterns, a.verbose)
+        if a.path is not None:
+            generate_asc_at(a.path, tuple(a.subset), algorithms, a.directory_hashes, patterns, a.verbose)
+        else:
+            generate_asc_subset(tuple(a.subset), algorithms, a.directory_hashes, patterns, a.verbose)
         return
     if a.path is None:
         parser.error(_REQUIRED_PATH)

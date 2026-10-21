@@ -223,12 +223,34 @@ class TestBucketSubset:
         rc, _, err = mhl(argv)
         assert (rc, reason in err) == (2, True)
 
-    def test_a_path_with_a_bucket_subset_is_refused_with_the_form_that_works(self, mhl):
-        rc, _, err = mhl(["verify", URL, "--subset", f"{URL}/Clips"])
-        assert (rc, "--subset takes no PATH" in err) == (2, True)
-        assert f"Use: mhl verify --subset {URL}/Clips" in err
-        rc, _, err = mhl(["generate", URL, "--subset", "Clips"])  # a relative value is read against its PATH
-        assert f"Use: mhl generate --subset {URL}/Clips" in err
+    def test_a_prefix_names_the_history_the_subset_is_judged_from(self, mhl, bucket, tmp_path):
+        """
+        `verify|generate|flatten gs://PREFIX --subset gs://…`: that prefix's
+        MHLs instead of the walk up; a URL outside it is refused (2), as is a
+        local PATH with bucket URLs.
+        """
+        rc, out, err = mhl(["verify", URL, "--subset", f"{URL}/Clips/a.mov"])
+        assert (rc, err) == (0, "")
+        assert out.startswith(f"✅ ASC MHL verified: {URL} (subset: 1 of 3 files)\n")
+        bucket.put("show/A001/Clips/new.mov", b"nn")
+        rc, out, err = mhl(["generate", "-v", URL, "--subset", f"{URL}/Clips/new.mov"])
+        assert (rc, err) == (0, "")
+        assert ("[NEW] Clips/new.mov" in out, "[NOTICE] subset: 1 file recorded from supplied digests" in out) == (
+            True,
+            True,
+        )
+        rc, out, err = mhl(["flatten", URL, tmp_path / "out", "--subset", f"{URL}/Clips/a.mov"])
+        assert (rc, err) == (0, "")
+        assert "(subset: 1 of 4 files)" in out
+
+        rc, _, err = mhl(["verify", URL, "--subset", "gs://bkt/show/B002/x.mov"])
+        assert (rc, err) == (2, f"Error: 'gs://bkt/show/B002/x.mov' is outside '{URL}'\n")
+        rc, _, err = mhl(["generate", URL, "--subset", "gs://bkt/show/B002/x.mov"])
+        assert (rc, err) == (2, f"Error: 'gs://bkt/show/B002/x.mov' is outside '{URL}'\n")
+        rc, _, err = mhl(["verify", f"{URL}/Clips", "--subset", f"{URL}/Clips/a.mov"])
+        assert (rc, err) == (2, f"Error: no MHL files found under '{URL}/Clips' to verify the subset against\n")
+        rc, _, err = mhl(["generate", URL, "--subset", "Clips"])
+        assert (rc, "PATH and --subset are both local paths or both gs:// URLs" in err) == (2, True)
 
 
 class TestDiffBucket:

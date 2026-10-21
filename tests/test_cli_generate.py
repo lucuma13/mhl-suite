@@ -3,7 +3,6 @@
 import argparse
 import io
 import os
-import shlex
 import signal
 import sys
 import unicodedata
@@ -528,6 +527,40 @@ class TestGenerateSubset:
         assert (generation_count(root / "A001"), generation_count(root / "B002"), generation_count(root)) == (5, 3, 2)
         assert mhl(["verify", root])[0] == 0
 
+    def test_a_path_names_the_history_to_update_and_every_one_between_gets_a_reference(
+        self, mhl, tmp_path, monkeypatch
+    ):
+        """
+        `generate PATH --subset`: the file is recorded in its closest History,
+        PATH's History (and any between) gets a generation carrying a fresh
+        reference; the subset paths stay relative to the current directory, and
+        one outside PATH is refused (2) before anything is written.
+        """
+        root = tmp_path / "Day01"
+        make_tree(root, {"A001/C1.mov": b"a1", "B002/C3.mov": b"b3", "notes.txt": b"n"})
+        for history_root in (root / "A001", root / "B002", root):
+            assert mhl(["generate", history_root])[0] == 0
+        (root / "A001" / "C2.mov").write_bytes(b"a2")
+        monkeypatch.chdir(tmp_path)
+        rc, out, err = mhl(["generate", "-v", "Day01", "--subset", "Day01/A001/C2.mov"])
+        assert (rc, err) == (0, "")
+        assert "[NEW] A001/C2.mov" in out
+        assert out.count("Created new generation:") == 2
+        assert (generation_count(root / "A001"), generation_count(root / "B002"), generation_count(root)) == (3, 2, 2)
+        assert "<hashlistreference>" in max((root / "ascmhl").glob("*.mhl")).read_text()
+        assert mhl(["verify", root])[0] == 0  # the reference is current
+        rc, out, err = mhl(["generate", "Day01/A001", "--subset", "Day01/A001/C2.mov"])  # PATH is the closest: as today
+        assert (rc, out) == (0, "[NOTICE] subset: 1 file hashed, nothing else read\n")
+        assert (generation_count(root / "A001"), generation_count(root)) == (4, 2)
+
+        rc, _, err = mhl(["generate", "Day01/A001", "--subset", "Day01/B002/C3.mov"])
+        assert (rc, err) == (2, "Error: 'Day01/B002/C3.mov' is outside 'Day01/A001'\n")
+        rc, _, err = mhl(["generate", "Day01", "--subset", "A001/C2.mov"])  # relative to the cwd, never to PATH
+        assert (rc, err) == (2, "Error: 'A001/C2.mov' is outside 'Day01'\n")
+        rc, _, err = mhl(["generate", "Day01", "--subset", "gs://bkt/Day01/A001/C2.mov"])
+        assert (rc, "PATH and --subset are both local paths or both gs:// URLs" in err) == (2, True)
+        assert (generation_count(root / "A001"), generation_count(root)) == (4, 2)
+
     def test_directory_hashes_are_recorded_for_directories_wholly_inside_the_subset(self, mhl, tmp_path):
         root = generated_tree(mhl, tmp_path, {"A001/C1.mov": b"a1", "B002/C3.mov": b"b3"})
         rc, out, err = mhl(["generate", "--subset", root / "A001", "--directory-hashes"])
@@ -553,9 +586,6 @@ class TestGenerateSubset:
         root = generated_tree(mhl, tmp_path, {"A001/C1.mov": b"a1"})
         rc, _, err = mhl(["generate", "--subset", root / "A001", "--subset", "gs://bucket/Day01/A001"])
         assert (rc, "--subset takes local paths or gs:// URLs, not both" in err) == (2, True)
-        rc, _, err = mhl(["generate", root, "--subset", "A001"])
-        assert (rc, "--subset takes no PATH" in err) == (2, True)
-        assert f"mhl generate --subset {shlex.quote(str(root / 'A001'))}" in err
         rc, _, err = mhl(["generate", "--subset", root / "ghost.mov"])
         assert (rc, f"'{root / 'ghost.mov'}' is neither recorded in the history nor on disk" in err) == (2, True)
 

@@ -72,6 +72,7 @@ from mhl_suite.discovery import (
     item_root,
     schema_check_file,
     schema_targets,
+    subset_groups_at,
 )
 from mhl_suite.errors import MhlError
 from mhl_suite.gcloud import BucketEntry, BucketUrl, PreconditionFailed
@@ -558,10 +559,29 @@ def _subset_mirror(
 def _bucket_subset(url: BucketUrl, tree: BucketTree, typed: "list[str]") -> "Subset | None":
     """
     The subset the typed URLs make of the data set at `url`, resolved against
-    the listing's names.
+    the listing's names; SubsetError for one outside it.
     """
-    scoped = [(url.relative(BucketUrl.parse(value).prefix) or "", value) for value in typed]
+    scoped = []
+    for value in typed:
+        rel = url.relative(BucketUrl.parse(value).prefix)
+        if rel is None:
+            raise SubsetError(f"is outside '{url}'", subject=value)
+        scoped.append((rel, value))
     return Subset.resolve(scoped, tree)
+
+
+def _located_in(url: BucketUrl, root: Path, typed: "Sequence[str]") -> "list[tuple[str, str]]":
+    """
+    The typed URLs as (mirror path, typed) pairs under the mirror `root` of
+    `url`; SubsetError for one outside it.
+    """
+    located = []
+    for value in typed:
+        rel = url.relative(BucketUrl.parse(value).prefix)
+        if rel is None:
+            raise SubsetError(f"is outside '{url}'", subject=value)
+        located.append((os.fspath(root.joinpath(*rel.split("/"))) if rel else os.fspath(root), value))
+    return located
 
 
 # -----------------------------------------------------------------------------
@@ -678,28 +698,53 @@ def diff_bucket(
 
 
 def verify_bucket_subset(
-    store: "Store", urls: "Sequence[str]", *, on_phase: "Callable[[str], None] | None" = None
+    store: "Store",
+    urls: "Sequence[str]",
+    *,
+    at: "BucketUrl | None" = None,
+    on_phase: "Callable[[str], None] | None" = None,
 ) -> "Generator[BucketVerification]":
     """
-    verify --subset on a bucket: each bucket URL's MHL is inferred by walking
-    up its prefixes: the closest level holding an MHL that
-    records it, every recording MHL there, else the closest History holding it,
-    nested Histories folded into the outermost named - the manifests met on the
-    way mirrored once, and each MHL verified over its URLs from the objects' md5
-    metadata (spec 5.6.4's select subset).
+    verify --subset on a bucket: each bucket URL's MHL is inferred by walking up
+    its prefixes: the closest level holding an MHL that records it, every
+    recording MHL there, else the closest History holding it, nested Histories
+    folded into the outermost named - the manifests met on the way mirrored
+    once, and each MHL verified over its URLs from the objects' md5 metadata
+    (spec 5.6.4's select subset). With `at` there is no walk: the manifests at
+    that prefix are taken, those recording each URL as the inference takes them
+    at a level, and every URL must lie under it.
     """
+    if at is not None:
+        with _mirror(store, at, on_phase) as (root, tree):
+            items = discover(root)
+            if not items:
+                raise SubsetError(f"no MHL files found under '{at}' to verify the subset against")
+            groups = subset_groups_at(_located_in(at, root, urls), os.fspath(root), items, str(at))
+            for item, typed in groups:
+                yield _verify_subset_item(item, at, root, tree, _bucket_subset(at, tree, typed), on_phase)
+        return
     with _subset_mirror(store, urls, on_phase) as (levels, groups):
         for item, typed in groups:
             url, tree = levels.tree_for(item)
-            subset = _bucket_subset(url, tree, typed)
-            _phase(on_phase, "comparing…")
-            if isinstance(item, AscmhlHistory):
-                report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests, subset=subset)
-                label, kind = str(url), "asc"
-            else:
-                report, kind = _verify_classic_object(tree, item.path, subset)
-                label = url.object_url(item.path.name)
-            yield BucketVerification(label, kind, _rebased(report, item_root(item), url))
+            yield _verify_subset_item(item, url, item_root(item), tree, _bucket_subset(url, tree, typed), on_phase)
+
+
+def _verify_subset_item(
+    item: "DiscoveredItem",
+    url: BucketUrl,
+    root: Path,
+    tree: BucketTree,
+    subset: "Subset | None",
+    on_phase: "Callable[[str], None] | None",
+) -> BucketVerification:
+    """One MHL of the mirror at `root` verified over `subset`."""
+    _phase(on_phase, "comparing…")
+    if isinstance(item, AscmhlHistory):
+        report = verify_ascmhl(item.root, selection=[MD5], walk=tree.walk, digests=tree.digests, subset=subset)
+        kind: VerifiedKind = "asc"
+    else:
+        report, kind = _verify_classic_object(tree, item.path, subset)
+    return BucketVerification(_label(url, root, item), kind, _rebased(report, root, url))
 
 
 def _classic_report(run: "Callable[[], VerifyReport]") -> "tuple[VerifyReport, VerifiedKind]":
@@ -791,17 +836,25 @@ def schema_check_bucket(
 
 
 def flatten_bucket(
-    store: "Store", url: BucketUrl, destination: "str | Path", *, on_phase: "Callable[[str], None] | None" = None
+    store: "Store",
+    url: BucketUrl,
+    destination: "str | Path",
+    *,
+    subset_urls: "Sequence[str] | None" = None,
+    on_phase: "Callable[[str], None] | None" = None,
 ) -> FlattenResult:
     """
     Consolidate the History rooted at `url` into a packing list in the local
     directory `destination`, recorded in its ascmhl_collection.xml, as
-    flatten_ascmhl does from a directory. The bucket is not written to. Raises
-    ascmhl_history.HistoryError for a prefix with no History or a broken one,
-    re-addressed to the bucket, and whatever the store cannot do.
+    flatten_ascmhl does from a directory. `subset_urls` narrow the packing list
+    to the records they select; each must lie under `url`. The bucket is not
+    written to. Raises ascmhl_history.HistoryError for a prefix with no History
+    or a broken one, re-addressed to the bucket, and whatever the store cannot
+    do.
     """
-    with _mirror(store, url, on_phase) as (root, _tree):
-        return _flatten_in_mirror(url, root, destination, on_phase)
+    with _mirror(store, url, on_phase) as (root, tree):
+        subset = _bucket_subset(url, tree, list(subset_urls)) if subset_urls else None
+        return _flatten_in_mirror(url, root, destination, on_phase, subset)
 
 
 def flatten_bucket_subset(
@@ -870,6 +923,7 @@ def generate_bucket(
     url: BucketUrl,
     options: "GenerateOptions | None" = None,
     *,
+    subset_urls: "Sequence[str] | None" = None,
     on_phase: "Callable[[str], None] | None" = None,
     on_line: "OnLine | None" = None,
 ) -> BucketGeneration:
@@ -878,14 +932,17 @@ def generate_bucket(
     append a generation per History folder recording the comparison (spec
     5.6.4/5.6.5) - initiating one when the prefix has no History. Only md5 is
     ever recorded; `options.algorithms` may name it or nothing. Directory
-    hashes are not computed for a bucket. Raises MhlError for an object with
-    no md5Hash in scope, a History that changed between reading and writing,
-    and whatever the store cannot do; ascmhl_history.HistoryError for a
-    broken History, as on a drive.
+    hashes are not computed for a bucket. `subset_urls` narrow the run to the
+    objects they select (PATH named with --subset, spec 5.6.5): each must lie
+    under `url`, and an object with no md5Hash outside them is out of scope.
+    Raises MhlError for an object with no md5Hash in scope, a History that
+    changed between reading and writing, and whatever the store cannot do;
+    ascmhl_history.HistoryError for a broken History, as on a drive.
     """
     options = _generate_options(options)
     with _mirror(store, url, on_phase, require_md5=True) as (root, tree):
-        return _generate_in_mirror(store, url, root, tree, options, on_phase, on_line)
+        subset = _bucket_subset(url, tree, list(subset_urls)) if subset_urls else None
+        return _generate_in_mirror(store, url, root, tree, options, on_phase, on_line, subset)
 
 
 def generate_bucket_subset(

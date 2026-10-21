@@ -129,7 +129,7 @@ class Subset:
         SubsetError for an empty value or one outside `root`.
         """
         root = os.fspath(root)
-        scoped = [(_scope_relative(os.fspath(value), root), os.fspath(value)) for value in values]
+        scoped = [(scope_relative(os.fspath(value), root), os.fspath(value)) for value in values]
         return cls.resolve(scoped, _Disk(root))
 
     @classmethod
@@ -220,7 +220,7 @@ class Subset:
 # -----------------------------------------------------------------------------
 
 
-def _scope_relative(value: str, root: str) -> str:
+def scope_relative(value: str, root: str) -> str:
     """
     The ordinary path `value` as a root-relative posix path, '' for `root`
     itself; SubsetError when it is empty or lies outside `root`.

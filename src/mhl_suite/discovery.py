@@ -398,14 +398,16 @@ def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
 # -----------------------------------------------------------------------------
 # Inferring the MHLs of a subset
 # -----------------------------------------------------------------------------
-# `--subset` names ordinary paths and no MHL. Each path's MHL is found by
+# `--subset` names ordinary paths. Without a PATH each path's MHL is found by
 # walking up from it: for verify, the closest level holding an MHL that records
 # the path
 # - a History through its assembled records, nested Histories folded, a classic
 # manifest through its own - with every recording MHL at that level taken; for
 # generate and flatten, the closest History whose folder holds the path. A
 # standalone manifest (a packing list) has no fixed relation to its folder and
-# is never inferred: it is named, with --root.
+# is never inferred: it is named, with --root. With a PATH there is no walk: it
+# names the MHL (for verify, the level whose recording MHLs are taken,
+# subset_groups_at) and every path must lie inside it.
 #
 # Where the levels are is the SubsetLevels seam: the disk, or - for a bucket run
 # (mhl_suite.bucket) - a bucket's prefixes, their manifests mirrored into
@@ -503,6 +505,43 @@ def infer_subset_groups(
     return _merge_nested(sorted(groups.values(), key=lambda pair: item_root(pair[0]).parts))
 
 
+def subset_groups_at(
+    located: "Sequence[tuple[str, str]]", level: str, items: "Sequence[DiscoveredItem]", named: str
+) -> "list[tuple[DiscoveredItem, list[str]]]":
+    """
+    verify's rule when PATH names where to look instead of walking up: of the
+    MHLs `items` at `level`, every one recording each of `located` - (absolute,
+    typed) pairs, all inside `level` - else the History among them, which
+    reports the path as unknown or refuses it. Each MHL with the typed values
+    that selected it, in path order. SubsetError (2) for a path none of them
+    records when there is no History, naming `named` (PATH as typed).
+    """
+    inference = _SubsetInference(_OneLevel(level, items))
+    groups: dict[tuple[str, Path], tuple[DiscoveredItem, list[str]]] = {}
+    for absolute, typed in located:
+        for item in inference.recording(absolute, typed, none=f"is not recorded in '{named}'"):
+            key = ("asc", item.root) if isinstance(item, AscmhlHistory) else ("classic", item.path)
+            groups.setdefault(key, (item, []))[1].append(typed)
+    return list(groups.values())
+
+
+class _OneLevel:
+    """SubsetLevels of a named PATH: that one level, holding the MHLs given."""
+
+    def __init__(self, level: str, items: "Sequence[DiscoveredItem]") -> None:
+        self._level = level
+        self._items = list(items)
+
+    def locate(self, typed: str) -> str:
+        return os.path.abspath(typed)
+
+    def levels(self, absolute: str) -> "Iterator[str]":
+        yield self._level
+
+    def mhls_at(self, level: str) -> "list[DiscoveredItem]":
+        return self._items
+
+
 def _merge_nested(groups: "list[tuple[DiscoveredItem, list[str]]]") -> "list[tuple[DiscoveredItem, list[str]]]":
     """
     `groups` with every History nested in an earlier group's History folded into
@@ -558,10 +597,12 @@ class _SubsetInference:
         self._items: dict[str, list[DiscoveredItem]] = {}
         self._recorded: dict[int, tuple[set[str], set[str]] | None] = {}
 
-    def recording(self, absolute: str, typed: str) -> list[DiscoveredItem]:
+    def recording(
+        self, absolute: str, typed: str, none: str = "is recorded in no MHL above it"
+    ) -> list[DiscoveredItem]:
         """
         verify's rule: the closest level's recording MHLs, else the closest
-        History holding the path.
+        History holding the path; SubsetError `none` when there is neither.
         """
         for level in self._levels.levels(absolute):
             found = [item for item in self._mhls_at(level) if self._records(item, absolute)]
@@ -569,7 +610,7 @@ class _SubsetInference:
                 return found
         holding = self._closest_history(absolute)
         if holding is None:
-            raise SubsetError("is recorded in no MHL above it", subject=typed)
+            raise SubsetError(none, subject=typed)
         return [holding]
 
     def histories_holding(self, absolute: str, typed: str) -> list[DiscoveredItem]:

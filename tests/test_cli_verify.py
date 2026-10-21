@@ -2327,10 +2327,45 @@ class TestVerifySubset:
         rc, _, err = mhl(["verify", "--subset", tmp_path / "elsewhere.mov"])
         assert (rc, "is recorded in no MHL above it" in err) == (2, True)
 
-        rc, _, err = mhl(["verify", root, "--subset", "A001"])  # a PATH with --subset: the hint joins them
-        assert rc == 2
-        assert "--subset takes no PATH" in err
-        assert f"mhl verify --subset {shlex.quote(str(root / 'A001'))}" in err
+    def test_a_path_names_the_mhls_to_verify_against(self, mhl, tmp_path, monkeypatch):
+        """
+        `verify PATH --subset`: PATH's MHLs instead of the walk up - a
+        directory's History and the classic MHLs beside it that record the
+        path, or the one MHL file named; subset paths stay relative to the
+        current directory, and one outside PATH is refused (2).
+        """
+        root = self._day(mhl, tmp_path)
+        assert mhl(["generate", root / "A001"])[0] == 0  # A001's own History; Day01's reference goes stale
+        assert mhl(["generate", "classic", root, "-a", "md5"])[0] == 0
+        classic = next(root.glob("*.mhl"))
+        monkeypatch.chdir(tmp_path)
+        rc, out, err = mhl(["verify", "Day01", "--subset", "Day01/A001/C1.mov"])  # Day01, not the closest (A001)
+        assert (rc, err) == (0, "")
+        assert f"✅ ASC MHL verified: {root} (subset: 1 of 3 files)" in out
+        assert f"✅ MHL verified: {classic.name} (subset: 1 of " in out
+        rc, out, err = mhl(["verify", classic, "--subset", "Day01/A001/C1.mov"])  # the one MHL file named
+        assert (rc, err) == (0, "")
+        assert ("ASC MHL verified" in out, f"✅ MHL verified: {classic.name} (subset: 1 of " in out) == (
+            False,
+            True,
+        )
+        rc, out, err = mhl(["verify", "Day01/A001", "--subset", "Day01/A001/C1.mov"])  # PATH is the closest: as today
+        assert (rc, f"✅ ASC MHL verified: {root / 'A001'} (subset: 1 of 2 files)" in out) == (0, True)
+
+        rc, _, err = mhl(["verify", "Day01/A001", "--subset", "Day01/B002/C3.mov"])
+        assert (rc, err) == (2, f"Error: 'Day01/B002/C3.mov' is outside '{root / 'A001'}'\n")
+        rc, _, err = mhl(["verify", "Day01", "--subset", "A001/C1.mov"])  # relative to the cwd, never to PATH
+        assert (rc, err) == (2, f"Error: 'A001/C1.mov' is outside '{root}'\n")
+        rc, _, err = mhl(["verify", classic, "--subset", "Day01/A001/ghost.mov"])
+        assert (rc, err) == (2, f"Error: 'Day01/A001/ghost.mov' is not recorded in '{classic}'\n")
+        rc, _, err = mhl(["verify", "Day01", "--subset", "Day01/A001/ghost.mov"])  # the History holds it: as inferred
+        assert (rc, "is neither recorded in the history nor on disk" in err) == (2, True)
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        rc, _, err = mhl(["verify", "empty", "--subset", "empty"])
+        assert (rc, err) == (2, f"Error: no MHL files found under '{empty}' to verify the subset against\n")
+        rc, _, err = mhl(["verify", "gs://bkt/Day01", "--subset", "Day01/A001/C1.mov"])
+        assert (rc, "PATH and --subset are both local paths or both gs:// URLs" in err) == (2, True)
 
     def test_every_mhl_recording_the_path_at_its_level_is_verified(self, mhl, tmp_path):
         """

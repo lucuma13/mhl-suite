@@ -2,8 +2,6 @@
 `mhl flatten`: consolidate an ASC MHL history into a packing list (spec 5.6.7).
 """
 
-import shlex
-
 import pytest
 
 from tests.helpers import make_tree
@@ -97,12 +95,33 @@ class TestFlattenSubset:
         assert "(subset: 1 of 1 file)" in out  # B002's own History
         assert "Updated collection:" in out
 
+    def test_a_path_names_the_history_to_consolidate(self, mhl, tmp_path):
+        """
+        `flatten PATH DEST --subset`: PATH's History rather than the closest
+        one, so the packing list carries PATH-relative paths.
+        """
+        root = self._day(mhl, tmp_path)
+        assert mhl(["generate", root / "A001"])[0] == 0  # A001's own History
+        rc, out, err = mhl(["flatten", root, tmp_path / "out", "--subset", root / "A001" / "C1.mov"])
+        assert (rc, err) == (0, "")
+        packinglist = next((tmp_path / "out").glob("packinglist__*.mhl"))
+        assert f"Created packing list: {packinglist} (subset: 1 of 4 files)" in out
+        assert "A001/C1.mov" in packinglist.read_text(encoding="utf-8")
+        rc, out, _ = mhl(["flatten", root / "A001", tmp_path / "out2", "--subset", root / "A001" / "C1.mov"])
+        assert (rc, "(subset: 1 of 2 files)" in out) == (0, True)
+        packinglist = next((tmp_path / "out2").glob("packinglist__*.mhl"))
+        text = packinglist.read_text(encoding="utf-8")
+        assert ("C1.mov" in text, "A001/" in text) == (True, False)
+
     def test_what_a_subset_cannot_honour_is_refused(self, mhl, tmp_path):
         root = self._day(mhl, tmp_path)
         out = tmp_path / "out"
-        rc, _, err = mhl(["flatten", root, out, "--subset", "A001"])
-        assert (rc, "--subset takes no PATH" in err) == (2, True)
-        assert f"mhl flatten --subset {shlex.quote(str(root / 'A001'))} {shlex.quote(str(out))}" in err
+        rc, _, err = mhl(["flatten", root / "A001", out, "--subset", root / "B002" / "C3.mov"])
+        assert (rc, err) == (2, f"Error: '{root / 'B002' / 'C3.mov'}' is outside '{root / 'A001'}'\n")
+        rc, _, err = mhl(["flatten", root, out, "--subset", "A001"])  # relative to the cwd, never to PATH
+        assert (rc, err) == (2, f"Error: 'A001' is outside '{root}'\n")
+        rc, _, err = mhl(["flatten", "gs://bkt/Day01", out, "--subset", root / "A001"])
+        assert (rc, "PATH and --subset are both local paths or both gs:// URLs" in err) == (2, True)
 
         other = tmp_path / "Day02"
         make_tree(other, {"X/x.mov": b"x"})
