@@ -42,7 +42,7 @@ from mhl_suite.ascmhl_history import (
 )
 from mhl_suite.classic_seal import SealResult, exclude_spec, exclusion_note, is_excluded, seal_classic_records
 from mhl_suite.classic_verify import AscManifestError, MalformedManifestError, NotManifestError, UnreadableManifestError
-from mhl_suite.discovery import AscmhlHistory, classify, hashlist_dialect, is_chain_file
+from mhl_suite.discovery import AscmhlHistory, classify, is_chain_file
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
 from mhl_suite.osutils import normalization_variant_on_disk, relative_posix
@@ -89,7 +89,8 @@ class SourceKind:
 def source_kind(path: str) -> SourceKind:
     """
     Sniff what `path` holds, by content: an ASC MHL history, a standalone ASC
-    MHL manifest, a classic MHL or a transfer report.
+    MHL manifest, a classic MHL or a transfer report. A `.mhl` that is none of
+    them raises the classic parser's error for it.
     """
     p = Path(os.path.abspath(path))
     if p.is_dir():
@@ -102,12 +103,18 @@ def source_kind(path: str) -> SourceKind:
     is_mhl = p.suffix.lower() == ".mhl"
     if is_mhl and isinstance(item := classify(p), AscmhlHistory):
         return SourceKind(path, ASC_HISTORY, os.fspath(item.root))
-    dialect = hashlist_dialect(p)
-    if dialect == "asc":
-        return SourceKind(path, ASC_MANIFEST)
-    if dialect == "classic" or is_mhl:
-        return SourceKind(path, CLASSIC)
-    return SourceKind(path, REPORT)
+    try:
+        top = root_element(p)
+        if localname(top.tag) == "hashlist":
+            return SourceKind(path, ASC_MANIFEST if is_asc_root(top) else CLASSIC)
+        error: MhlError = NotManifestError(path)
+    except etree.XMLSyntaxError as exc:
+        error = MalformedManifestError(path, parser_reason(exc))
+    except OSError as exc:
+        error = UnreadableManifestError(path, exc)
+    if is_mhl:
+        raise error
+    return SourceKind(path, REPORT)  # its reader says what is wrong with it
 
 
 # -----------------------------------------------------------------------------

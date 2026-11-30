@@ -6,6 +6,7 @@ TestRefactorMhlContract runs what both directions share (the disk check, no
 media read, the refusals) against both; the other classes pin what each writes.
 """
 
+import errno
 import hashlib
 import re
 import shutil
@@ -15,7 +16,7 @@ import pytest
 import xxhash
 from lxml import etree
 
-from mhl_suite import hashing
+from mhl_suite import hashing, refactor_mhl
 from tests.helpers import make_tree
 
 NS = "{urn:ASC:MHL:v2.0}"
@@ -152,6 +153,31 @@ class TestRefactorMhlContract:
         rc, _, err = direction.refactor(direction.source, report)
         assert rc == 2
         assert "pass transfer reports or MHLs, not both" in err
+        assert direction.outputs() == []
+
+    @pytest.mark.parametrize(
+        ("content", "code", "reason"),
+        [
+            (None, 1, "cannot be read: Input/output error\n"),
+            (b"\0\0\0\0", 40, "is not well-formed XML: "),
+            (b"<x/>", 1, "is not an MHL manifest\n"),
+        ],
+        ids=["unreadable", "not well-formed", "not an MHL"],
+    )
+    def test_an_mhl_file_that_is_no_mhl_is_refused_with_the_reason(
+        self, direction, tmp_path, monkeypatch, content, code, reason
+    ):
+        source = tmp_path / "list.mhl"
+        source.write_bytes(content or b"")
+
+        def refused(_source):
+            raise OSError(errno.EIO, "Input/output error")
+
+        if content is None:
+            monkeypatch.setattr(refactor_mhl, "root_element", refused)
+        rc, out, err = direction.refactor(source)
+        assert (rc, out) == (code, "")
+        assert err.startswith(f"Error: '{source}' {reason}")
         assert direction.outputs() == []
 
 

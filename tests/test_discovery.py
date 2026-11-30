@@ -12,6 +12,7 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
+import pytest
 from hypothesis import HealthCheck, assume, given, settings, strategies
 
 from mhl_suite import discovery
@@ -196,12 +197,38 @@ class TestDiscover:
             {
                 "pkg/ascmhl/0001.mhl": _V2_MHL,
                 "pkg/ascmhl/0002.mhl": _V2_MHL,
+                "pkg/ascmhl/copy.mhl": _V2_MHL,
                 "pkg/ascmhl/legacy.mhl": b'<hashlist version="1.1"/>',
             },
         )
         # The v2 package dedups to its latest generation (0002); the v1 file
         # stands on its own key.
         assert {p.name for p in _selected_paths(tmp_path)} == {"0002.mhl", "legacy.mhl"}
+
+    @pytest.mark.parametrize("header", ["unreadable", "not well-formed", "classic"])
+    def test_file_named_as_a_generation_belongs_to_its_history(self, tmp_path, monkeypatch, header):
+        """
+        The loader takes it for a generation whatever its header: its History
+        reports it, and it is no item of its own.
+        """
+        content = {"not well-formed": b"\0\0\0\0", "classic": b'<hashlist version="1.1"/>'}.get(header, _V2_MHL)
+        folder = tmp_path / "pkg" / "ascmhl"
+        make_tree(folder, {"0001.mhl": _V2_MHL, "0002.mhl": content, "legacy.mhl": content})
+        real = discovery.xmlutil.root_element
+
+        def refused(source):
+            if Path(source).name != "0001.mhl":
+                raise PermissionError(13, "Permission denied")
+            return real(source)
+
+        if header == "unreadable":
+            monkeypatch.setattr(discovery.xmlutil, "root_element", refused)
+        history, other = discovery.discover(tmp_path, recursive=True)
+        assert isinstance(history, AscmhlHistory)
+        assert (history.root, history.manifests) == (tmp_path / "pkg", [folder / "0001.mhl"])
+        assert isinstance(other, ClassicManifest)
+        assert other.path == folder / "legacy.mhl"
+        assert discovery.item_root(discovery.classify(folder / "0002.mhl")) == tmp_path / "pkg"
 
     def test_a_named_manifest_or_history_folder_classifies_directly(self, tmp_path):
         make_tree(tmp_path, {"pkg/ascmhl/0001.mhl": _V2_MHL, "loose.mhl": b""})

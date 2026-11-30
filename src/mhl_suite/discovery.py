@@ -14,10 +14,11 @@ is never discovered: a standalone ASC MHL manifest cannot say which media it
 describes, so the caller pairs it with the root (the --root of verify and diff). Each item
 lazily parses/loads its manifest exactly once and caches the result, so the
 dialect sniff happens once per file and the progress weights come from the same
-parse verification consumes. Dialect rule: the manifest header is authoritative
-(is_ascmhl_v2 reads only the root start-tag), so a classic v1 file is never
-treated as ASC MHL even inside a folder named `ascmhl`; the folder-name check is
-a pure performance gate.
+parse verification consumes. Dialect rule: inside an ascmhl/ folder a file named
+as a generation (NNNN_*) is its History's, as the loader takes it; any other
+file goes by its header (is_ascmhl_v2 reads only the root start-tag), so a
+classic v1 file is not treated as ASC MHL for sitting in a folder named
+`ascmhl`.
 
 verify_item() then runs the right dialect verify for each item - classic via
 classic_verify, ASC MHL via ascmhl_history, both in-process through the shared
@@ -164,7 +165,7 @@ class _HistoryItem:
         raise NotImplementedError
 
     def load(self) -> "History":
-        """The History, cached; raises HistoryError (and lxml's XMLSyntaxError from a History folder)."""
+        """The History, cached; raises HistoryError."""
         if self._history is None:
             self._history = self._load()
         return self._history
@@ -178,7 +179,7 @@ class _HistoryItem:
         if self._history is None and not self._load_failed:
             try:
                 self.load()
-            except (ascmhl_history.HistoryError, etree.XMLSyntaxError):
+            except ascmhl_history.HistoryError:
                 self._load_failed = True
         return self._history
 
@@ -268,8 +269,14 @@ def _walk(root: Path, recursive: bool) -> _Walk:
 
 
 def _routes_to_ascmhl(mhl_file: Path) -> bool:
-    """Dialect decision for one file (see module docstring for the rule)."""
-    return mhl_file.parent.name == ascmhl_history.ASCMHL_FOLDER and is_ascmhl_v2(mhl_file)
+    """
+    Dialect decision for one file. In an ascmhl/ folder a file named as a
+    generation is its History's, as the loader takes it; any other goes by its
+    header.
+    """
+    if mhl_file.parent.name != ascmhl_history.ASCMHL_FOLDER:
+        return False
+    return ascmhl_history.GENERATION_RE.match(mhl_file.stem) is not None or is_ascmhl_v2(mhl_file)
 
 
 def classify(mhl_file: Path) -> DiscoveredItem:
