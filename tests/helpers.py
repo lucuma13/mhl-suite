@@ -13,6 +13,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 import xxhash
 from lxml import etree
 
@@ -62,6 +63,25 @@ def make_tree(root: Path, spec: dict):
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(content)
+
+
+def odd_name(parent: Path, name: str, content: bytes | None = b"data") -> Path:
+    """
+    Create `parent/name` - a file holding `content`, a directory for None -
+    under a name some filesystems refuse (a control character on NTFS, bytes
+    that are not UTF-8 on APFS). The test is skipped where this one does.
+    """
+    if os.name == "nt" and any("\udc80" <= ch <= "\udcff" for ch in name):
+        pytest.skip("a Windows name is UTF-16 text: it has no bytes that could fail to decode")
+    path = parent / name
+    try:
+        if content is None:
+            path.mkdir()
+        else:
+            path.write_bytes(content)
+    except (OSError, ValueError) as exc:
+        pytest.skip(f"the filesystem does not take this name ({getattr(exc, 'strerror', None) or exc})")
+    return path
 
 
 def sealed_tree(root: Path, spec: dict, *, algorithms=("md5",), **options) -> Path:

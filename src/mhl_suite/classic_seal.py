@@ -41,6 +41,8 @@ from mhl_suite.osutils import (
     relative_posix,
     seal_context,
     sync_to_disk,
+    unrecordable_names,
+    unrecordable_names_refusal,
     walk_tree,
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
@@ -242,20 +244,24 @@ def _reject_unsealable(
 ) -> None:
     """
     Abort the seal (SealError) before any hashing when the walked entries cannot
-    be sealed: nothing at all to record, names that are Unicode- equivalent or
-    byte-identical, then zero-byte files. Pure in-memory passes over the stat
-    info the walk already collected; on abort the O_EXCL manifest the caller
-    claimed is closed and unlinked. `removable` offers removing the empty files
-    as a remedy - not when the entries come from a list the manifest answers to,
-    which would then read them as missing.
+    be sealed: nothing at all to record, names XML cannot record, names that are
+    Unicode- equivalent or byte-identical, then zero-byte files. Pure in-memory
+    passes over the stat info the walk already collected; on abort the O_EXCL
+    manifest the caller claimed is closed and unlinked. `removable` offers
+    removing the empty files as a remedy - not when the entries come from a list
+    the manifest answers to, which would then read them as missing.
     """
     lines: list[str] = []
     hint = ""
     subject = None
+    lead = relative_posix(root, os.path.dirname(mhl_path))
     if not entries:
         lines.append("nothing to record")
         subject = root
         hint = "No file in scope: the directory is empty, or the exclude patterns leave nothing to seal."
+    elif names := unrecordable_names(rel if lead == "." else f"{lead}/{rel}" for rel, _ in entries):
+        message, hint = unrecordable_names_refusal(names)
+        lines.append(message)
     elif groups := colliding_identity_groups([rel for rel, _ in entries]):
         for group in groups:
             lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")

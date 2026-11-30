@@ -2,6 +2,8 @@
 
 import shutil
 
+import pytest
+
 from mhl_suite.testing import seal_helper
 from tests.helpers import make_tree
 
@@ -114,3 +116,13 @@ class TestRenameRefusals:
         assert rc == 2
         assert "already exists" in err
         assert generation_count(card) == 1
+
+    @pytest.mark.parametrize("dialect", ["asc", "classic"])
+    def test_new_name_no_manifest_can_record_is_refused(self, mhl, tmp_path, dialect):
+        card = tmp_path / "card"
+        make_tree(card, {"a.mov": b"aa"})
+        assert mhl(["generate", dialect, card])[0] == 0
+        rc, _, err = mhl(["rename", card / "a.mov", card / "b\x01.mov"])
+        assert rc == 2
+        assert err == "Error: 1 name cannot be recorded in an MHL:\n           b'b\\x01.mov'  (control character)\n"
+        assert (card / "a.mov").exists()

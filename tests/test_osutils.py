@@ -636,6 +636,62 @@ class TestCollidingIdentityGroups:
         assert osutils.colliding_identity_groups([p1, p2, "ros\u00e9/other.mov"]) == [[p1, p2]]
 
 
+class TestUnrecordableNames:
+    """
+    What an MHL cannot record, and how it is shown instead. A manifest is XML
+    1.0 in UTF-8 (spec 6.1, 6.2); a POSIX filename is bytes, and one that is not
+    UTF-8 reaches Python with each such byte as a lone surrogate (PEP 383) -
+    written here as its escape, so the cases run whatever names the host
+    filesystem takes.
+    """
+
+    @pytest.mark.parametrize(
+        ("text", "reason"),
+        [
+            ("ros\u00e9.mov", None),
+            (" tab\there, new\nline, return\r.mov ", None),  # the whitespace XML carries
+            ("ros\udce9.mov", "not valid UTF-8"),  # b"ros\xe9.mov", Latin-1
+            ("clip\x01.mov", "control character"),
+            ("clip\ufffe.mov", "not a character XML allows"),
+            ("ros\udce9\x01.mov", "not valid UTF-8"),
+        ],
+    )
+    def test_reason_a_text_cannot_be_recorded(self, monkeypatch, text, reason):
+        monkeypatch.setattr(osutils.sys, "getfilesystemencoding", lambda: "utf-8")
+        assert osutils.unrecordable(text) == reason
+
+    def test_names_are_listed_once_as_the_path_down_to_them(self):
+        """A directory so named is one entry, not one per file beneath it; byte order."""
+        rels = ["A/ok.mov", "b\x01.mov", "B\x02/x.mov", "B\x02/y.mov", "B\x02/z\x03.mov"]
+        assert osutils.unrecordable_names(rels) == ["B\x02", "B\x02/z\x03.mov", "b\x01.mov"]
+
+    def test_refusal_shows_each_name_as_bytes_with_its_reason(self):
+        message, hint = osutils.unrecordable_names_refusal(["Clips/a\x01.mov", "b\ufffe"])
+        assert message == (
+            "2 names cannot be recorded in an MHL:\n"
+            "    b'Clips/a\\x01.mov'  (control character)\n"
+            "    b'b\\xef\\xbf\\xbe'  (not a character XML allows)"
+        )
+        assert hint == "Rename them, or exclude them with -e, and retry."
+        message, hint = osutils.unrecordable_names_refusal(["a\x01.mov"])
+        assert message.splitlines()[0] == "1 name cannot be recorded in an MHL:"
+        assert hint == "Rename it, or exclude it with -e, and retry."
+        if os.name != "nt":  # a POSIX name is bytes: the ones on disk are what is shown
+            message, _ = osutils.unrecordable_names_refusal(["Clips/ros\udce9.mov"])
+            assert message.splitlines()[1] == "    b'Clips/ros\\xe9.mov'  (not valid UTF-8)"
+
+    def test_free_text_takes_the_unrecordable_escaped(self):
+        text = "excluded: ros\udce9*, a\x01b, c\ufffe;\n\tros\u00e9 kept"
+        assert osutils.escape_unrecordable(text) == "excluded: ros\\xe9*, a\\x01b, c\\ufffe;\n\tros\u00e9 kept"
+
+    def test_streams_write_what_they_cannot_encode_escaped(self):
+        line = "ros\udce9 ros\u00e9 \U0001f3ac"
+        assert line.encode("utf-8", osutils.UNENCODABLE) == b"ros\\xe9 ros\xc3\xa9 \xf0\x9f\x8e\xac"
+        assert line.encode("ascii", osutils.UNENCODABLE) == b"ros\\xe9 ros\\xe9 \\U0001f3ac"
+        with pytest.raises(UnicodeDecodeError):  # an encoder's handler: decoding errors are not its to settle
+            b"\xe9".decode("utf-8", osutils.UNENCODABLE)
+
+
 class TestDurableWrites:
     """
     replace_file / stage_replacement - how a file with previous content is

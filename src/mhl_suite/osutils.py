@@ -18,6 +18,11 @@ The concerns that live here:
     not_found_message() / unreadable_message() are the CLIs' and engines' one
     wording for a path that is absent (with the normalization hint) or that the
     OS refused to read.
+  * Names an MHL cannot record - unrecordable() / unrecordable_names(): text
+    XML cannot carry (bytes that are no text, control characters), with the
+    sealers' one wording for refusing such names; escape_unrecordable() for a
+    manifest's free text, and escape_unencodable(), the error handler through
+    which every verb prints such a name.
   * Path text - relative_posix(): the forward-slash relative form manifests
     record; to_terminal_sep(): the one place those paths are rendered with the
     platform separator; supports_color(): whether ANSI colour should be written
@@ -29,11 +34,13 @@ The concerns that live here:
     the medium, and a file with previous content is replaced atomically.
 """
 
+import codecs
 import contextlib
 import functools
 import getpass
 import os
 import platform
+import re
 import secrets
 import subprocess
 import sys
@@ -45,7 +52,7 @@ from typing import TYPE_CHECKING, Protocol
 from mhl_suite.sorting import sort_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Iterable, Iterator
+    from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 
     OnSkip = Callable[[str, str, bool], None]
 
@@ -722,6 +729,97 @@ def normalization_variant_on_disk(path: str) -> str | None:
         return None
     resolved = resolve_on_disk(drive + os.sep, rel, {})
     return resolved if resolved is not None and resolved != abspath else None
+
+
+# -----------------------------------------------------------------------------
+# Names an MHL cannot record
+#
+# A manifest is an XML 1.0 document encoded as UTF-8: its text is Unicode
+# characters, and XML has no escape for the ones it leaves out. A POSIX filename
+# is bytes. So two kinds of name have no place in a manifest: one whose bytes
+# are not text in the filesystem encoding - ext4, XFS and their kin take any
+# byte but NUL and '/', and Python carries the undecodable ones as lone
+# surrogates (PEP 383) - and one holding a control character other than a tab, a
+# newline or a carriage return. The sealers refuse both by name, before any
+# hashing. The other verbs meet such a name only as something to print - a file
+# on disk that no manifest records - and write it through escape_unencodable,
+# its bytes escaped.
+# -----------------------------------------------------------------------------
+
+# What the XML 1.0 `Char` production leaves out.
+_NOT_XML_TEXT = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def unrecordable(text: str) -> "str | None":
+    """
+    Why an MHL cannot record `text` - a name, an ignore pattern - or None when
+    it can.
+    """
+    found = _NOT_XML_TEXT.findall(text)
+    if not found:
+        return None
+    if any("\ud800" <= ch <= "\udfff" for ch in found):
+        return f"not valid {codecs.lookup(sys.getfilesystemencoding()).name.upper()}"
+    return "control character" if any(ch < " " for ch in found) else "not a character XML allows"
+
+
+def unrecordable_names(rel_paths: "Iterable[str]") -> "list[str]":
+    """
+    The entries among `rel_paths` (posix, relative) whose own name an MHL cannot
+    record, each once, as the path down to that name. Ordered by their bytes, so
+    the same tree lists the same way on every volume.
+    """
+    found: set[str] = set()
+    for rel in rel_paths:
+        if _NOT_XML_TEXT.search(rel) is None:
+            continue
+        parts = rel.split("/")
+        found.update("/".join(parts[: i + 1]) for i, part in enumerate(parts) if _NOT_XML_TEXT.search(part))
+    return sorted(found, key=os.fsencode)
+
+
+def unrecordable_names_refusal(names: "Sequence[str]") -> "tuple[str, str]":
+    """
+    The sealers' one wording for refusing unrecordable_names(): (message, hint).
+    Each name is shown as its bytes.
+    """
+    plural = len(names) != 1
+    lines = [f"{len(names)} {'names' if plural else 'name'} cannot be recorded in an MHL:"]
+    lines.extend(f"    {os.fsencode(name)!r}  ({unrecordable(name.rpartition('/')[2])})" for name in names)
+    them = "them" if plural else "it"
+    return "\n".join(lines), f"Rename {them}, or exclude {them} with -e, and retry."
+
+
+def escape_unrecordable(text: str) -> str:
+    """
+    `text` with what XML cannot carry escaped, as the terminal shows it: for a
+    manifest's free text (its creatorinfo and metadata), which names things for
+    a reader and is never matched against the disk. Its line breaks stay.
+    """
+    return _NOT_XML_TEXT.sub(lambda found: _escape(found.group()), text)
+
+
+def escape_unencodable(error: UnicodeError) -> "tuple[str, int]":
+    """
+    The codec error handler (registered as UNENCODABLE) the CLI's streams and
+    the verification report write through: what a stream cannot encode goes out
+    escaped instead of raising. The bytes of an undecodable filename - Python
+    carries each as a lone surrogate U+DC80..U+DCFF - are written as the bytes
+    they stand for, \\xNN; anything else as backslashreplace would write it.
+    """
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    return "".join(_escape(ch) for ch in error.object[error.start : error.end]), error.end
+
+
+def _escape(ch: str) -> str:
+    if "\udc80" <= ch <= "\udcff":
+        return f"\\x{ord(ch) - 0xDC00:02x}"
+    return f"\\x{ord(ch):02x}" if ch < "\x80" else ch.encode("ascii", "backslashreplace").decode("ascii")
+
+
+UNENCODABLE = "mhl_suite.escape"
+codecs.register_error(UNENCODABLE, escape_unencodable)
 
 
 # -----------------------------------------------------------------------------

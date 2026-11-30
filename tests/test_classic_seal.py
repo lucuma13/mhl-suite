@@ -20,7 +20,7 @@ from mhl_suite import __version__
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import hashing as core_hashing
 from mhl_suite.classic_seal import SealError
-from tests.helpers import make_tree
+from tests.helpers import make_tree, odd_name
 
 
 class TestSeal:
@@ -787,3 +787,32 @@ class TestSealUnicodeCollisionGuard:
         rc, _, _ = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
         assert rc == 0
         assert len(list(tmp_path.glob("*.mhl"))) == 1
+
+
+class TestSealUnrecordableNames:
+    """
+    A name XML cannot carry - bytes that are not UTF-8, a control character - is
+    refused by name before hashing, judged as the manifest would record it.
+    """
+
+    @pytest.mark.parametrize("name", ["clip\x01.mov", "clip\udce9.mov"], ids=["control character", "not UTF-8"])
+    def test_seal_refuses_names_no_manifest_can_record(self, mhl, tmp_path, name):
+        make_tree(tmp_path, {"Clips/ok.mov": b"aa"})
+        odd_name(tmp_path / "Clips", name)
+        rc, out, err = mhl(["generate", "classic", "-v", tmp_path])
+        assert (rc, out) == (2, "")
+        assert err.startswith("Error: 1 name cannot be recorded in an MHL:\n")
+        assert repr(os.fsencode(f"Clips/{name}")) in err
+        assert list(tmp_path.glob("*.mhl")) == [], "a refused seal must leave no manifest behind"
+        assert mhl(["generate", "classic", tmp_path, "-e", "clip?.mov"])[0] == 0  # the remedy the error names
+
+    def test_sealed_directory_name_counts_only_where_the_manifest_records_it(self, mhl, tmp_path):
+        """A manifest written above the sealed directory (-o) records that directory's name too."""
+        root = odd_name(tmp_path, "ca\x01rd", None)
+        (root / "a.mov").write_bytes(b"aa")
+        rc, _, err = mhl(["generate", "classic", root, "-o", tmp_path])
+        assert rc == 2
+        assert repr(os.fsencode("ca\x01rd")) in err
+        assert list(tmp_path.glob("*.mhl")) == []
+        assert mhl(["generate", "classic", root])[0] == 0
+        assert mhl(["verify", root])[0] == 0

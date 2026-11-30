@@ -12,7 +12,7 @@ import pytest
 from mhl_suite.ascmhl_history import load_history
 from mhl_suite.cli import mhl as mhl_tool
 from mhl_suite.cli import toolkit
-from tests.helpers import make_tree
+from tests.helpers import make_tree, odd_name
 
 
 def generation_count(root):
@@ -489,6 +489,51 @@ class TestGenerateUnicodeCollisionGuard:
         assert rc == 2
         assert "Unicode-equivalent" in err
         assert not (root / "ascmhl").exists(), "aborted generate must write no history"
+
+
+class TestGenerateUnrecordableNames:
+    """
+    A name XML cannot carry - bytes that are not UTF-8, a control character -
+    has no place in a manifest (spec 6.1, 6.2): generate refuses it by name
+    before hashing, and writes nothing.
+    """
+
+    @pytest.mark.parametrize("name", ["clip\x01.mov", "clip\udce9.mov"], ids=["control character", "not UTF-8"])
+    def test_generate_refuses_names_no_manifest_can_record(self, mhl, tmp_path, name):
+        root = tmp_path / "card"
+        make_tree(root, {"Clips/ok.mov": b"aa"})
+        odd_name(root / "Clips", name)
+        rc, out, err = mhl(["generate", "-v", root])
+        assert (rc, out) == (2, "")
+        assert err.startswith("Error: 1 name cannot be recorded in an MHL:\n")
+        assert repr(os.fsencode(f"Clips/{name}")) in err
+        assert not (root / "ascmhl").exists(), "a refused generate must write no history"
+        assert mhl(["generate", root, "-e", "clip?.mov"])[0] == 0  # the remedy the error names
+        assert generation_count(root) == 1
+
+    def test_generate_refuses_an_ignore_pattern_no_manifest_can_record(self, mhl, tmp_path):
+        """
+        A generation records its patterns, and every later run applies them as
+        recorded.
+        """
+        root = tmp_path / "card"
+        make_tree(root, {"a.mov": b"aa"})
+        rc, _, err = mhl(["generate", root, "-e", "clip\x01*"])
+        assert rc == 2
+        assert err.startswith("Error: ignore pattern b'clip\\x01*' cannot be recorded in an MHL (control character)\n")
+        assert not (root / "ascmhl").exists()
+
+    def test_generate_refuses_a_root_no_generation_can_be_named_after(self, mhl, tmp_path):
+        """
+        Spec 6.3 names a generation after its directory, and the chain file
+        records that name.
+        """
+        root = odd_name(tmp_path, "ca\x01rd", None)
+        (root / "a.mov").write_bytes(b"aa")
+        rc, _, err = mhl(["generate", root])
+        assert rc == 2
+        assert "cannot take a generation: its name cannot be recorded in an MHL (control character)" in err
+        assert not (root / "ascmhl").exists()
 
 
 class TestGenerateSubset:

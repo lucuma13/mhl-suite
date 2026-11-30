@@ -93,6 +93,9 @@ from mhl_suite.osutils import (
     replace_file,
     seal_context,
     sync_to_disk,
+    unrecordable,
+    unrecordable_names,
+    unrecordable_names_refusal,
     walk_tree,
 )
 from mhl_suite.record import HashEntry, MediaRecord, compute_entries, file_dates, iso_timestamp
@@ -536,14 +539,33 @@ class _Level:
     manifest_c4: "str | None" = None
 
 
-def _not_a_directory(root: Path) -> AscmhlGenerateError:
+def _history_root(root: "str | Path") -> Path:
     """
-    The error for a root that is no directory: absent (with the normalization
-    hint) or a file.
+    `root` absolute, or AscmhlGenerateError when it cannot take a generation: it
+    is absent (with the normalization hint), a file, or a directory no
+    generation can be named after (reject_unrecordable_root).
     """
+    root = Path(os.path.abspath(os.fspath(root)))
     if not root.exists():
-        return AscmhlGenerateError("not found", subject=root, hint=normalization_hint(root))
-    return AscmhlGenerateError("is not a directory", subject=root)
+        raise AscmhlGenerateError("not found", subject=root, hint=normalization_hint(root))
+    if not root.is_dir():
+        raise AscmhlGenerateError("is not a directory", subject=root)
+    reject_unrecordable_root(root)
+    return root
+
+
+def reject_unrecordable_root(root: Path) -> None:
+    """
+    AscmhlGenerateError for a history root whose own name no manifest can record
+    (osutils.unrecordable): each generation is named after its directory, and
+    the chain file records that name.
+    """
+    if (reason := unrecordable(root.name)) is not None:
+        raise AscmhlGenerateError(
+            f"cannot take a generation: its name cannot be recorded in an MHL ({reason})",
+            subject=root,
+            hint="Each generation is named after its directory, and the chain file records that name: rename it.",
+        )
 
 
 def _recorded_algorithms(history: History) -> "tuple[str, ...]":
@@ -598,13 +620,14 @@ def _level_view(history: History, effective: "list[str]") -> History:
     return History(root=history.root, generations=[*history.generations, pending])
 
 
-def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileItem]") -> None:
+def _reject_unsealable_names(prefix: str, tree: "_DirItem", files: "list[_FileItem]") -> None:
     """
-    Abort the generate (AscmhlGenerateError) if any walked names - file or
-    directory - share one NFC identity: such pairs cannot be told apart by
-    verify's equivalence fallback or by normalizing tools, and they merge on
-    the first copy to APFS/HFS+ (see colliding_identity_groups). Runs before
-    any hashing.
+    Abort the generate (AscmhlGenerateError) over walked names - file or
+    directory - a manifest cannot hold: first those XML cannot record at all,
+    then those that share one NFC identity - such pairs cannot be told apart by
+    verify's equivalence fallback or by normalizing tools, and they merge on the
+    first copy to APFS/HFS+ (see colliding_identity_groups). Runs before any
+    hashing.
     """
     walked_rels = [item.rel for item in files]
     stack = [tree]
@@ -613,6 +636,9 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
         stack.extend(node.subdirs)
         if node.rel:
             walked_rels.append(node.rel)
+    if names := unrecordable_names(scope_path(prefix, rel) for rel in walked_rels):
+        message, hint = unrecordable_names_refusal(names)
+        raise AscmhlGenerateError(message, hint=hint)
     collisions = colliding_identity_groups(walked_rels)
     if not collisions:
         return
@@ -622,6 +648,20 @@ def _reject_walked_collisions(prefix: str, tree: "_DirItem", files: "list[_FileI
         lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
         lines.extend(f"    {r}  ({r.encode('utf-8')!r})" for r in scoped)
     raise AscmhlGenerateError("\n".join(lines), hint="Rename the files so no two names are equivalent, and retry.")
+
+
+def _reject_unrecordable_patterns(patterns: "Iterable[str]") -> None:
+    """
+    Abort the generate (AscmhlGenerateError) over an ignore pattern a manifest
+    cannot record: a generation records its patterns, and every later run
+    applies them as recorded.
+    """
+    for pattern in patterns:
+        if (reason := unrecordable(pattern)) is not None:
+            raise AscmhlGenerateError(
+                f"ignore pattern {os.fsencode(pattern)!r} cannot be recorded in an MHL ({reason})",
+                hint="A generation records its ignore patterns: write ? in place of each character it cannot record.",
+            )
 
 
 def _walk_skip(matcher: IgnoreMatcher, prefix: str, subset: "Subset | None") -> "Callable[[str, str, bool], bool]":
@@ -742,7 +782,7 @@ def _scan_level(
     # (unreadable, skipped) is sorted once after the levels merge, and the
     # _DirItem tree needs no order at all - its only consumer is the directory
     # hash, which sorts its own child digests.
-    _reject_walked_collisions(prefix, tree, files)
+    _reject_unsealable_names(prefix, tree, files)
     supplied = None if precomputed is None else _supplied_digests(precomputed, prefix, files)
 
     recorded_by_path = {r.path: r for r in recorded}
@@ -1189,9 +1229,7 @@ def generate_ascmhl(
     if precomputed is not None and options.directory_hashes:
         raise AscmhlGenerateError("directory hashes need every file of the tree hashed, not precomputed digests")
 
-    root = Path(os.path.abspath(os.fspath(root)))
-    if not root.is_dir():
-        raise _not_a_directory(root)
+    root = _history_root(root)
 
     op_start = datetime.now(UTC)
     history = _load_root_history(root)
@@ -1204,6 +1242,7 @@ def generate_ascmhl(
     if not algorithms:
         algorithms = _recorded_algorithms(history) or (DEFAULT_ALGORITHM,)
     patterns = tuple(normalize_ignore_pattern(p) for p in options.ignore_patterns)
+    _reject_unrecordable_patterns(patterns)
     options = replace(options, algorithms=algorithms, ignore_patterns=patterns)
     if subset is not None:
         recorded_patterns = merged_ignore_patterns(_inherited_ignores(history))
@@ -1366,9 +1405,7 @@ def initiate_from_generations(
     media: one generation per entry of `generations`, in order. Returns the
     manifest paths and every record's report entry. Never prints, never exits.
     """
-    root = Path(os.path.abspath(os.fspath(root)))
-    if not root.is_dir():
-        raise _not_a_directory(root)
+    root = _history_root(root)
     if (root / ASCMHL_FOLDER).exists():
         raise AscmhlGenerateError(
             "already has an ASC MHL history",
@@ -1451,7 +1488,7 @@ def _refactored_level(history: History, merged_ignores: "list[str]", records: "l
         files.append(item)
     if not files:
         raise AscmhlGenerateError("nothing to record")
-    _reject_walked_collisions("", tree, files)
+    _reject_unsealable_names("", tree, files)
     return _Level(
         prefix="", history=history, merged_ignores=merged_ignores, tree=tree, files=files, recorded=[], children=[]
     )

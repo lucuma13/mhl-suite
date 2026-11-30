@@ -37,6 +37,7 @@ from mhl_suite.ascmhl_generate import (
     append_generation,
     next_generation_path,
     record_in_directory_file,
+    reject_unrecordable_root,
     write_manifest,
 )
 from mhl_suite.ascmhl_history import (
@@ -59,6 +60,8 @@ from mhl_suite.osutils import (
     replace_file,
     resolve_on_disk,
     unreadable_message,
+    unrecordable_names,
+    unrecordable_names_refusal,
     walk_tree,
 )
 from mhl_suite.osutils import seal_context as volume_context
@@ -168,14 +171,17 @@ def _rel_posix(path: Path, root: Path) -> str:
 
 def _validate_rename(old: Path, new: Path, history_root: Path) -> None:
     """
-    Refuse a rename that leaves the history at `history_root` or touches its
-    ascmhl folder.
+    Refuse a rename that leaves the history at `history_root`, touches its
+    ascmhl folder, or takes a path the generation recording it cannot hold.
     """
     if enclosing_history_root(new) != history_root:
         raise AscmhlGenerateError("cannot rename across ASC MHL history boundaries")
     for rel in (old.relative_to(history_root), new.relative_to(history_root)):
         if ASCMHL_FOLDER in rel.parts:
             raise AscmhlGenerateError("cannot rename inside an ascmhl folder")
+    if names := unrecordable_names([_rel_posix(new, history_root)]):
+        raise AscmhlGenerateError(unrecordable_names_refusal(names)[0])
+    reject_unrecordable_root(history_root)
 
 
 def _rehashed_file_entry(

@@ -29,7 +29,15 @@ from mhl_suite.algorithms import HashCheck, classic_check
 from mhl_suite.classic_verify import NotManifestError, ParsedManifest, parse_classic_manifest
 from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
-from mhl_suite.osutils import discard, normalization_hint, rename_target_taken, replace_file, stage_replacement
+from mhl_suite.osutils import (
+    discard,
+    normalization_hint,
+    rename_target_taken,
+    replace_file,
+    stage_replacement,
+    unrecordable_names,
+    unrecordable_names_refusal,
+)
 from mhl_suite.record import iso_timestamp
 from mhl_suite.verify import HashComparison, Status, VerifyEntry, VerifyReport, verify_exit_code, verify_records
 from mhl_suite.xmlutil import localname
@@ -493,9 +501,9 @@ def plan_rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.
     all. `plan.edits` is empty when no classic manifest records the item.
 
     Raises MhlError when the rename cannot be attempted: bad arguments, the new
-    path would leave the folder of a manifest that records the item, or a
-    manifest above it cannot be edited safely. A malformed or unreadable
-    manifest above the item raises too.
+    path would leave the folder of a manifest that records the item or is one it
+    cannot record, or a manifest above it cannot be edited safely. A malformed
+    or unreadable manifest above the item raises too.
     """
     old = os.path.abspath(os.fspath(old_path))
     new = os.path.abspath(os.fspath(new_path))
@@ -518,6 +526,8 @@ def plan_rename_classic(old_path: "str | os.PathLike[str]", new_path: "str | os.
             new_rel = _rel_posix(new, directory)
             if new_rel == ".." or new_rel.startswith("../"):
                 raise MhlError(f"is outside the folder of {manifest}", subject=new)
+            if names := unrecordable_names([new_rel]):
+                raise MhlError(unrecordable_names_refusal(names)[0])
             entries += verify_records(directory, records, size_only=True)
             with open(manifest, "rb") as fh:
                 data = fh.read()
