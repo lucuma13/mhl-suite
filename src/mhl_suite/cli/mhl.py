@@ -75,6 +75,7 @@ from mhl_suite.cli.toolkit import (
     log_success,
     log_warning,
     make_parser,
+    start_up,
 )
 from mhl_suite.discovery import (
     AscmhlHistory,
@@ -1673,8 +1674,10 @@ def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callabl
 
 def main() -> None:
     """
-    Console-script entry point: the CLI body runs inside the PyPI update check.
+    Console-script entry point: after the start-up, the CLI body runs inside the
+    PyPI update check.
     """
+    start_up()
     run_with_update_check("mhl-suite", __version__, _main)
 
 

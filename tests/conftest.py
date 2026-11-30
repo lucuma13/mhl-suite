@@ -8,6 +8,7 @@ inherits it.
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +32,21 @@ def _no_update_check(monkeypatch):
 def mhl():
     """Execute the mhl CLI in-process and capture."""
     return invoke_mhl
+
+
+@pytest.fixture
+def mhl_process():
+    """
+    Run the mhl CLI as a process of its own - the one way to see what the
+    interpreter's start-up and the real streams' encoding do - and return the
+    CompletedProcess, its output as bytes. `env` is laid over the environment.
+    """
+
+    def run(argv, env=None):
+        command = [sys.executable, "-m", "mhl_suite.cli.mhl", *(os.fspath(arg) for arg in argv)]
+        return subprocess.run(command, capture_output=True, env={**os.environ, **(env or {})}, check=False)
+
+    return run
 
 
 @pytest.fixture

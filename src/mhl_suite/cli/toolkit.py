@@ -1,14 +1,16 @@
 """
-The toolkit an mhl-aware CLI is built from: the logging helpers and their colour
-rule, `fail` for an engine error, the signal handling, the live progress bar,
-the argparse scaffolding (`make_parser`, the `-e/--exclude` options and the
-`existing` path type).
+The toolkit an mhl-aware CLI is built from: `start_up` for the first call of its
+entry point (UTF-8 Mode, streams that escape what they cannot encode), the
+logging helpers and their colour rule, `fail` for an engine error, the signal
+handling, the live progress bar, the argparse scaffolding (`make_parser`, the
+`-e/--exclude` options and the `existing` path type).
 
 Nothing here prints on its own account: the helpers render what a CLI hands them
 and return the exit code to end with; the caller exits.
 """
 
 import argparse
+import codecs
 import contextlib
 import os
 import signal
@@ -24,7 +26,7 @@ from rich.text import Text
 
 from mhl_suite._exit_codes import WARNINGS, ExitCode, SignalExit
 from mhl_suite.errors import MhlError
-from mhl_suite.osutils import not_found_message, supports_color
+from mhl_suite.osutils import UNENCODABLE, not_found_message, supports_color
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -121,6 +123,57 @@ def log_error(
     console: "ConsoleLike | None" = None,
 ) -> None:
     log(msg, colour=RED, stream=sys.stderr, console=console)
+
+
+# -----------------------------------------------------------------------------
+# Start-up
+# -----------------------------------------------------------------------------
+# What a CLI settles before it reads a path or prints one: file names decode as
+# UTF-8, and a name that is no text at all still prints.
+
+
+def start_up() -> None:
+    """The first call of a CLI's entry point: the start-up steps, in order."""
+    _ensure_utf8_mode()
+    _escape_unencodable_output()
+
+
+def _ensure_utf8_mode() -> None:
+    """
+    Restart the interpreter in UTF-8 Mode unless file names already decode as
+    UTF-8.
+
+    A POSIX file name is bytes, an MHL path UTF-8 text. Before Python 3.15 the
+    bytes are decoded with the locale's encoding, so under a non-UTF-8 locale -
+    LANG=en_US is ISO-8859-1 - the UTF-8 bytes of a name read as other
+    characters: a manifest records a name that is not on disk, and one sealed
+    elsewhere reads as missing. UTF-8 Mode decodes names as UTF-8 whatever the
+    locale. It is 3.15's default (PEP 686); a 3.15 run that switched it off
+    (PYTHONUTF8=0) is restarted the same way.
+
+    The new interpreter replaces this process - same pid, same streams - so the
+    caller sees one run. Nothing to do on macOS, whose filesystem encoding is
+    UTF-8 by definition, nor on Windows, where names are UTF-16. An interpreter
+    started with its own -X utf8 setting is left to it, which is also what keeps
+    the restart from repeating.
+    """
+    if os.name == "nt" or sys.flags.utf8_mode or not sys.executable or "utf8" in getattr(sys, "_xoptions", {}):
+        return
+    if codecs.lookup(sys.getfilesystemencoding()).name == "utf-8":
+        return
+    os.execv(sys.executable, [sys.executable, "-X", "utf8", *sys.orig_argv[1:]])  # noqa: S606 - this very interpreter
+
+
+def _escape_unencodable_output() -> None:
+    """
+    Have stdout and stderr write what they cannot encode as escapes rather than
+    raise: a line naming a file whose name is not valid UTF-8 still prints.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            with contextlib.suppress(ValueError, OSError):  # a detached or replaced stream: left as it is
+                reconfigure(errors=UNENCODABLE)
 
 
 # -----------------------------------------------------------------------------

@@ -3,6 +3,7 @@ How `mhl` is invoked, whatever the verb: the top-level parser, the dialect
 default and the -h/-a slip hint.
 """
 
+import os
 import signal
 from importlib.metadata import metadata
 
@@ -11,7 +12,7 @@ import pytest
 from mhl_suite import __version__
 from mhl_suite import hashing as core_hashing
 from mhl_suite.testing import seal_helper
-from tests.helpers import make_tree
+from tests.helpers import make_tree, odd_name
 
 
 def make_card(tmp_path):
@@ -146,3 +147,39 @@ class TestInterrupt:
         bar = live_bars[-1]
         assert bar.label.plain.endswith(f" {word}")
         assert bar._bar.finished_style == "red"
+
+
+class TestFileNameEncoding:
+    """
+    An MHL path is UTF-8 text (spec 6.2); a POSIX file name is bytes. The CLI
+    reads names as UTF-8 whatever the locale - restarting the interpreter in
+    UTF-8 Mode where it would decode them otherwise - and a name that is not
+    UTF-8 at all is printed, and written to the report, with its bytes escaped.
+    """
+
+    def test_names_are_recorded_as_utf8_whatever_the_locale(self, mhl, mhl_process, tmp_path):
+        card = tmp_path / "card"
+        make_tree(card, {"ros\u00e9.mov": b"aa"})
+        # The C locale with UTF-8 Mode switched off: file names decode as ASCII.
+        run = mhl_process(["generate", "classic", card], env={"LC_ALL": "C", "PYTHONUTF8": "0"})
+        assert run.returncode == 0, run.stderr
+        assert "ros\u00e9.mov".encode() in next(card.glob("*.mhl")).read_bytes()
+        assert mhl(["verify", card])[0] == 0  # the manifest names the file on disk
+
+    def test_a_name_that_is_not_utf8_is_shown_with_its_bytes_escaped(self, mhl, mhl_process, tmp_path):
+        card = tmp_path / "card"
+        make_tree(card, {"a.mov": b"aa"})
+        assert mhl(["generate", card])[0] == 0
+        odd_name(card, "ros\udce9.mov")
+        run = mhl_process(["verify", "-v", "--report", card])
+        assert run.returncode == 21  # an unknown file: a warning
+        assert b"[WARNING] unknown file: ros\\xe9.mov" in run.stdout + run.stderr
+        report = next(card.glob("mhl_report_*.log")).read_text(encoding="utf-8")  # the report stays UTF-8
+        assert "ros\\xe9.mov" in report
+
+    @pytest.mark.skipif(os.name == "nt", reason="a Windows argument is UTF-16 text: no bytes that could fail to decode")
+    def test_an_argument_that_is_not_utf8_is_named_with_its_bytes_escaped(self, mhl_process, tmp_path):
+        """A name need not exist on any filesystem to arrive as an argument."""
+        run = mhl_process(["verify", tmp_path / "ros\udce9.mov"])
+        assert run.returncode == 2
+        assert run.stderr.endswith(b"ros\\xe9.mov' not found\n")

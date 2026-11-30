@@ -18,7 +18,7 @@ from typing import TextIO
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import WARNINGS, ExitCode
-from mhl_suite.osutils import current_username, filename_timestamp, friendly_hostname, sync_to_disk
+from mhl_suite.osutils import UNENCODABLE, current_username, filename_timestamp, friendly_hostname, sync_to_disk
 from mhl_suite.verify import ErrorKind, Status, SubsetScope, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
@@ -96,11 +96,15 @@ def open_report(src: Path) -> Generator[tuple[TextIO, Path]]:
     Unlike the old streaming approach, this file handle is only used by
     render_report() which writes the complete structured report at the end of
     the verification run. Nothing is written here at open time.
+
+    The report is UTF-8. A name that is not valid UTF-8 - no manifest records
+    one, but an unknown file or a directory above the MHL can carry one - is
+    written with its bytes escaped, as the terminal shows it.
     """
     report_dir = src if src.is_dir() else src.parent
     timestamp = filename_timestamp(datetime.now(UTC))
     report_path = report_dir / f"mhl_report_{src.name}_{timestamp}.log"
-    with open(report_path, "w", encoding="utf-8", newline="\n") as fh:
+    with open(report_path, "w", encoding="utf-8", errors=UNENCODABLE, newline="\n") as fh:
         yield fh, report_path
         sync_to_disk(fh)
 
