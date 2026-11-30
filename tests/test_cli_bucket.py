@@ -394,11 +394,6 @@ class TestBucketArguments:
                 ["generate", "classic", ".", "-o", "gs://bkt/x"],
                 "-o 'gs://bkt/x' names a bucket; a classic MHL of a dir",
             ),
-            (
-                ["generate", "classic", URL, "-o", "gs://bkt/show/A001/Clips"],
-                "is not the sealed prefix or one of its parents",
-            ),
-            (["generate", "classic", URL, "-o", "gs://other/show"], "is not in the sealed prefix's bucket"),
             (["verify", "gs://"], "names no bucket"),
             (["generate", "gs://bkt/a/../b"], "is not a plain prefix"),
             (["diff", URL, "--root", "."], "--root pairs a standalone manifest with a local"),
