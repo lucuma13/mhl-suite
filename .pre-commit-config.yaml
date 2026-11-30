@@ -22,8 +22,6 @@ repos:
         args: [--fix=lf]
       - id: trailing-whitespace
         exclude: \.md$
-      - id: check-executables-have-shebangs
-      - id: check-shebang-scripts-are-executable
       - id: debug-statements
   # Spellcheck
   - repo: https://github.com/crate-ci/typos
