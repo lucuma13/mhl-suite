@@ -55,7 +55,7 @@ from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import ASC_FORMATS, asc_check
 from mhl_suite.ascmhl_dircheck import verify_directories
 from mhl_suite.errors import MhlError
-from mhl_suite.osutils import resolve_on_disk, unreadable_message, walk_tree
+from mhl_suite.osutils import resolve_on_disk, walk_tree
 from mhl_suite.record import HashEntry, MediaRecord
 from mhl_suite.sorting import sort_key
 from mhl_suite.subset import NO_WHOLE_DIRECTORY_NOTICE
@@ -383,29 +383,44 @@ class _Folder(Protocol):
         ...
 
 
+@contextlib.contextmanager
+def _reading(path: Path) -> "Generator[None]":
+    """
+    A read of `path` the OS refuses, at once or midway, is a HistoryError (1)
+    naming it: the OSError of a failed read need not carry the file.
+    """
+    try:
+        yield
+    except OSError as exc:
+        raise HistoryError(f"cannot be read: {exc.strerror or exc}", subject=path) from exc
+
+
 @dataclass(frozen=True)
 class _DiskFolder:
     folder: Path
 
     def present(self) -> bool:
-        return self.folder.is_dir()
+        with _reading(self.folder):
+            return self.folder.is_dir()
 
     def names(self) -> "list[str]":
-        return [entry.name for entry in self.folder.iterdir()] if self.folder.is_dir() else []
+        with _reading(self.folder):
+            return [entry.name for entry in self.folder.iterdir()] if self.folder.is_dir() else []
 
     def where(self, name: str = "") -> Path:
         return self.folder / name if name else self.folder
 
     @contextlib.contextmanager
     def source(self, name: str) -> "Generator[BinaryIO]":
-        with open_for_lxml(self.folder / name) as fh:
+        with _reading(self.folder / name), open_for_lxml(self.folder / name) as fh:
             yield fh
 
     def path(self, name: str) -> Path:
         return self.folder / name
 
     def digest(self, name: str, factory: "Callable[[], Hasher]") -> str:
-        return hashing.get_hashes(os.fspath(self.folder / name), [factory])[0]
+        with _reading(self.folder / name):
+            return hashing.get_hashes(os.fspath(self.folder / name), [factory])[0]
 
 
 @dataclass(frozen=True)
@@ -471,8 +486,9 @@ def _generations(folder: _Folder, root: "str | Path") -> "tuple[list[Generation]
     conforming generation file (NNNN_*.mhl; ._ copies and other names skipped)
     must be one the chain lists. Raises a HistoryError subclass for the
     history-integrity failures (missing history 30 / modified manifest 31 /
-    missing chain 32 / missing manifest 33 / unchained manifest 34) and
-    MalformedHistoryError (40) naming the file and libxml2's reason. No media
+    missing chain 32 / missing manifest 33 / unchained manifest 34),
+    MalformedHistoryError (40) naming the file and libxml2's reason, and a
+    HistoryError (1) naming a file or the folder that cannot be read. No media
     files are read - only the (small) manifest files themselves are hashed.
     """
     chain, listed = _chain_gate(folder)
@@ -504,15 +520,17 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
     5.6.7), or a manifest created in place without a history (5.6.2). The
     manifest cannot say where its data set lives, so the caller names the root.
     Not an ASC MHL manifest (a classic MHL, a stray XML) is NotAscManifestError
-    (1); unparsable XML is MalformedHistoryError (40), as for load_history.
+    (1); unparsable XML is MalformedHistoryError (40) and a manifest that
+    cannot be read a HistoryError (1), as for load_history.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     manifest = Path(os.path.abspath(os.fspath(manifest_path)))
     try:
-        top = root_element(manifest)
-        if localname(top.tag) != "hashlist" or not is_asc_root(top):
-            raise NotAscManifestError(manifest)
-        return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
+        with _reading(manifest):
+            top = root_element(manifest)
+            if localname(top.tag) != "hashlist" or not is_asc_root(top):
+                raise NotAscManifestError(manifest)
+            return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
     except etree.XMLSyntaxError as exc:
         raise MalformedHistoryError(manifest, parser_reason(exc)) from exc
 
@@ -520,9 +538,10 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
 def load_history(root_path: "str | Path") -> History:
     """
     Load the ASC MHL history rooted at `root_path`. Raises a HistoryError
-    subclass for the history-integrity failures (see _generations) - unparsable
-    XML anywhere in it is MalformedHistoryError (40), so every caller that
-    handles HistoryError presents it; only OSError passes through.
+    subclass for the history-integrity failures (see _generations); unparsable
+    XML anywhere in it is MalformedHistoryError (40) and a file of it that
+    cannot be read a HistoryError (1) naming the file, so every caller that
+    handles HistoryError presents both.
     """
     root = Path(os.path.abspath(os.fspath(root_path)))
     generations, chain = _generations(_DiskFolder(root / ASCMHL_FOLDER), root)
@@ -1063,9 +1082,6 @@ def verify_ascmhl(
             history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
-    except OSError as err:
-        unreadable = unreadable_message(root if manifest is None else manifest, err)
-        return VerifyReport(code=ExitCode.ERROR, notices=[unreadable])
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)

@@ -15,6 +15,7 @@ own generate engine and hand-written histories:
 """
 
 import glob
+import os
 import re
 import sys
 import types
@@ -147,6 +148,20 @@ class TestLoadHistory:
         assert "line 1, column" in notice  # libxml2's reason, with its location
         with pytest.raises(verify.MalformedHistoryError):
             verify.load_history(package)
+
+    @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")
+    @pytest.mark.parametrize("unreadable", ["ascmhl/ascmhl_chain.xml", "ascmhl/0001_*.mhl", "ascmhl"])
+    def test_unreadable_history_file_is_exit_1_naming_it(self, package, unreadable):
+        target = next(package.glob(unreadable))
+        target.chmod(0)
+        try:
+            report = verify.verify_ascmhl(package)
+            with pytest.raises(verify.HistoryError) as excinfo:
+                verify.load_history(package)
+        finally:
+            target.chmod(0o755)
+        assert (report.code, report.notices) == (1, [f"'{target}' cannot be read: Permission denied"])
+        assert excinfo.value.code == 1
 
 
 def _as_bytes(root: Path) -> dict[str, bytes]:

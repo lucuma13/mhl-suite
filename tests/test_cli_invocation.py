@@ -12,7 +12,7 @@ from importlib.metadata import metadata
 
 import pytest
 
-from mhl_suite import __version__
+from mhl_suite import __version__, ascmhl_history
 from mhl_suite import hashing as core_hashing
 from mhl_suite.cli import toolkit
 from mhl_suite.testing import seal_helper
@@ -194,6 +194,33 @@ class TestInterrupt:
         monkeypatch.setattr(sys, "stdout", Unwritable())
         with toolkit.quiet_broken_pipe():
             pass
+
+
+class TestUnreadableHistory:
+    @pytest.mark.parametrize("verb", ["generate", "flatten", "rename", "refactor", "verify", "diff"])
+    def test_a_history_file_that_cannot_be_read_is_named(self, mhl, tmp_path, monkeypatch, verb):
+        """A read that fails midway names no file; the line does."""
+        card = tmp_path / "card"
+        make_tree(card, {"a.mov": b"aa"})
+        assert mhl(["generate", card])[0] == 0
+        before = sorted(tmp_path.rglob("*"))
+
+        def fails(_source):
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(ascmhl_history, "_chain_entries", fails)
+        argv = {
+            "flatten": [card, tmp_path / "out"],
+            "rename": [card / "a.mov", card / "b.mov"],
+            "refactor": ["classic", card],
+        }.get(verb, [card])
+        rc, out, err = mhl([verb, *argv])
+
+        status = {"verify": f"🚨 ASC MHL verification error: {card}\n", "diff": f"🚨 Cannot diff: {card}\n"}
+        chain = card / "ascmhl" / "ascmhl_chain.xml"
+        assert (rc, out) == (1, "")
+        assert err.startswith(f"{status.get(verb, 'Error: ')}'{chain}' cannot be read: Input/output error\n")
+        assert sorted(tmp_path.rglob("*")) == before
 
 
 class TestFileNameEncoding:

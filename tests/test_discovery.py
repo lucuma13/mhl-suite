@@ -485,7 +485,7 @@ class TestStandaloneManifestItem:
         def _boom(*_a, **_k):
             raise PermissionError(13, "Permission denied")
 
-        monkeypatch.setattr(discovery.ascmhl_history, "load_manifest", _boom)
+        monkeypatch.setattr(discovery.ascmhl_history, "root_element", _boom)
         code, _mr = discovery.verify_item(item, verbose=False, emit=emitted.append)
         assert code == 1
         (line,) = emitted

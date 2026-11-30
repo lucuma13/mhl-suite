@@ -117,10 +117,6 @@ def diff_ascmhl(
             history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
         return VerifyReport(code=err.code, notices=[str(err)])
-    except OSError as err:
-        return VerifyReport(
-            code=ExitCode.ERROR, notices=[unreadable_message(root if manifest is None else manifest, err)]
-        )
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)

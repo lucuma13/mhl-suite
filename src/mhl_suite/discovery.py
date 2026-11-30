@@ -164,7 +164,7 @@ class _HistoryItem:
         raise NotImplementedError
 
     def load(self) -> "History":
-        """The History, cached; raises HistoryError / OSError (and lxml's XMLSyntaxError from a History folder)."""
+        """The History, cached; raises HistoryError (and lxml's XMLSyntaxError from a History folder)."""
         if self._history is None:
             self._history = self._load()
         return self._history
@@ -178,7 +178,7 @@ class _HistoryItem:
         if self._history is None and not self._load_failed:
             try:
                 self.load()
-            except (ascmhl_history.HistoryError, etree.XMLSyntaxError, OSError):
+            except (ascmhl_history.HistoryError, etree.XMLSyntaxError):
                 self._load_failed = True
         return self._history
 
