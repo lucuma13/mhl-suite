@@ -356,7 +356,7 @@ class TestVerifyBucketClassic:
             ("B002", "asc", 0),
             ("stra", "classic", 40),
         ]
-        assert "Start tag expected" in results[2].report.notices[0]
+        assert "line 1, column 1" in results[2].report.notices[0]  # the parser's reason; its wording is libxml2's
         # Without -r: only what sits directly at the prefix - the stray manifest.
         results = list(verify_bucket(store, BucketUrl("bkt", "show/day")))
         assert [(v.kind, v.report.code) for v in results] == [("classic", 40)]

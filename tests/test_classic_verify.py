@@ -569,7 +569,7 @@ class TestVerifyManifestOutcomes:
         """Unparsable XML is the file's problem: the parser's reason travels up."""
         manifest = tmp_path / "bad.mhl"
         manifest.write_text("<hashlist><hash><file>x</file>")  # truncated
-        with pytest.raises(classic_verify.MalformedManifestError, match="Premature end of data"):
+        with pytest.raises(classic_verify.MalformedManifestError, match=r"well-formed XML: .+, line 1, column \d+"):
             classic_verify.verify_classic(str(manifest))
 
     @pytest.mark.parametrize(

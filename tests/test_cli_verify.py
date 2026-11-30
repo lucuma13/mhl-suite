@@ -1705,7 +1705,7 @@ class TestClassicMhlVerifyDispatch:
         assert emitted[0].code == 40
         (reason,) = emitted[0].lines
         assert reason.finding
-        assert "Premature end of data" in reason.text
+        assert ", line 1, column " in reason.text
 
     @pytest.mark.skipif(sys.platform == "win32" or os.getuid() == 0, reason="POSIX file modes, not root")
     def test_unreadable_manifest_is_an_error_with_the_reason(self, classic_mhl):
