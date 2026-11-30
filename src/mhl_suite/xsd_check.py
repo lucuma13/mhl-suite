@@ -15,6 +15,7 @@ from lxml import etree
 
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.osutils import unreadable_message
+from mhl_suite.xmlutil import open_for_lxml, parser_reason
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,11 +35,11 @@ def _schema_report(file_path: "str | Path", schema_name: str) -> "tuple[int, lis
     try:
         # Parse both documents and compile the schema. lxml's XMLSchema
         # constructor compiles the validator.
-        with open(file_path, "rb") as f:
+        with open_for_lxml(file_path) as f:
             tree = etree.parse(f)
         xsd = etree.XMLSchema(etree.parse(xsd_path))
     except etree.XMLSyntaxError as exc:
-        return ExitCode.MALFORMED_XML, [f"Error: '{file_path}' is not well-formed XML: {exc}"]
+        return ExitCode.MALFORMED_XML, [f"Error: '{file_path}' is not well-formed XML: {parser_reason(exc)}"]
     except OSError as exc:
         return ExitCode.ERROR, [f"Error: {unreadable_message(file_path, exc)}"]
 

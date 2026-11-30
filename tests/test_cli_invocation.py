@@ -183,3 +183,20 @@ class TestFileNameEncoding:
         run = mhl_process(["verify", tmp_path / "ros\udce9.mov"])
         assert run.returncode == 2
         assert run.stderr.endswith(b"ros\\xe9.mov' not found\n")
+
+    def test_mhls_beneath_a_directory_whose_name_is_not_utf8_are_read(self, mhl, tmp_path):
+        """lxml labels what it parses with the file's path, as UTF-8 - which a POSIX path need not be."""
+        shoot = odd_name(tmp_path, "ros\udce9", None)
+        asc, classic = shoot / "asc", shoot / "classic"
+        make_tree(asc, {"Clips/a.mov": b"aa"})
+        make_tree(classic, {"Clips/a.mov": b"aa"})
+        assert mhl(["generate", "asc", "-a", "md5", asc])[0] == 0  # md5: a digest either dialect records
+        assert mhl(["generate", "classic", classic])[0] == 0
+        for card in (asc, classic):
+            for verb in ("verify", "diff", "xsd"):
+                assert mhl([verb, card])[0] == 0, (verb, card.name)
+        assert mhl(["flatten", asc, shoot / "lists"])[0] == 0
+        packing_list = next((shoot / "lists").glob("*.mhl"))
+        assert mhl(["refactor", "classic", packing_list, "--root", asc])[0] == 0  # reads the standalone manifest
+        assert mhl(["refactor", "asc", next(classic.glob("*.mhl"))])[0] == 0  # reads the classic one
+        assert mhl(["xsd", classic])[0] == 0

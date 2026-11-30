@@ -50,7 +50,7 @@ from mhl_suite.record import HashEntry, MediaRecord, file_dates
 from mhl_suite.refactor_report import FROM_DISK
 from mhl_suite.sorting import sort_key
 from mhl_suite.verify import Status, VerifyEntry
-from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
+from mhl_suite.xmlutil import is_asc_root, iterparse, localname, parser_reason, release_processed, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -167,14 +167,14 @@ def read_classic_mhl(path: str) -> SourceMhl:
             raise NotManifestError(path)
         if is_asc_root(top):
             raise AscManifestError(path)
-        for _, element in etree.iterparse(path, events=("end",), tag=("{*}creatorinfo", "{*}hash")):
+        for _, element in iterparse(path, events=("end",), tag=("{*}creatorinfo", "{*}hash")):
             if localname(element.tag) == "creatorinfo":
                 info = {localname(child.tag): (child.text or "").strip() for child in element}
             elif (record := _classic_record(path, element, unsupported)) is not None:
                 records.append(record)
             release_processed(element)
     except etree.XMLSyntaxError as exc:
-        raise MalformedManifestError(path, str(exc)) from exc
+        raise MalformedManifestError(path, parser_reason(exc)) from exc
     except OSError as exc:
         raise UnreadableManifestError(path, exc) from exc
     created = _moment(info.get("startdate")) or _moment(info.get("finishdate")) or _mtime(path)
@@ -253,7 +253,7 @@ def _asc_creatorinfo(path: "str | Path") -> "tuple[str | None, str | None]":
     (tool with its version, creation date) from an ASC MHL manifest's
     <creatorinfo>.
     """
-    for _, element in etree.iterparse(os.fspath(path), events=("end",), tag="{*}creatorinfo"):
+    for _, element in iterparse(path, events=("end",), tag="{*}creatorinfo"):
         tool_element = element.find("{*}tool")
         tool = None
         if tool_element is not None and tool_element.text:

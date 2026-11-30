@@ -36,7 +36,7 @@ from mhl_suite.verify import (
     VerifyReport,
     verify_exit_code,
 )
-from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
+from mhl_suite.xmlutil import is_asc_root, iterparse, localname, parser_reason, release_processed, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -144,7 +144,7 @@ def _parse_classic(label: str, source: "Callable[[], str | BinaryIO]") -> Parsed
             raise NotManifestError(label)
         if is_asc_root(root):
             raise AscManifestError(label)
-        for _, h in etree.iterparse(source(), events=("end",), tag="{*}hash"):
+        for _, h in iterparse(source(), events=("end",), tag="{*}hash"):
             file_el = h.find("{*}file")
             if file_el is None or file_el.text is None:
                 release_processed(h)
@@ -184,7 +184,7 @@ def _parse_classic(label: str, source: "Callable[[], str | BinaryIO]") -> Parsed
                 hash_bytes += recorded_size
             release_processed(h)
     except etree.XMLSyntaxError as exc:
-        raise MalformedManifestError(label, str(exc)) from exc
+        raise MalformedManifestError(label, parser_reason(exc)) from exc
     except OSError as exc:
         raise UnreadableManifestError(label, exc) from exc
     return ParsedManifest(records=records, hash_bytes=hash_bytes)

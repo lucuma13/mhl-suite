@@ -3,6 +3,8 @@ The `mhl xsd` command: schema validation for both
 dialects, file by file.
 """
 
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -49,8 +51,9 @@ class TestSchemaCheck:
         """Malformed XML is rejected before schema validation."""
         bad = tmp_path / "bad.mhl"
         bad.write_text("<not valid xml")
-        rc, _, _ = mhl(["xsd", bad])
+        rc, _, err = mhl(["xsd", bad])
         assert rc == 40
+        assert re.search(r"' is not well-formed XML: .+, line 1, column \d+\n", err)
 
     @pytest.mark.parametrize(
         ("content", "message"),
@@ -159,14 +162,25 @@ class TestSchemaCheckDirectory:
 
 
 class TestSchemaCheckUnreadable:
-    def test_oserror_inside_validation_is_exit_1(self, tmp_path):
+    def test_oserror_inside_validation_is_exit_1(self, tmp_path, monkeypatch):
         """
         A read failure the argparse gate could not foresee is an error (1), not
-        malformed XML (40).
+        malformed XML (40), and leaves no descriptor open.
         """
+        opened = []
+        real_open = os.open
+
+        def recording_open(*args, **kwargs):
+            opened.append(real_open(*args, **kwargs))
+            return opened[-1]
+
+        monkeypatch.setattr(os, "open", recording_open)
         d = tmp_path / "dir.mhl"
         d.mkdir()
         code, (line,) = xsd_check.classic_schema_report(d)
         assert code == 1
         assert line.startswith(f"Error: '{d}' cannot be read: ")
         assert line.count(str(d)) == 1
+        for fd in opened:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(fd)

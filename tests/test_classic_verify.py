@@ -148,7 +148,8 @@ class TestVerify:
         rc, out, err = mhl(["verify", str(bad)])
         assert (rc, out) == (40, "")
         assert err.startswith("🚨 Malformed XML: bad.mhl cannot be parsed.\n")
-        assert "line 1" in err
+        assert re.search(r", line 1, column \d+\n", err)
+        assert err.count("bad.mhl") == 1, "the reason leaves naming the file to the headline"
 
     def test_verify_path_traversal_blocked(self, mhl, tmp_path):
         """
@@ -569,7 +570,7 @@ class TestVerifyManifestOutcomes:
         """Unparsable XML is the file's problem: the parser's reason travels up."""
         manifest = tmp_path / "bad.mhl"
         manifest.write_text("<hashlist><hash><file>x</file>")  # truncated
-        with pytest.raises(classic_verify.MalformedManifestError, match=r"well-formed XML: .+, line 1, column \d+"):
+        with pytest.raises(classic_verify.MalformedManifestError, match=r"well-formed XML: .+, line 1, column \d+$"):
             classic_verify.verify_classic(str(manifest))
 
     @pytest.mark.parametrize(

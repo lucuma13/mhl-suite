@@ -68,7 +68,7 @@ from mhl_suite.verify import (
     VerifyReport,
     unusable_hash_entry,
 )
-from mhl_suite.xmlutil import is_asc_root, localname, release_processed, root_element
+from mhl_suite.xmlutil import is_asc_root, localname, open_for_lxml, parser_reason, release_processed, root_element
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -285,7 +285,7 @@ def parse_generation_manifest(file_path: Path, number: int) -> Generation:
     describes the root directory, not a file, and carries no <path> - it never
     becomes a record; its content/structure pair is kept on the Generation.
     """
-    with open(file_path, "rb") as fh:
+    with open_for_lxml(file_path) as fh:
         return _parse_generation(fh, file_path, number)
 
 
@@ -323,7 +323,7 @@ def parse_chain(chain_path: Path) -> "list[tuple[str, str, str]]":
     """
     if not chain_path.exists():
         return []
-    with open(chain_path, "rb") as fh:
+    with open_for_lxml(chain_path) as fh:
         return _chain_entries(fh)
 
 
@@ -398,7 +398,7 @@ class _DiskFolder:
 
     @contextlib.contextmanager
     def source(self, name: str) -> "Generator[BinaryIO]":
-        with open(self.folder / name, "rb") as fh:
+        with open_for_lxml(self.folder / name) as fh:
             yield fh
 
     def path(self, name: str) -> Path:
@@ -453,7 +453,7 @@ def _chain_gate(folder: _Folder) -> "tuple[list[tuple[str, str, str]], set[str]]
         with folder.source(CHAIN_FILENAME) as fh:
             chain = _chain_entries(fh)
     except etree.XMLSyntaxError as exc:
-        raise MalformedHistoryError(folder.where(CHAIN_FILENAME), exc.msg or str(exc)) from exc
+        raise MalformedHistoryError(folder.where(CHAIN_FILENAME), parser_reason(exc)) from exc
     listed: set[str] = set()
     for filename, hash_format, digest in chain:
         if filename not in names:
@@ -494,7 +494,7 @@ def _generations(folder: _Folder, root: "str | Path") -> "tuple[list[Generation]
             with folder.source(name) as fh:
                 generations.append(_parse_generation(fh, folder.path(name), number))
         except etree.XMLSyntaxError as exc:
-            raise MalformedHistoryError(folder.where(name), exc.msg or str(exc)) from exc
+            raise MalformedHistoryError(folder.where(name), parser_reason(exc)) from exc
     return generations, chain
 
 
@@ -514,7 +514,7 @@ def load_manifest(manifest_path: "str | Path", root_path: "str | Path") -> Histo
             raise NotAscManifestError(manifest)
         return History(root=root, generations=[parse_generation_manifest(manifest, 1)])
     except etree.XMLSyntaxError as exc:
-        raise MalformedHistoryError(manifest, exc.msg or str(exc)) from exc
+        raise MalformedHistoryError(manifest, parser_reason(exc)) from exc
 
 
 def load_history(root_path: "str | Path") -> History:
