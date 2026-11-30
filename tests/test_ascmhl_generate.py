@@ -17,7 +17,7 @@ import pytest
 import xxhash
 from lxml import etree
 
-from mhl_suite import ascmhl_history
+from mhl_suite import ascmhl_generate, ascmhl_history
 from mhl_suite.ascmhl_dircheck import latest_dir_entries
 from mhl_suite.ascmhl_generate import (
     AscmhlGenerateError,
@@ -228,6 +228,22 @@ class TestSealInitiate:
         tool = find(info, "{*}tool")
         assert tool.text == "mhl-suite"
         assert tool.get("version")
+
+    def test_free_text_xml_cannot_carry_is_written_escaped(self, tmp_path, monkeypatch):
+        """
+        Host, author, comment and seal context name things for a reader; nothing
+        matches them against the disk.
+        """
+        monkeypatch.setattr(ascmhl_generate, "friendly_hostname", lambda: "ca\udce9rt")
+        monkeypatch.setattr(ascmhl_generate, "current_username", lambda: "di\x01t")
+        root = tmp_path / "card"
+        make_tree(root, {"a.txt": b"x"})
+        result = generate(root, comment="digests from ros\udce9.mhl", seal_context={"os": "Lin\x02ux"})
+        text = manifest_of(result, root).read_text(encoding="utf-8")
+        assert "<hostname>ca\\xe9rt</hostname>" in text
+        assert "<author>di\\x01t</author>" in text
+        assert "<comment>digests from ros\\xe9.mhl</comment>" in text
+        assert '<mhls:sealcontext xmlns:mhls="urn:mhl-suite:sealcontext:1" os="Lin\\x02ux"/>' in text
 
     def test_zero_byte_files_and_empty_directories_are_recorded(self, tmp_path):
         root = tmp_path / "card"

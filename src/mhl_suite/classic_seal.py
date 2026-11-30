@@ -35,6 +35,7 @@ from mhl_suite.osutils import (
     colliding_identity_groups,
     current_username,
     discard,
+    escape_unrecordable,
     filename_timestamp,
     friendly_hostname,
     normalization_hint,
@@ -293,6 +294,7 @@ def _creatorinfo_element(tool: str, start_date: str, log: str = "") -> "etree._E
     The <creatorinfo> block; finishdate carries the fixed-width placeholder.
     `log` fills the schema's optional free-string <log> element (last in the
     sequence) - the classic dialect's only sanctioned slot for seal context.
+    Every value is free text: what XML cannot carry goes in escaped.
     """
     info = etree.Element("creatorinfo")
     for tag, value in [
@@ -302,9 +304,9 @@ def _creatorinfo_element(tool: str, start_date: str, log: str = "") -> "etree._E
         ("startdate", start_date),
         ("finishdate", _FINISHDATE_PLACEHOLDER),
     ]:
-        etree.SubElement(info, tag).text = value
+        etree.SubElement(info, tag).text = escape_unrecordable(value)
     if log:
-        etree.SubElement(info, "log").text = log
+        etree.SubElement(info, "log").text = escape_unrecordable(log)
     return info
 
 

@@ -792,7 +792,8 @@ class TestSealUnicodeCollisionGuard:
 class TestSealUnrecordableNames:
     """
     A name XML cannot carry - bytes that are not UTF-8, a control character - is
-    refused by name before hashing, judged as the manifest would record it.
+    refused by name before hashing, judged as the manifest would record it; the
+    free text of creatorinfo takes it escaped.
     """
 
     @pytest.mark.parametrize("name", ["clip\x01.mov", "clip\udce9.mov"], ids=["control character", "not UTF-8"])
@@ -816,3 +817,20 @@ class TestSealUnrecordableNames:
         assert list(tmp_path.glob("*.mhl")) == []
         assert mhl(["generate", "classic", root])[0] == 0
         assert mhl(["verify", root])[0] == 0
+
+    def test_free_text_xml_cannot_carry_is_written_escaped(self, mhl, tmp_path, monkeypatch):
+        """
+        Who sealed, on what host and volume, and what was excluded name things
+        for a reader; nothing matches them against the disk again.
+        """
+        monkeypatch.setattr(core_seal, "current_username", lambda: "di\x01t")
+        monkeypatch.setattr(core_seal, "friendly_hostname", lambda: "ca\udce9rt")
+        monkeypatch.setattr(core_seal, "seal_context", lambda path: {"os": "Lin\x02ux"})
+        make_tree(tmp_path, {"a.mov": b"aa"})
+        assert mhl(["generate", "classic", tmp_path, "-e", "clip\x01*"])[0] == 0
+        manifest = next(tmp_path.glob("*.mhl"))
+        text = manifest.read_text(encoding="utf-8")
+        assert "<username>di\\x01t</username>" in text
+        assert "<hostname>ca\\xe9rt</hostname>" in text
+        assert "<log>os=Lin\\x02ux; excluded: clip\\x01*</log>" in text
+        assert mhl(["xsd", manifest])[0] == 0

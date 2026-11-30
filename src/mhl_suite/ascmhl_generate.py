@@ -87,6 +87,7 @@ from mhl_suite.osutils import (
     colliding_identity_groups,
     current_username,
     discard,
+    escape_unrecordable,
     filename_timestamp,
     friendly_hostname,
     normalization_hint,
@@ -193,17 +194,19 @@ def _creatorinfo_element(creation_date: str, comment: "str | None" = None) -> "e
     """
     The <creatorinfo> block. Kept symmetric with the classic seal's: creation date,
     hostname and tool (XSD-required) plus one plain author element carrying
-    the username, and the optional <comment> last (XSD sequence order).
+    the username, and the optional <comment> last (XSD sequence order). Host,
+    user and comment come from outside and are free text: what XML cannot carry
+    goes in escaped.
     """
     info = etree.Element("creatorinfo")
     etree.SubElement(info, "creationdate").text = creation_date
-    etree.SubElement(info, "hostname").text = friendly_hostname()
+    etree.SubElement(info, "hostname").text = escape_unrecordable(friendly_hostname())
     tool = etree.SubElement(info, "tool")
     tool.text = "mhl-suite"
     tool.set("version", __version__)
-    etree.SubElement(info, "author").text = current_username()
+    etree.SubElement(info, "author").text = escape_unrecordable(current_username())
     if comment is not None:
-        etree.SubElement(info, "comment").text = comment
+        etree.SubElement(info, "comment").text = escape_unrecordable(comment)
     return info
 
 
@@ -215,11 +218,14 @@ _SEALCONTEXT_NS = "urn:mhl-suite:sealcontext:1"
 
 
 def _metadata_element(context: "dict[str, str]") -> "etree._Element":
-    """The <metadata> block: one mhls:sealcontext element, fields as attributes."""
+    """
+    The <metadata> block: one mhls:sealcontext element, fields as attributes,
+    their values free text like creatorinfo's.
+    """
     metadata = etree.Element("metadata")
     seal = etree.SubElement(metadata, f"{{{_SEALCONTEXT_NS}}}sealcontext", nsmap={"mhls": _SEALCONTEXT_NS})
     for key, value in context.items():
-        seal.set(key, value)
+        seal.set(key, escape_unrecordable(value))
     return metadata
 
 
