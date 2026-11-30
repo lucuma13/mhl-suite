@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from mhl_suite import hashing
 from mhl_suite.algorithms import ALGORITHMS
+from mhl_suite.errors import ExitCode, MhlError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -111,8 +112,9 @@ def compute_entries(
     record while later files are still hashing.
 
     hashing.* are resolved at call time (module globals) so test monkeypatches
-    still intercept them. An OSError from an unreadable file propagates: a seal
-    must not emit a manifest that silently omits a file.
+    still intercept them. A file that cannot be read ends the run with an
+    MhlError naming it: a seal must not emit a manifest that silently omits a
+    file.
     """
     if not paths:
         return iter(())
@@ -121,7 +123,10 @@ def compute_entries(
         factories = [ALGORITHMS[name].factory for name in names]
 
         def job(mon: "Callable[[int], None]") -> "list[HashEntry]":
-            digests = hashing.get_hashes(path, factories, on_progress=hashing.chain_progress(on_progress, mon))
+            try:
+                digests = hashing.get_hashes(path, factories, on_progress=hashing.chain_progress(on_progress, mon))
+            except OSError as exc:
+                raise MhlError(f"cannot be read: {exc.strerror or exc}", subject=path, code=ExitCode.ERROR) from exc
             hashdate = iso_timestamp(datetime.now(UTC))
             return [HashEntry(name, digest, hashdate=hashdate) for name, digest in zip(names, digests, strict=True)]
 

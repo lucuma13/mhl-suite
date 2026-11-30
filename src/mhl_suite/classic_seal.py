@@ -482,6 +482,7 @@ def seal_classic(
       * The finished manifest is synced to the medium before the seal returns. A
         write or sync failure raises SealError; that, or any other abort once
         writing has begun, removes the unfinished manifest.
+      * A file that cannot be read ends the seal with an MhlError naming it.
       * Concurrency is fully automatic (mhl_suite.hashing measures the storage
         and parallelises only when that's faster).
     """

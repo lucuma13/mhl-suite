@@ -652,19 +652,20 @@ class TestSealLeavesNoUnfinishedManifest:
         assert re.search(r"Error: '.+\.mhl' cannot be written: Input/output error", err)
         assert list(tmp_path.glob("*.mhl")) == []
 
-    def test_unreadable_media_aborts_without_a_manifest(self, tmp_path, monkeypatch):
-        """A media read error propagates as it is."""
+    def test_unreadable_media_aborts_without_a_manifest(self, mhl, tmp_path, monkeypatch):
+        """A read that fails midway names no file; the error does."""
         make_tree(tmp_path, {"a.bin": b"hello", "b.bin": b"world"})
         real_get_hashes = core_hashing.get_hashes
 
         def b_unreadable(path, *args, **kwargs):
             if path.endswith("b.bin"):
-                raise PermissionError(errno.EACCES, "Permission denied", path)
+                raise OSError(errno.EIO, "Input/output error")
             return real_get_hashes(path, *args, **kwargs)
 
         monkeypatch.setattr(core_hashing, "get_hashes", b_unreadable)
-        with pytest.raises(PermissionError):
-            core_seal.seal_classic(str(tmp_path), ["md5"])
+        rc, _, err = mhl(["generate", "classic", str(tmp_path), "-a", "md5"])
+
+        assert (rc, err) == (1, f"Error: '{tmp_path / 'b.bin'}' cannot be read: Input/output error\n")
         assert list(tmp_path.glob("*.mhl")) == []
 
 

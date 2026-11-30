@@ -1,6 +1,7 @@
 """`mhl generate`: verify data and write a new ASC MHL history generation."""
 
 import argparse
+import errno
 import io
 import os
 import signal
@@ -9,6 +10,7 @@ import unicodedata
 
 import pytest
 
+from mhl_suite import hashing as core_hashing
 from mhl_suite.ascmhl_history import load_history
 from mhl_suite.cli import mhl as mhl_tool
 from mhl_suite.cli import toolkit
@@ -71,6 +73,28 @@ class TestGenerate:
         assert rc == 34
         assert "not recorded in the chain" in out + err
         assert generation_count(root) == 2  # the orphan and 0001; no 0003 was written
+
+    @pytest.mark.parametrize("managed", [False, True], ids=["new", "managed"])
+    def test_unreadable_media_aborts_without_a_generation(self, mhl, tmp_path, monkeypatch, managed):
+        """A read that fails midway names no file; the error does."""
+        root = tmp_path / "card"
+        make_tree(root, {"Clips/a.mov": b"aa", "Clips/b.mov": b"bb"})
+        if managed:
+            assert mhl(["generate", root])[0] == 0
+        before = sorted(root.rglob("*"))
+        real_get_hashes = core_hashing.get_hashes
+
+        def b_unreadable(path, *args, **kwargs):
+            if path.endswith("b.mov"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_get_hashes(path, *args, **kwargs)
+
+        monkeypatch.setattr(core_hashing, "get_hashes", b_unreadable)
+        rc, out, err = mhl(["generate", root])
+
+        assert (rc, out) == (1, "")
+        assert err == f"Error: '{root / 'Clips' / 'b.mov'}' cannot be read: Input/output error\n"
+        assert sorted(root.rglob("*")) == before
 
     def test_directory_hashes_are_opt_in(self, mhl, tmp_path):
         """

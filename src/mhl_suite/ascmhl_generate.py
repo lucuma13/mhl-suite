@@ -1209,7 +1209,9 @@ def generate_ascmhl(
     ascmhl_history.HistoryError propagate for a broken existing history (the
     chain gate runs before any media is read). Manifest write failures (e.g. a
     read-only volume, Implementation Guidelines 2.7) are reported in
-    `write_failures` while the verification outcome stands.
+    `write_failures` while the verification outcome stands. A file that cannot
+    be read ends the run before anything is written, with an MhlError naming
+    it.
 
     `precomputed`, if given, holds digests already checked against the files'
     bytes elsewhere (a transfer's read, a bucket's object metadata), by path
