@@ -75,6 +75,7 @@ from mhl_suite.cli.toolkit import (
     log_success,
     log_warning,
     make_parser,
+    quiet_broken_pipe,
     start_up,
 )
 from mhl_suite.discovery import (
@@ -1675,10 +1676,11 @@ def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callabl
 def main() -> None:
     """
     Console-script entry point: after the start-up, the CLI body runs inside the
-    PyPI update check.
+    PyPI update check, and ends quietly when its reader stops early.
     """
     start_up()
-    run_with_update_check("mhl-suite", __version__, _main)
+    with quiet_broken_pipe():
+        run_with_update_check("mhl-suite", __version__, _main)
 
 
 def _add_parsers(

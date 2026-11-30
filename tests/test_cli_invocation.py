@@ -3,14 +3,18 @@ How `mhl` is invoked, whatever the verb: the top-level parser, the dialect
 default and the -h/-a slip hint.
 """
 
+import errno
+import io
 import os
 import signal
+import sys
 from importlib.metadata import metadata
 
 import pytest
 
 from mhl_suite import __version__
 from mhl_suite import hashing as core_hashing
+from mhl_suite.cli import toolkit
 from mhl_suite.testing import seal_helper
 from tests.helpers import make_tree, odd_name
 
@@ -111,7 +115,8 @@ class TestAlgorithmHelpHint:
 class TestInterrupt:
     """
     A signal mid-run, whatever the verb was doing: one line on stderr naming it,
-    the shell's 128+n status and the tree left as it was.
+    the shell's 128+n status and the tree left as it was. A reader of the output
+    that stops early ends the run the same way, without the line.
     """
 
     @pytest.fixture(autouse=True)
@@ -147,6 +152,48 @@ class TestInterrupt:
         bar = live_bars[-1]
         assert bar.label.plain.endswith(f" {word}")
         assert bar._bar.finished_style == "red"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGPIPE")
+    @pytest.mark.parametrize("verb", [["generate"], ["generate", "classic"], ["verify"]])
+    def test_a_reader_that_stops_early_ends_the_run_without_a_word(self, mhl, mhl_process, tmp_path, verb):
+        """
+        `mhl verify -v card | head`: no signal lands, the write fails - at the
+        first line when the streams are unbuffered, else when the buffer is
+        flushed, at the latest as the run ends.
+        """
+        card = make_card(tmp_path)
+        if verb == ["verify"]:
+            seal_helper(mhl, card)
+        before = sorted(card.rglob("*"))
+        run = mhl_process([*verb, "-v", card], env={"PYTHONUNBUFFERED": "1"}, reader_gone=True)
+        assert (run.returncode, run.stderr) == (141, b"")
+        assert sorted(card.rglob("*")) == before
+        run = mhl_process([*verb, "-v", card], reader_gone=True)
+        assert (run.returncode, run.stderr) == (141, b"")
+
+    def test_a_broken_pipe_that_is_not_the_output_keeps_its_traceback(self):
+        with pytest.raises(BrokenPipeError), toolkit.quiet_broken_pipe():
+            raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    @pytest.mark.parametrize(
+        "error", [OSError(errno.ENOSPC, "No space left on device"), BrokenPipeError()], ids=["full disk", "pipe"]
+    )
+    def test_any_other_output_failure_is_left_to_the_interpreter(self, monkeypatch, error):
+        """
+        A full disk under a redirected stdout, or a pipe whose reader cannot be
+        told to have gone, is reported as the run exits, as it always was.
+        """
+
+        class Unwritable:
+            def flush(self):
+                raise error
+
+            def fileno(self):
+                raise io.UnsupportedOperation
+
+        monkeypatch.setattr(sys, "stdout", Unwritable())
+        with toolkit.quiet_broken_pipe():
+            pass
 
 
 class TestFileNameEncoding:

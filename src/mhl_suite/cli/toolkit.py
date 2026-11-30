@@ -2,17 +2,20 @@
 The toolkit an mhl-aware CLI is built from: `start_up` for the first call of its
 entry point (UTF-8 Mode, streams that escape what they cannot encode), the
 logging helpers and their colour rule, `fail` for an engine error, the signal
-handling, the live progress bar, the argparse scaffolding (`make_parser`, the
-`-e/--exclude` options and the `existing` path type).
+handling, `quiet_broken_pipe` for a reader that stops early, the live progress
+bar, the argparse scaffolding (`make_parser`, the `-e/--exclude` options and the
+`existing` path type).
 
 Nothing here prints on its own account: the helpers render what a CLI hands them
-and return the exit code to end with; the caller exits.
+and return the exit code to end with; the caller exits. `quiet_broken_pipe`
+alone ends the run itself.
 """
 
 import argparse
 import codecs
 import contextlib
 import os
+import select
 import signal
 import sys
 from functools import partial
@@ -227,6 +230,77 @@ def interrupted(exc: BaseException, note: str = "", console: "ConsoleLike | None
     word = _SIGNAL_WORDS[code]
     log_error(f"{word}: {note}" if note else word, console=console)
     return int(code)
+
+
+@contextlib.contextmanager
+def quiet_broken_pipe() -> "Generator[None]":
+    """
+    Around a CLI's whole run: a reader of stdout or stderr that stops early
+    (`mhl verify -v card | head`) ends it without a word, with the status of a
+    process SIGPIPE ended.
+
+    Python ignores SIGPIPE and the write raises BrokenPipeError instead, so the
+    run unwinds as it does for Ctrl+C. The streams are flushed in here: left to
+    the interpreter's exit, a flush that fails is reported and the status is
+    120. A BrokenPipeError with both readers still there is another pipe's and
+    propagates.
+    """
+    try:
+        yield
+    except SystemExit:
+        _flush_streams()
+        raise
+    except BrokenPipeError:
+        _exit_if_reader_gone()
+        raise
+    _flush_streams()
+
+
+def _flush_streams() -> None:
+    """
+    What the run wrote goes out here, where a reader that has gone can still end
+    it quietly. Any other failure is left for the interpreter to report as it
+    exits.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except BrokenPipeError:
+                _exit_if_reader_gone()
+            except (OSError, ValueError):
+                pass
+
+
+def _exit_if_reader_gone() -> None:
+    """
+    End the run with SIGPIPE's status when the reader of stdout or stderr has
+    gone. What is still buffered goes nowhere, so the exit finds nothing to fail
+    on.
+    """
+    gone = [stream for stream in (sys.stdout, sys.stderr) if _reader_gone(stream)]
+    if not gone:
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    for stream in gone:
+        os.dup2(devnull, stream.fileno())
+    os.close(devnull)
+    sys.exit(int(SignalExit.SIGPIPE))
+
+
+def _reader_gone(stream: "TextIO | None") -> bool:
+    """
+    Whether `stream` is a pipe or socket whose other end has closed. Never on
+    Windows, which has no poll() and no SIGPIPE.
+    """
+    if stream is None or not hasattr(select, "poll"):
+        return False
+    try:
+        poller = select.poll()
+        poller.register(stream.fileno(), select.POLLOUT)
+        return any(event & (select.POLLERR | select.POLLHUP) for _fd, event in poller.poll(0))
+    except (OSError, ValueError):  # a stream with no descriptor
+        return False
 
 
 # -----------------------------------------------------------------------------

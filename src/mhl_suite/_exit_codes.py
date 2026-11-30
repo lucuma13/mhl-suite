@@ -51,4 +51,5 @@ class SignalExit(IntEnum):
     """
 
     SIGINT = 130  # Ctrl+C
+    SIGPIPE = 141  # the reader of the output stopped early: `| head`
     SIGTERM = 143  # kill, a timeout

@@ -80,6 +80,7 @@ SURFACE = {
         "log_success",
         "log_warning",
         "make_parser",
+        "quiet_broken_pipe",
         "start_up",
     ],
     "mhl_suite.testing": ["invoke_mhl", "make_mhl", "seal_helper"],
