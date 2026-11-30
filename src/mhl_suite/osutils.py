@@ -476,20 +476,47 @@ def _statfs_typename_darwin(path: str) -> "tuple[str | None, str | None]":
 
 
 def _proc_mounts_linux(path: str) -> "tuple[str | None, str | None]":
-    """Filesystem type from /proc/self/mounts, by longest mount-point prefix."""
+    """
+    Filesystem type from the kernel's mount table: the entry with the longest
+    mount point holding `path` and, where several entries share that mount
+    point, the last of them. The table is in mount order and a later mount
+    covers an earlier one - an automount's autofs trigger stays listed under
+    the filesystem it mounted, on the same mount point.
+    """
     real = os.path.realpath(path)
     best_mount, best_type = "", None
-    with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                _device, mount, fstype = line.split()[:3]
-            except ValueError:
-                continue
-            # The kernel octal-escapes whitespace and backslashes in mount points.
-            mount = mount.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
-            if (real == mount or real.startswith(mount.rstrip("/") + "/")) and len(mount) > len(best_mount):
-                best_mount, best_type = mount, fstype
+    for line in _linux_mount_table().splitlines():
+        try:
+            _device, mount, fstype = line.split()[:3]
+        except ValueError:
+            continue
+        mount = _unescape_mount_point(mount)
+        if (real == mount or real.startswith(mount.rstrip("/") + "/")) and len(mount) >= len(best_mount):
+            best_mount, best_type = mount, fstype
     return best_type, best_mount or None
+
+
+def _linux_mount_table() -> str:
+    """
+    /proc/self/mounts, the mounts this process sees, in mount order. Decoded as
+    paths are, so a mount point compares equal to the realpath of what lies
+    beneath it whatever its bytes.
+    """
+    with open("/proc/self/mounts", encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.read()
+
+
+def _unescape_mount_point(mount: str) -> str:
+    """
+    A mount point as the kernel lists it, with its octal escapes decoded: the
+    table is whitespace-separated, so the kernel writes a mount point's space,
+    tab, newline and backslash as \\040, \\011, \\012 and \\134. Backslash
+    last, so a literal backslash ahead of three digits is not read as an
+    escape.
+    """
+    for escape, char in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
+        mount = mount.replace(escape, char)
+    return mount
 
 
 def _volume_info_windows(path: str) -> "tuple[str | None, str | None]":

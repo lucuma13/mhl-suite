@@ -562,6 +562,36 @@ class TestSealContext:
         monkeypatch.setattr(osutils, "_mount_table", lambda: table)
         assert osutils._is_fskit_mount("/Volumes/X") is False
 
+    # /proc/self/mounts as the kernel writes it: mount order, octal escapes.
+    _LINUX_MOUNTS = (
+        "/dev/sda2 / ext4 rw,relatime 0 0\n"
+        "tmpfs /run tmpfs rw,nosuid 0 0\n"
+        "systemd-1 /mnt/media autofs rw,relatime,fd=42,timeout=0,direct 0 0\n"
+        "//nas/media /mnt/media cifs rw,relatime,vers=3.1.1 0 0\n"
+        "/dev/sdb1 /run/media/dit/CARD\\040#1 exfat rw,nosuid,nodev 0 0\n"
+        "/dev/sdc1 /mnt/back\\134slash ntfs3 rw 0 0\n"
+        "/dev/sdd1 /mnt/two\\012lines\\011tabbed xfs rw 0 0\n"
+        "truncated-line\n"
+    )
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("/home/dit/shoot", ("ext4", "/")),
+            ("/run/user/1000", ("tmpfs", "/run")),  # the longest mount point holding the path
+            ("/mnt/media", ("cifs", "/mnt/media")),  # an automount: its autofs trigger lies under what it mounted
+            ("/mnt/media/day1/A001", ("cifs", "/mnt/media")),
+            ("/mnt/mediaserver/day1", ("ext4", "/")),  # a sibling whose name only starts alike
+            ("/run/media/dit/CARD #1/A001", ("exfat", "/run/media/dit/CARD #1")),  # whitespace comes escaped
+            ("/mnt/back\\slash/clip.mov", ("ntfs3", "/mnt/back\\slash")),
+            ("/mnt/two\nlines\ttabbed/clip.mov", ("xfs", "/mnt/two\nlines\ttabbed")),
+        ],
+    )
+    def test_linux_filesystem_is_the_mount_serving_the_path(self, monkeypatch, path, expected):
+        monkeypatch.setattr(osutils, "_linux_mount_table", lambda: self._LINUX_MOUNTS)
+        monkeypatch.setattr(osutils.os.path, "realpath", lambda p, **_: p)
+        assert osutils._proc_mounts_linux(path) == expected
+
 
 class TestCollidingIdentityGroups:
     """
