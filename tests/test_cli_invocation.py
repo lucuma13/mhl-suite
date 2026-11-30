@@ -166,6 +166,25 @@ class TestFileNameEncoding:
         assert "ros\u00e9.mov".encode() in next(card.glob("*.mhl")).read_bytes()
         assert mhl(["verify", card])[0] == 0  # the manifest names the file on disk
 
+    @pytest.mark.parametrize("dialect", ["asc", "classic"])
+    def test_whitespace_in_a_name_is_kept_as_it_is(self, mhl, tmp_path, dialect):
+        """
+        A path keeps its whitespace: inside the name or at either end, line
+        breaks included. U+0085, U+2028 and U+2029 are plain characters to XML,
+        though str.splitlines breaks at them.
+        """
+        card = tmp_path / "card"
+        make_tree(card, {"a.mov": b"aa"})
+        for odd in " \t\r\n\x85\u2028\u2029":
+            odd_name(card, f"clip{odd}one.mov")
+            odd_name(card, f"{odd}ends{odd}")
+        assert mhl(["generate", dialect, "-a", "md5", card])[0] == 0  # md5: a digest either dialect records
+        assert mhl(["verify", card])[0] == 0
+        assert mhl(["rename", card / " ends ", card / "\rmoved\n"])[0] == 0
+        assert mhl(["verify", card])[0] == 0
+        other, source = ("classic", card) if dialect == "asc" else ("asc", next(card.glob("*.mhl")))
+        assert mhl(["refactor", other, source])[0] == 0  # its disk check finds each name as recorded
+
     def test_a_name_that_is_not_utf8_is_shown_with_its_bytes_escaped(self, mhl, mhl_process, tmp_path):
         card = tmp_path / "card"
         make_tree(card, {"a.mov": b"aa"})

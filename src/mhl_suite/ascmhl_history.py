@@ -260,14 +260,14 @@ def _parse_media_element(element: "etree._Element", *, is_directory: bool) -> "M
         name = localname(child.tag)
         if name == "path" and not record.path:
             if child.text:
-                record.path = child.text.strip()
+                record.path = child.text
             size_text = (child.get("size") or "").strip()
             if size_text.isdecimal():
                 record.size = int(size_text)
             record.creation_date = child.get("creationdate")
             record.last_modification_date = child.get("lastmodificationdate")
         elif name == "previousPath" and child.text:
-            record.previous_path = child.text.strip()
+            record.previous_path = child.text
         elif not is_directory and name in ASC_FORMATS and child.text:
             record.entries.append(HashEntry(name, child.text.strip(), child.get("action"), child.get("hashdate")))
         elif is_directory and name == "content":

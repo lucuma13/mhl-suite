@@ -188,7 +188,9 @@ def _classic_record(path: str, element: "etree._Element", unsupported: "list[tup
     unrecordable: list[str] = []
     for child in element:
         name = localname(child.tag).lower()
-        text = (child.text or "").strip()
+        text = child.text or ""
+        if name != "file":
+            text = text.strip()
         if name in _CLASSIC_FIELDS:
             fields.setdefault(name, text)
         elif name in _CLASSIC_DIGESTS:

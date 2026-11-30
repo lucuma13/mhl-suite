@@ -190,7 +190,11 @@ def _file_spans(manifest: str, data: bytes) -> "list[tuple[int, int, str]]":
 
 
 def _edit(manifest: str, data: bytes, old_parts: "list[str]", new_rel: str) -> "tuple[bytes, int]":
-    """`data` with each affected <file> text replaced; the count of entries renamed."""
+    """
+    `data` with each affected <file> text replaced; the count of entries
+    renamed. A carriage return in the new path goes in as a character reference:
+    a literal one reads back as a newline (XML line-end normalization).
+    """
     out = bytearray()
     at = 0
     renamed = 0
@@ -198,7 +202,7 @@ def _edit(manifest: str, data: bytes, old_parts: "list[str]", new_rel: str) -> "
         moved = _moved_path(text, old_parts, new_rel)
         if moved is None:
             continue
-        out += data[at:start] + escape(moved).encode("utf-8")
+        out += data[at:start] + escape(moved, {"\r": "&#13;"}).encode("utf-8")
         at = end
         renamed += 1
     out += data[at:]

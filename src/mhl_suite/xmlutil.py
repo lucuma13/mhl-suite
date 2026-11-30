@@ -140,7 +140,12 @@ def is_asc_root(root: "etree._Element") -> bool:
 # -----------------------------------------------------------------------------
 
 
-def serialize(element: "etree._Element", indent: str = "  ") -> bytes:
-    """One pretty-printed element, indented for its place inside a streamed root."""
-    text = etree.tostring(element, pretty_print=True, encoding="unicode")
-    return "".join(f"{indent}{line}\n" for line in text.splitlines()).encode("utf-8")
+_INDENT = "  "  # one level of a manifest's indentation
+
+
+def serialize(element: "etree._Element", level: int = 1) -> bytes:
+    """
+    One element, indented for its place `level` deep inside a streamed root.
+    """
+    etree.indent(element, space=_INDENT, level=level)
+    return f"{_INDENT * level}{etree.tostring(element, encoding='unicode')}\n".encode()

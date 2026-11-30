@@ -309,7 +309,7 @@ def _manifest_parts(manifest: ManifestOut) -> "Iterator[bytes]":
             ref = etree.Element("hashlistreference")
             etree.SubElement(ref, "path").text = rel_path
             etree.SubElement(ref, "c4").text = c4_digest
-            yield serialize(ref, "    ")
+            yield serialize(ref, level=2)
         yield b"  </references>\n"
     yield b"</hashlist>\n"
 
@@ -326,7 +326,7 @@ def _hashes_parts(manifest: ManifestOut) -> "Iterator[bytes]":
         return
     ordered = sorted(manifest.records, key=lambda r: sort_key(r.path, is_dir=r.is_directory))
     yield b"  <hashes>\n"
-    yield from (serialize(_record_element(record), "    ") for record in ordered)
+    yield from (serialize(_record_element(record), level=2) for record in ordered)
     yield b"  </hashes>\n"
 
 
