@@ -6,6 +6,7 @@ default and the -h/-a slip hint.
 import errno
 import io
 import os
+import re
 import signal
 import sys
 from importlib.metadata import metadata
@@ -302,6 +303,7 @@ class TestFileNameEncoding:
     reads names as UTF-8 whatever the locale - restarting the interpreter in
     UTF-8 Mode where it would decode them otherwise - and a name that is not
     UTF-8 at all is printed, and written to the report, with its bytes escaped.
+    So are the control characters a name carries.
     """
 
     def test_names_are_recorded_as_utf8_whatever_the_locale(self, mhl, mhl_process, tmp_path):
@@ -318,9 +320,10 @@ class TestFileNameEncoding:
         """
         A path keeps its whitespace: inside the name or at either end, line
         breaks included. U+0085, U+2028 and U+2029 are plain characters to XML,
-        though str.splitlines breaks at them.
+        though str.splitlines breaks at them. So does the sealed directory's
+        own name, which its MHLs are named after.
         """
-        card = tmp_path / "card"
+        card = odd_name(tmp_path, " card\r\none\n", None)
         make_tree(card, {"a.mov": b"aa"})
         for odd in " \t\r\n\x85\u2028\u2029":
             odd_name(card, f"clip{odd}one.mov")
@@ -331,6 +334,62 @@ class TestFileNameEncoding:
         assert mhl(["verify", card])[0] == 0
         other, source = ("classic", card) if dialect == "asc" else ("asc", next(card.glob("*.mhl")))
         assert mhl(["refactor", other, source])[0] == 0  # its disk check finds each name as recorded
+        assert mhl(["verify", card])[0] == 21  # both read back: the other dialect's MHL is an unknown file
+
+    @pytest.mark.parametrize("dialect", ["asc", "classic"])
+    def test_control_characters_in_a_name_are_printed_escaped(self, mhl, mhl_tty, live_bars, tmp_path, dialect):
+        """
+        A line break, a carriage return or an escape sequence in a name reaches
+        neither the terminal nor the report as itself: no verb prints a line of
+        a name's making, on a pipe or under the live bar.
+        """
+        forged = "\n[OK] forged.mov  md5: 0"
+        shoot = odd_name(tmp_path, f"shoot{forged}", None)
+        card = odd_name(shoot, "card\r\x7f", None)  # its MHLs are named after it
+        make_tree(card, {"a.mov": b"aa"})
+        kept = odd_name(card, f"kept\t\r\x85{forged}")
+        printed, on_terminal = [], []
+
+        def run(*argv, tty=False):
+            code, out, err = (mhl_tty if tty else mhl)(list(argv))
+            (on_terminal if tty else printed).append(out + err)
+            return code
+
+        assert run("generate", dialect, "-v", "-a", "md5", card) == 0
+        odd_name(card, f"new\x01\x1b[2K{forged}")  # a name no MHL records: only ever printed
+        assert run("verify", "-v", "--report", card) in (0, 21)
+        report = next(card.glob("mhl_report_*.log")).read_text(encoding="utf-8")
+        assert run("verify", "-v", card, tty=True) in (0, 21)
+        assert run("diff", "-v", card) == 21
+        assert run("xsd", "-r", shoot) == 0
+        assert run("generate", dialect, card) == 2  # the sealers refuse it, by its bytes
+        assert run("generate", dialect, "-v", "-a", "md5", "-e", "new*", card, tty=True) == 0
+        assert run("rename", kept, card / f"moved{forged}") == 0
+        if dialect == "asc":
+            assert run("refactor", "classic", "-e", "new*", card) == 0
+            assert run("flatten", "-v", card, shoot / "out") == 0
+        else:
+            assert run("refactor", "asc", min(card.glob("*.mhl"))) == 0
+            assert run("refactor", "asc", min(card.glob("*.mhl")), "--root", shoot / "nope") == 2
+        assert run("verify", shoot / f"nope{forged}") == 2  # argparse's usage error
+        assert run("verify", card / "a.mov") == 2  # with its hint
+        assert run("verify", card, "--nope\r\x1b[2K") == 2  # what argparse itself quotes
+        assert run("verify", "--subset", card / f"nope{forged}") == 2
+        assert run("verify", odd_name(shoot, f"bare{forged}", None)) == 0  # no MHL there
+
+        for text in (*printed, report):
+            assert not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f]", text), text  # a line's end is the only one left
+        for text in (*printed, report, *on_terminal):
+            # after an escaped line break, or one inside the bytes a refusal shows
+            assert not re.search(r"(?<!\\x0a)(?<!\\n)\[OK\] forged", text), text
+        for text in (printed[0], report, *on_terminal):
+            assert "\\x0a[OK] forged" in text
+        for text in on_terminal:  # rich writes control sequences of its own
+            assert "\x1b[2K\n" not in text  # the unknown file's
+            assert "\x7f" not in text
+            assert "\x85" not in text
+        labels = [bar._shown[0] for bar in live_bars]  # each names the card, or the MHL named after it
+        assert all("card\\x0d\\x7f" in label for label in labels), labels
 
     def test_a_name_that_is_not_utf8_is_shown_with_its_bytes_escaped(self, mhl, mhl_process, tmp_path):
         card = tmp_path / "card"

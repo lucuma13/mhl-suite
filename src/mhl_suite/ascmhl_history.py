@@ -86,7 +86,7 @@ CHAIN_FILENAME = "ascmhl_chain.xml"
 # Generation manifest naming convention: 0001_name_date.mhl (the leading
 # sequence number is what matters; ._ AppleDouble copies are skipped). Public:
 # discovery applies the same rule when collecting a History's generations.
-GENERATION_RE = re.compile(r"^(\d{4,})(?:_(.+))?$")
+GENERATION_RE = re.compile(r"^(\d{4,})(?:_(.+))?$", re.DOTALL)
 
 # The ASC MHL default ignore set is mandated by the specification to always
 # apply - .DS_Store files and the ascmhl folders themselves mutate as a

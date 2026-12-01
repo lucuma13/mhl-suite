@@ -261,8 +261,8 @@ def _reject_unsealable(
         subject = root
         hint = "No file in scope: the directory is empty, or the exclude patterns leave nothing to seal."
     elif names := unrecordable_names(rel if lead == "." else f"{lead}/{rel}" for rel, _ in entries):
-        message, hint = unrecordable_names_refusal(names)
-        lines.append(message)
+        refusal, hint = unrecordable_names_refusal(names)
+        lines.extend(refusal)
     elif groups := colliding_identity_groups([rel for rel, _ in entries]):
         for group in groups:
             lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
@@ -276,7 +276,7 @@ def _reject_unsealable(
         return
     os.close(fd)
     os.unlink(mhl_path)
-    raise SealError("\n".join(lines), subject=subject, hint=hint)
+    raise SealError(lines, subject=subject, hint=hint)
 
 
 # -----------------------------------------------------------------------------

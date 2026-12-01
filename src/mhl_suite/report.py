@@ -18,7 +18,14 @@ from typing import TextIO
 
 from mhl_suite import __version__
 from mhl_suite._exit_codes import WARNINGS, ExitCode
-from mhl_suite.osutils import UNENCODABLE, current_username, filename_timestamp, friendly_hostname, sync_to_disk
+from mhl_suite.osutils import (
+    UNENCODABLE,
+    current_username,
+    escape_control,
+    filename_timestamp,
+    friendly_hostname,
+    sync_to_disk,
+)
 from mhl_suite.verify import ErrorKind, Status, SubsetScope, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
@@ -182,11 +189,12 @@ def render_report(
     exit_status: int,
 ) -> None:
     """
-    Write the structured verification report to fh.
+    Write the structured verification report to fh, each line escaped as the
+    terminal's are (osutils.escape_control).
     """
 
-    def line(s: str = "") -> None:
-        fh.write(s + "\n")
+    def line(*lines: str) -> None:
+        fh.writelines(escape_control(text) + "\n" for text in lines or ("",))
 
     # -- Header ---------------------------------------------------------------
     line(_SEP_HEAVY)
@@ -231,14 +239,16 @@ def render_report(
         if mr.manifest_status == "error":
             issue_lines.append(f"🚨 {mr.manifest_path}: {mr.manifest_error or 'manifest-level error'}")
             continue
-        issue_lines.extend(_format_file_result(fr, indent="") for fr in mr.file_results if fr.status != Status.OK)
-    issue_lines.extend(f"🚨 unreadable directory: {mr.manifest_path}\n   ({mr.manifest_error})" for mr in unreadable)
+        for fr in mr.file_results:
+            if fr.status != Status.OK:
+                issue_lines.extend(_format_file_result(fr, indent=""))
+    for mr in unreadable:
+        issue_lines += [f"🚨 unreadable directory: {mr.manifest_path}", f"   ({mr.manifest_error})"]
 
     if issue_lines:
         line("Issues")
         line(_SEP_LIGHT)
-        for s in issue_lines:
-            line(s)
+        line(*issue_lines)
         line()
 
     # -- Manifests ------------------------------------------------------------
@@ -261,16 +271,15 @@ def render_report(
         line(_summary_line(mr, passed=mr.n_missing == 0 and mr.n_mismatch == 0 and mr.n_error == 0))
 
         for fr in mr.file_results:
-            line(_format_file_result(fr))
+            line(*_format_file_result(fr))
         line()
 
     line(_SEP_HEAVY)
 
 
-def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> str:
+def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> list[str]:
     """
-    Return the report line(s) for a single VerifyEntry (without trailing
-    newline).
+    Return the report line(s) for a single VerifyEntry.
 
     `indent` is the leading whitespace for the primary line; the Details section
     indents under its manifest header (4 spaces) while the Issues section sits
@@ -288,21 +297,19 @@ def _format_file_result(fr: VerifyEntry, indent: str = "    ") -> str:
     cont = indent + "   "  # continuation/detail line indent
     path = fr.display_path
     if fr.status == Status.OK:
-        return f"{indent}✓ {path}"
+        return [f"{indent}✓ {path}"]
     if fr.status == Status.MISSING:
-        return f"{indent}❌ missing: {path}"
+        return [f"{indent}❌ missing: {path}"]
     if fr.warning:
-        return f"{indent}⚠️ {failure_label(fr)}: {path}"
+        return [f"{indent}⚠️ {failure_label(fr)}: {path}"]
     if fr.status == Status.MISMATCH:
         paren = failure_paren(fr)
-        if paren:
-            return f"{indent}❌ {failure_label(fr)}: {path}\n{cont}({paren})"
         # A multi-hash (-a all) mismatch has no single parenthetical.
-        return f"{indent}❌ {failure_label(fr)}: {path}"
+        return [f"{indent}❌ {failure_label(fr)}: {path}", *([f"{cont}({paren})"] if paren else [])]
     if fr.status == Status.NEW:
-        return f"{indent}⚠️ new or unknown: {path}"
+        return [f"{indent}⚠️ new or unknown: {path}"]
     # Status.ERROR - the label carries the category; IO errors add the OS text.
     reason = failure_label(fr)
     if fr.error == ErrorKind.IO and fr.detail:
         reason = f"{reason}: {fr.detail}"
-    return f"{indent}🚨 error: {fr.path}\n{cont}({reason})"
+    return [f"{indent}🚨 error: {fr.path}", f"{cont}({reason})"]

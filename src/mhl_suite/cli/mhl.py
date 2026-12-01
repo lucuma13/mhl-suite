@@ -72,6 +72,7 @@ from mhl_suite.cli.toolkit import (
     live_bar,
     log,
     log_error,
+    log_lines,
     log_success,
     log_warning,
     make_parser,
@@ -160,7 +161,23 @@ def print_lines(lines: "Iterable[str]") -> None:
     shows the native separator.
     """
     for line in lines:
-        print(to_terminal_sep(line))
+        _stdout_line(line)
+
+
+def _stdout_line(line: str) -> None:
+    log(to_terminal_sep(line), colour="", stream=sys.stdout)
+
+
+def _stderr_line(line: str) -> None:
+    log(to_terminal_sep(line), colour="", stream=sys.stderr)
+
+
+def _usage(message: str, *, subject: "object | None" = None, hint: "str | None" = None) -> str:
+    """
+    The text of a usage error argparse prints, worded and escaped as an
+    MhlError's.
+    """
+    return str(MhlError(message, subject=subject, hint=hint))
 
 
 def line_sink(verbose: bool, console: "ConsoleLike | None" = None) -> "OnLine | None":
@@ -196,11 +213,11 @@ def _render_status(sl: StatusLine, console: "ConsoleLike | None" = None) -> None
     _LOGGERS.get(severity, log_error)(template.format(target=sl.label), console=console)
     colour = "" if not sl.code else ORANGE if severity == "warning" else RED
     for finding, run in groupby(sl.lines, key=attrgetter("finding")):
-        text = to_terminal_sep("\n".join(line.text for line in run))
+        lines = [to_terminal_sep(line.text) for line in run]
         if finding:
-            log(text, colour=colour, stream=sys.stderr, console=console)
+            log_lines(lines, colour=colour, stream=sys.stderr, console=console)
         else:
-            log(text, colour="", stream=sys.stdout, console=console)
+            log_lines(lines, colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
@@ -265,7 +282,7 @@ def walk_path(*, schema: bool = False, subset_hint: bool = False) -> "Callable[[
         src = existing(value)
         if src.is_file() and src.suffix.lower() not in accepted and not is_chain_file(src):
             hint = _subset_hint(src) if subset_hint else None
-            raise argparse.ArgumentTypeError(f"'{src}' is not {what}" + (f"\n  {hint}" if hint else ""))
+            raise argparse.ArgumentTypeError(_usage(f"is not {what}", subject=src, hint=hint))
         return src
 
     return vet
@@ -291,7 +308,7 @@ def root_path(value: str) -> Path:
     _no_bucket(value, "--root takes a directory")
     src = existing(value)
     if not src.is_dir():
-        raise argparse.ArgumentTypeError(f"'{src}' is not a directory")
+        raise argparse.ArgumentTypeError(_usage("is not a directory", subject=src))
     return src
 
 
@@ -316,7 +333,7 @@ def history_path(verb: str) -> "Callable[[str], str]":
                 and classic_mhls_in(value)
             ):
                 raise argparse.ArgumentTypeError(
-                    f"'{value}' holds classic MHL files but no ASC MHL history\n  {only_asc}"
+                    _usage("holds classic MHL files but no ASC MHL history", subject=value, hint=only_asc)
                 )
             return value
         item = classify(Path(value))
@@ -324,14 +341,14 @@ def history_path(verb: str) -> "Callable[[str], str]":
             return str(item.root)
         dialect = hashlist_dialect(value)
         if dialect == "asc":
+            hint = "Use: mhl verify <file> --root <root_directory>"
             raise argparse.ArgumentTypeError(
-                f"'{value}' is not a generation of an ASC MHL history\n  Use: mhl verify <file> --root <root_directory>"
+                _usage("is not a generation of an ASC MHL history", subject=value, hint=hint)
             )
         if dialect == "classic":
-            raise argparse.ArgumentTypeError(f"'{value}' is a classic MHL manifest\n  {only_asc}")
-        raise argparse.ArgumentTypeError(
-            f"'{value}' is not {'a directory' if verb == 'generate asc' else 'an ASC MHL manifest'}"
-        )
+            raise argparse.ArgumentTypeError(_usage("is a classic MHL manifest", subject=value, hint=only_asc))
+        what = "a directory" if verb == "generate asc" else "an ASC MHL manifest"
+        raise argparse.ArgumentTypeError(_usage(f"is not {what}", subject=value))
 
     return vet
 
@@ -344,7 +361,7 @@ def history_path(verb: str) -> "Callable[[str], str]":
 
 
 def _bucket_refusal(value: str, clause: str) -> str:
-    return f"'{value}' is a bucket URL; {clause}"
+    return _usage(f"is a bucket URL; {clause}", subject=value)
 
 
 def _no_bucket(value: str, clause: str) -> None:
@@ -365,7 +382,7 @@ def bucket_url(value: str) -> BucketUrl:
     try:
         return BucketUrl.parse(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
+        raise argparse.ArgumentTypeError(_usage(str(exc))) from exc
 
 
 def verify_target(value: str) -> "Path | BucketUrl":
@@ -418,7 +435,7 @@ def parse_algorithm_list(value: str, *, resolve: "Callable[[str], str | None]", 
         canonical = resolve(name)
         if canonical is None:
             raise argparse.ArgumentTypeError(
-                f"'{name}' is not a supported algorithm (choose from {', '.join(choices)})"
+                _usage(f"is not a supported algorithm (choose from {', '.join(choices)})", subject=name)
             )
         resolved.append(canonical)
     return list(dict.fromkeys(resolved))
@@ -505,7 +522,7 @@ def combine_selection(parsed: "list[str | list[str]] | None") -> "str | list[str
 
 
 def _notice(message: str) -> None:
-    sys.stderr.write(to_terminal_sep(f"[NOTICE] {message}") + "\n")
+    _stderr_line(f"[NOTICE] {message}")
 
 
 def generate_classic(
@@ -535,7 +552,7 @@ def generate_classic(
     except MhlError as e:
         sys.exit(fail(e))
     for line in result.findings():
-        sys.stderr.write(to_terminal_sep(line) + "\n")
+        _stderr_line(line)
     sys.exit(int(result.code))
 
 
@@ -702,7 +719,7 @@ def _print_bucket_generation(outcome: "BucketGeneration", verbose: bool) -> int:
     print_lines(render_generate_lines(outcome.result.report, verbose, streamed=outcome.result.streamed))
     if verbose:
         for generation in outcome.generations:
-            print(f"Created new generation: {generation}")
+            _stdout_line(f"Created new generation: {generation}")
     return int(outcome.result.generate_code)
 
 
@@ -729,7 +746,7 @@ def generate_classic_bucket(
     except MhlError as e:
         sys.exit(fail(e))
     for line in outcome.result.findings():
-        sys.stderr.write(line + "\n")
+        log(line, colour="", stream=sys.stderr)
     sys.exit(int(outcome.result.code))
 
 
@@ -903,7 +920,7 @@ def _warn_nothing_found(src: "Path | BucketUrl", below: int, hint: "str | None" 
         message = f"No MHL files directly under '{src}' ({below} found below; use -r for recursive search)"
     else:
         message = f"No MHL files found under '{src}'"
-    log_warning(f"{message}\n  {hint}" if hint else message)
+    log_lines([message, f"  {hint}"] if hint else [message], colour=ORANGE, stream=sys.stderr)
 
 
 def _mhls_among(found: "Iterable[object]") -> int:
@@ -1272,7 +1289,7 @@ def _write_report(src: Path, started_at: datetime, manifest_results: "list[Manif
     finished_at = datetime.now().astimezone()
     with open_report(src) as (rf, rp):
         render_report(rf, src, started_at, finished_at, manifest_results, exit_status)
-    print(f"report saved to: {rp}")
+    _stdout_line(f"report saved to: {rp}")
 
 
 # -----------------------------------------------------------------------------
@@ -1351,9 +1368,9 @@ def _print_flatten(result: "FlattenResult", verbose: bool) -> None:
     under -v.
     """
     label = "" if result.subset is None else f" ({result.subset.label})"
-    print(f"Created packing list: {result.packinglist}{label}")
+    _stdout_line(f"Created packing list: {result.packinglist}{label}")
     if verbose:
-        print(f"Updated collection: {result.collection}")
+        _stdout_line(f"Updated collection: {result.collection}")
 
 
 def flatten_subset(subset_paths: "tuple[str, ...]", destination: str, verbose: bool) -> None:
@@ -1431,7 +1448,7 @@ def load_report_root(report_paths: "list[str]", root: "str | None" = None) -> "T
     except MhlError as e:
         return fail(e)
     for label in report.unsupported_labels:
-        sys.stderr.write(f"[WARNING] {label} digests cannot be recorded in an MHL; ignored\n")
+        _stderr_line(f"[WARNING] {label} digests cannot be recorded in an MHL; ignored")
     return report
 
 
@@ -1457,23 +1474,18 @@ def resolve_report_root(
         return fail(e)
     if verbose:
         for rel in resolved.directories:
-            print(to_terminal_sep(f"[SKIP] {rel} (directory)"))
+            _stdout_line(f"[SKIP] {rel} (directory)")
         for rel, reason in resolved.skipped:
-            print(to_terminal_sep(f"[SKIP] {rel} ({reason})"))
+            _stdout_line(f"[SKIP] {rel} ({reason})")
         if not warn_absent_empty_dirs:
             for rel in resolved.absent_empty_directories:
-                print(to_terminal_sep(f"[SKIP] {rel} (empty directory, not on disk)"))
-        sys.stdout.flush()  # the findings below go to stderr: keep them after these in a merged log
+                _stdout_line(f"[SKIP] {rel} (empty directory, not on disk)")
     if warn_absent_empty_dirs and (dirs := resolved.absent_empty_directories):
         noun = "directory" if len(dirs) == 1 else "directories"
-        sys.stderr.write(to_terminal_sep(f"[WARNING] {len(dirs)} missing empty {noun}: {', '.join(dirs)}") + "\n")
+        _stderr_line(f"[WARNING] {len(dirs)} missing empty {noun}: {', '.join(dirs)}")
     for rel, kind in resolved.absent:
-        sys.stderr.write(to_terminal_sep(f"[ERROR] missing {kind}: {rel}") + "\n")
+        _stderr_line(f"[ERROR] missing {kind}: {rel}")
     return int(ExitCode.MISSING) if resolved.absent else resolved
-
-
-def _stderr_line(line: str) -> None:
-    sys.stderr.write(to_terminal_sep(line) + "\n")
 
 
 def refactor_ascmhl(report_paths: "list[str]", verbose: bool, root: "str | None") -> None:
@@ -1488,7 +1500,7 @@ def refactor_ascmhl(report_paths: "list[str]", verbose: bool, root: "str | None"
         except MhlError as e:
             return fail(e)
         if verbose:
-            print(f"Created new generation: {manifest}")
+            _stdout_line(f"Created new generation: {manifest}")
         return 0
 
     run_refactor(report_paths, verbose, write, root=root, records_directories=True)
@@ -1528,8 +1540,7 @@ def report_resolved_sources(resolved: ResolvedSources, verbose: bool) -> int:
     """
     if verbose:
         for rel, reason in resolved.skipped:
-            print(to_terminal_sep(f"[SKIP] {rel} ({reason})"))
-        sys.stdout.flush()  # the findings below go to stderr: keep them after these in a merged log
+            _stdout_line(f"[SKIP] {rel} ({reason})")
     for rel in resolved.missing:
         _stderr_line(f"[ERROR] missing file: {rel}")
     for entry in resolved.size_mismatches:
@@ -1566,7 +1577,7 @@ def refactor_ascmhl_from_mhls(paths: "list[str]", verbose: bool, root: "str | No
         _stderr_line(line)
     if verbose:
         for manifest in manifests:
-            print(f"Created new generation: {manifest}")
+            _stdout_line(f"Created new generation: {manifest}")
     sys.exit(int(verify_exit_code(entries)))
 
 
@@ -1628,9 +1639,9 @@ def rename(old: str, new: str, verbose: bool) -> None:
             changes.append(f"{edit.renamed} {'entry' if edit.renamed == 1 else 'entries'} renamed")
         if edit.rehashed:
             changes.append(f"{edit.rehashed} MHL {'record' if edit.rehashed == 1 else 'records'} re-hashed")
-        print(f"Updated MHL: {edit.path} ({', '.join(changes)})")
+        _stdout_line(f"Updated MHL: {edit.path} ({', '.join(changes)})")
     if verbose and result.generation is not None:
-        print(f"Created new generation: {result.generation}")
+        _stdout_line(f"Created new generation: {result.generation}")
     sys.exit(result.code)
 
 
@@ -1712,7 +1723,7 @@ def hint_algorithm_flag(verbs: "dict[str, tuple[argparse.ArgumentParser, Callabl
             continue
         parser, valid = verbs[key]
         if valid(argv[i + 1]):
-            parser.error(f"unrecognized argument: -h; did you mean '-a {argv[i + 1]}' (-a / --algorithm)?")
+            parser.error(_usage(f"unrecognized argument: -h; did you mean '-a {argv[i + 1]}' (-a / --algorithm)?"))
 
 
 # -----------------------------------------------------------------------------
@@ -1813,7 +1824,7 @@ def _add_parsers(
             return
         if a.output_dir is not None and is_bucket_url(a.output_dir):
             generate_classic_p.error(
-                f"-o '{a.output_dir}' names a bucket; a classic MHL of a directory goes to a directory"
+                _usage(f"-o '{a.output_dir}' names a bucket; a classic MHL of a directory goes to a directory")
             )
         generate_classic(
             a.path,
@@ -2012,9 +2023,8 @@ def _standalone_pair(parser: argparse.ArgumentParser, a: argparse.Namespace) -> 
     if a.root is None:
         return a.path, None
     if not a.path.is_file() or is_chain_file(a.path) or isinstance(classify(a.path), AscmhlHistory):
-        parser.error(
-            f"'{a.path}' is not a standalone ASC MHL manifest\n  --root pairs one with the directory it describes"
-        )
+        hint = "--root pairs one with the directory it describes"
+        parser.error(_usage("is not a standalone ASC MHL manifest", subject=a.path, hint=hint))
     return a.root, a.path
 
 
@@ -2064,7 +2074,9 @@ def _generate_classic_bucket_args(parser: argparse.ArgumentParser, a: argparse.N
     output = None
     if a.output_dir is not None:
         if not is_bucket_url(a.output_dir):
-            parser.error(f"-o '{a.output_dir}' is a directory; a classic MHL of a bucket prefix goes to a prefix of it")
+            parser.error(
+                _usage(f"-o '{a.output_dir}' is a directory; a classic MHL of a bucket prefix goes to a prefix of it")
+            )
         output = bucket_url(a.output_dir)
     if a.algorithm and combine_classic_algorithms(a.algorithm) != [MD5]:
         parser.error(_BUCKET_SEAL_MD5_ONLY)

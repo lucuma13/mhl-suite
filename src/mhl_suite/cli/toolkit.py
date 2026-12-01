@@ -9,6 +9,9 @@ bar, the argparse scaffolding (`make_parser`, the `-e/--exclude` options and the
 Nothing here prints on its own account: the helpers render what a CLI hands them
 and return the exit code to end with; the caller exits. `quiet_broken_pipe`
 alone ends the run itself.
+
+Every line they print is escaped here (osutils.escape_control), so a name that
+carries a line break or an escape sequence cannot pass for a line of the tool's.
 """
 
 import argparse
@@ -20,7 +23,7 @@ import signal
 import sys
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TextIO
+from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -29,10 +32,10 @@ from rich.text import Text
 
 from mhl_suite._exit_codes import WARNINGS, ExitCode, SignalExit
 from mhl_suite.errors import MhlError
-from mhl_suite.osutils import UNENCODABLE, not_found_message, supports_color
+from mhl_suite.osutils import UNENCODABLE, escape_control, not_found_message, supports_color
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Iterable
     from types import FrameType
 
     # What signal.getsignal hands back and signal.signal takes: a handler, a
@@ -83,14 +86,27 @@ def log(
     stream: TextIO | None,
     console: "ConsoleLike | None" = None,
 ) -> None:
+    """Print one line to a stream with colour, or route it through a rich Console (see log_lines)."""
+    log_lines((msg,), colour=colour, stream=stream, console=console)
+
+
+def log_lines(
+    lines: "Iterable[str]",
+    *,
+    colour: str,
+    stream: TextIO | None,
+    console: "ConsoleLike | None" = None,
+) -> None:
     """
-    Print to a stream with colour, or route through a rich Console.
+    Print lines to a stream with colour, in one write, or route them through a
+    rich Console. Each line is escaped, so none can break into more.
 
     If `console` is a rich Console instance, output is routed through it so the
     live progress bar is not disrupted. A write to stderr flushes stdout first:
     stdout is block-buffered when it is not a terminal, and the flush keeps a
     combined log (2>&1) in the order the lines were written.
     """
+    msg = "\n".join(escape_control(line) for line in lines)
     if console is not None:
         # markup=False: filenames contain bracket sequences (e.g. "[26_163234]")
         # that rich would misinterpret as markup tags. highlight=False: prevents
@@ -187,9 +203,11 @@ def _escape_unencodable_output() -> None:
 def fail(error: "Exception | str") -> int:
     """
     Present an engine error and return the exit code to end with: the error's
-    own for an MhlError, else USAGE. The caller exits with it.
+    own for an MhlError, else USAGE. The caller exits with it. An MhlError
+    escapes its own lines; anything else is one line.
     """
-    sys.stderr.write(f"Error: {error}\n")
+    shown = str(error) if isinstance(error, MhlError) else escape_control(str(error))
+    sys.stderr.write(f"Error: {shown}\n")
     return int(error.code) if isinstance(error, MhlError) else int(ExitCode.USAGE)
 
 
@@ -414,6 +432,7 @@ class Bar:
 
     def show(self, text: str, style: str = "cyan") -> None:
         """Rewrite the label line: the heading, then `text` in `style`."""
+        text = escape_control(text)
         self._shown = (text, style)
         self._set_label(text, style)
 
@@ -524,8 +543,19 @@ def live_bar(heading: str) -> "Generator[Bar | NullBar]":
 # -----------------------------------------------------------------------------
 
 
+class _Parser(argparse.ArgumentParser):
+    """
+    An ArgumentParser whose usage errors are escaped line by line: they quote
+    what was typed. A message of several lines escapes its names as it is
+    composed (an MhlError's text does).
+    """
+
+    def error(self, message: str) -> "NoReturn":
+        super().error("\n".join(escape_control(line) for line in message.split("\n")))
+
+
 # Every parser: help is `--help` only (the CLI's global options add it), no -h.
-make_parser = partial(argparse.ArgumentParser, add_help=False)
+make_parser = partial(_Parser, add_help=False)
 
 
 def existing(value: str) -> Path:

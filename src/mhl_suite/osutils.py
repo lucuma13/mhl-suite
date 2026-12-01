@@ -23,6 +23,8 @@ The concerns that live here:
     sealers' one wording for refusing such names; escape_unrecordable() for a
     manifest's free text, and escape_unencodable(), the error handler through
     which every verb prints such a name.
+  * Names on a line - escape_control(): a line as it is printed, the control
+    characters a name may carry escaped.
   * Path text - relative_posix(): the forward-slash relative form manifests
     record; to_terminal_sep(): the one place those paths are rendered with the
     platform separator; supports_color(): whether ANSI colour should be written
@@ -686,17 +688,18 @@ def rename_target_taken(old: "str | os.PathLike[str]", new: "str | os.PathLike[s
     return os.path.basename(os.fspath(new)) in os.listdir(os.path.dirname(os.path.abspath(new)))
 
 
-def normalization_hint(path: "str | os.PathLike[str]") -> "str | None":
+def normalization_hint(path: "str | os.PathLike[str]") -> "list[str] | None":
     """
-    The "did you mean" hint for a path that does not exist while a Unicode-
-    normalization variant of it does, or None when there is no such variant.
+    The "did you mean" hint, as its lines, for a path that does not exist while
+    a Unicode-normalization variant of it does, or None when there is no such
+    variant.
     """
     path = os.fspath(path)
     variant = normalization_variant_on_disk(path)
     if variant is None:
         return None
     shown = variant if os.path.isabs(path) else os.path.relpath(variant)
-    return f"A path with a different Unicode normalization exists - did you mean:\n    {shown}"
+    return ["A path with a different Unicode normalization exists - did you mean:", f"  {shown}"]
 
 
 def not_found_message(path: str) -> str:
@@ -704,8 +707,8 @@ def not_found_message(path: str) -> str:
     The wording for a path that does not exist, with the "did you mean" hint
     when a Unicode-normalization variant of it does.
     """
-    hint = normalization_hint(path)
-    return f"'{path}' not found\n  {hint}" if hint else f"'{path}' not found"
+    lines = [f"'{path}' not found", *(f"  {line}" for line in normalization_hint(path) or ())]
+    return "\n".join(escape_control(line) for line in lines)
 
 
 def normalization_variant_on_disk(path: str) -> str | None:
@@ -778,16 +781,16 @@ def unrecordable_names(rel_paths: "Iterable[str]") -> "list[str]":
     return sorted(found, key=os.fsencode)
 
 
-def unrecordable_names_refusal(names: "Sequence[str]") -> "tuple[str, str]":
+def unrecordable_names_refusal(names: "Sequence[str]") -> "tuple[list[str], str]":
     """
-    The sealers' one wording for refusing unrecordable_names(): (message, hint).
-    Each name is shown as its bytes.
+    The sealers' one wording for refusing unrecordable_names(): (the message's
+    lines, hint). Each name is shown as its bytes.
     """
     plural = len(names) != 1
     lines = [f"{len(names)} {'names' if plural else 'name'} cannot be recorded in an MHL:"]
     lines.extend(f"    {os.fsencode(name)!r}  ({unrecordable(name.rpartition('/')[2])})" for name in names)
     them = "them" if plural else "it"
-    return "\n".join(lines), f"Rename {them}, or exclude {them} with -e, and retry."
+    return lines, f"Rename {them}, or exclude {them} with -e, and retry."
 
 
 def escape_unrecordable(text: str) -> str:
@@ -820,6 +823,30 @@ def _escape(ch: str) -> str:
 
 UNENCODABLE = "mhl_suite.escape"
 codecs.register_error(UNENCODABLE, escape_unencodable)
+
+
+# -----------------------------------------------------------------------------
+# Names on a line
+#
+# A name may hold any character a manifest can record, line breaks included
+# (spec 6.4.8), and a name on disk any byte. Printed as it is, a newline in one
+# starts a line the tool never wrote, and a carriage return or an escape
+# sequence rewrites the line it stands on. So a line is escaped where it is
+# printed, whole: once a name is inside a line, its line break cannot be told
+# from the line's own. Text of several lines escapes each before joining them.
+# What a manifest records is never touched.
+# -----------------------------------------------------------------------------
+
+# C0 with tab, newline and carriage return, DEL, and C1.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+
+
+def escape_control(line: str) -> str:
+    """
+    `line` as it is printed: each control character as \\xNN, the notation a
+    byte that is no text gets. Escaping twice changes nothing.
+    """
+    return _CONTROL.sub(lambda found: _escape(found.group()), line)
 
 
 # -----------------------------------------------------------------------------

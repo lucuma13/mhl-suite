@@ -38,16 +38,26 @@ class TestRendering:
         error = MhlError("already has an ASC MHL history", subject="/data/card", hint="Use `generate` instead.")
         assert str(error) == "'/data/card' already has an ASC MHL history\n  Use `generate` instead."
 
-    def test_multiline_message_indents_continuation_lines_under_error_prefix(self):
+    def test_message_given_as_lines_indents_the_rest_under_the_error_prefix(self):
         error = MhlError(
-            "'a.bin' is empty and cannot be sealed\n'b.bin' is empty and cannot be sealed",
-            hint="Remove any empty files.",
+            ["'a.bin' is empty and cannot be sealed", "'b.bin' is empty and cannot be sealed"],
+            hint=["Remove any empty files.", "Or exclude them."],
         )
         assert str(error) == (
             "'a.bin' is empty and cannot be sealed\n"
             "       'b.bin' is empty and cannot be sealed\n"
-            "  Remove any empty files."
+            "  Remove any empty files.\n"
+            "  Or exclude them."
         )
+
+    def test_line_break_in_a_name_is_never_the_errors_own(self):
+        """Subject, message and hint are one line each unless given as lines; each line is escaped."""
+        odd = "a\nError: b\r\x1b[2K\x7f\x85"
+        shown = "a\\x0aError: b\\x0d\\x1b[2K\\x7f\\x85"
+        error = MhlError(f"is beside '{odd}'", subject=odd, hint=f"rename '{odd}'")
+        assert str(error) == f"'{shown}' is beside '{shown}'\n  rename '{shown}'"
+        assert error.subject == odd
+        assert str(MhlError([odd, odd], hint=[odd])) == f"{shown}\n       {shown}\n  {shown}"
 
     def test_a_path_like_subject_is_rendered_not_repr_d(self):
         assert str(MhlError("not found", subject=Path("/data/card"))) == "'/data/card' not found"

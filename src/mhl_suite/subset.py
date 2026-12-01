@@ -209,10 +209,7 @@ class Subset:
         if len(reasons) == 1:
             typed, reason = reasons[0]
             raise SubsetError(reason, subject=typed, hint=hints[0] if hints else None)
-        raise SubsetError(
-            "\n".join(f"'{typed}' {reason}" for typed, reason in reasons),
-            hint="\n  ".join(hints) or None,
-        )
+        raise SubsetError([f"'{typed}' {reason}" for typed, reason in reasons], hint=hints or None)
 
 
 # -----------------------------------------------------------------------------

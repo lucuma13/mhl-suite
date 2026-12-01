@@ -653,7 +653,7 @@ def _reject_unsealable_names(prefix: str, tree: "_DirItem", files: "list[_FileIt
         scoped = [scope_path(prefix, r) for r in group]
         lines.append(f"{len(group)} names are Unicode-equivalent forms of the same name:")
         lines.extend(f"    {r}  ({r.encode('utf-8')!r})" for r in scoped)
-    raise AscmhlGenerateError("\n".join(lines), hint="Rename the files so no two names are equivalent, and retry.")
+    raise AscmhlGenerateError(lines, hint="Rename the files so no two names are equivalent, and retry.")
 
 
 def _reject_unrecordable_patterns(patterns: "Iterable[str]") -> None:

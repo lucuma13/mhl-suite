@@ -667,18 +667,27 @@ class TestUnrecordableNames:
 
     def test_refusal_shows_each_name_as_bytes_with_its_reason(self):
         message, hint = osutils.unrecordable_names_refusal(["Clips/a\x01.mov", "b\ufffe"])
-        assert message == (
-            "2 names cannot be recorded in an MHL:\n"
-            "    b'Clips/a\\x01.mov'  (control character)\n"
-            "    b'b\\xef\\xbf\\xbe'  (not a character XML allows)"
-        )
+        assert message == [
+            "2 names cannot be recorded in an MHL:",
+            "    b'Clips/a\\x01.mov'  (control character)",
+            "    b'b\\xef\\xbf\\xbe'  (not a character XML allows)",
+        ]
         assert hint == "Rename them, or exclude them with -e, and retry."
         message, hint = osutils.unrecordable_names_refusal(["a\x01.mov"])
-        assert message.splitlines()[0] == "1 name cannot be recorded in an MHL:"
+        assert message[0] == "1 name cannot be recorded in an MHL:"
         assert hint == "Rename it, or exclude it with -e, and retry."
         if os.name != "nt":  # a POSIX name is bytes: the ones on disk are what is shown
             message, _ = osutils.unrecordable_names_refusal(["Clips/ros\udce9.mov"])
-            assert message.splitlines()[1] == "    b'Clips/ros\\xe9.mov'  (not valid UTF-8)"
+            assert message[1] == "    b'Clips/ros\\xe9.mov'  (not valid UTF-8)"
+
+    def test_printed_line_takes_its_control_characters_escaped(self):
+        """C0 with tab and the line breaks, DEL and C1; nothing else, and the backslash stays."""
+        controls = "".join(map(chr, [*range(0x20), *range(0x7F, 0xA0)]))
+        escaped = osutils.escape_control(controls)
+        assert escaped == "".join(f"\\x{ord(ch):02x}" for ch in controls)
+        assert osutils.escape_control(escaped) == escaped
+        plain = "ros\u00e9 \\x0a ~\u00a0\u2028\u2029\u202e"
+        assert osutils.escape_control(plain) == plain
 
     def test_free_text_takes_the_unrecordable_escaped(self):
         text = "excluded: ros\udce9*, a\x01b, c\ufffe;\n\tros\u00e9 kept"

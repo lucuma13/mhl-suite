@@ -586,6 +586,4 @@ def _require_digests(source: SourceMhl, records: "list[MediaRecord]", dialect: s
     can = f"no digest {dialect} can record" + (f" ({', '.join(names)})" if names else "")
     if len(empty) == len(records):
         raise MhlSourceError(f"records {can}", subject=source.path)
-    raise MhlSourceError(
-        "\n".join(f"'{rel}' has {can}" for rel in empty), hint="Exclude them with -e." if names else None
-    )
+    raise MhlSourceError([f"'{rel}' has {can}" for rel in empty], hint="Exclude them with -e." if names else None)

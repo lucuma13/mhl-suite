@@ -280,15 +280,15 @@ class TestRenderReportDetails:
 
 
 class TestFormatFileResult:
-    """_format_file_result is a pure status→string mapper; cover every arm."""
+    """_format_file_result is a pure status→lines mapper; cover every arm."""
 
     def test_ok(self):
-        out = report._format_file_result(VerifyEntry(path="f.mxf", status=Status.OK))
+        out = "\n".join(report._format_file_result(VerifyEntry(path="f.mxf", status=Status.OK)))
         assert "✓" in out
         assert "f.mxf" in out
 
     def test_missing(self):
-        out = report._format_file_result(VerifyEntry(path="f.mxf", status=Status.MISSING))
+        out = "\n".join(report._format_file_result(VerifyEntry(path="f.mxf", status=Status.MISSING)))
         assert "missing" in out
         assert "f.mxf" in out
 
@@ -298,13 +298,13 @@ class TestFormatFileResult:
             status=Status.MISMATCH,
             hashes=[HashComparison(tag="md5", expected="b", computed="a", ok=False)],
         )
-        out = report._format_file_result(fr)
+        out = "\n".join(report._format_file_result(fr))
         assert "hash mismatch: f.mxf" in out
         assert "(calc md5: a | stored md5: b)" in out
 
     def test_size_mismatch_renders_size_parenthetical(self):
         fr = VerifyEntry(path="f.mxf", status=Status.MISMATCH, recorded_size=4170, actual_size=122)
-        out = report._format_file_result(fr)
+        out = "\n".join(report._format_file_result(fr))
         assert "size mismatch: f.mxf" in out
         assert "(calc size: 122 | stored size: 4170)" in out
 
@@ -317,25 +317,25 @@ class TestFormatFileResult:
                 HashComparison(tag="sha1", expected="d", computed="c", ok=False),
             ],
         )
-        out = report._format_file_result(fr)
+        out = "\n".join(report._format_file_result(fr))
         assert "hash mismatch: f.mxf" in out
         assert "\n" not in out  # no single parenthetical second line
 
     def test_new(self):
-        out = report._format_file_result(VerifyEntry(path="f.mxf", status=Status.NEW))
+        out = "\n".join(report._format_file_result(VerifyEntry(path="f.mxf", status=Status.NEW)))
         assert "new or unknown" in out
         assert "f.mxf" in out
 
     def test_io_error_names_kind_and_os_text(self):
         fr = VerifyEntry(path="f.mxf", status=Status.ERROR, error=ErrorKind.IO, detail="boom")
-        out = report._format_file_result(fr)
+        out = "\n".join(report._format_file_result(fr))
         assert "error" in out
         assert "f.mxf" in out
         assert "(cannot verify: boom)" in out
 
     def test_error_reason_comes_from_kind(self):
         fr = VerifyEntry(path="f.mxf", status=Status.ERROR, error=ErrorKind.TRAVERSAL)
-        out = report._format_file_result(fr)
+        out = "\n".join(report._format_file_result(fr))
         assert "error" in out
         assert "f.mxf" in out
         assert "(blocked traversal attempt)" in out
