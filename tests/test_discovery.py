@@ -17,9 +17,16 @@ from hypothesis import HealthCheck, assume, given, settings, strategies
 
 from mhl_suite import discovery
 from mhl_suite.ascmhl_ops import flatten_ascmhl
-from mhl_suite.discovery import AscmhlHistory, ClassicManifest, StandaloneManifest, hashlist_dialect
+from mhl_suite.discovery import (
+    AscmhlHistory,
+    ClassicManifest,
+    StandaloneManifest,
+    UnreadableDirectory,
+    hashlist_dialect,
+)
+from mhl_suite.errors import MhlError
 from mhl_suite.verify import RenderedLine, VerifyReport
-from tests.helpers import make_mhl_with_size, make_package, make_tree
+from tests.helpers import make_mhl_with_size, make_package, make_tree, unlistable
 
 # Minimal ASC MHL v2 manifest body - enough for is_ascmhl_v2()'s header check
 # (namespace + version) to classify a file as ASC MHL during selection. Dedup
@@ -230,6 +237,35 @@ class TestDiscover:
         assert other.path == folder / "legacy.mhl"
         assert discovery.item_root(discovery.classify(folder / "0002.mhl")) == tmp_path / "pkg"
 
+    def test_directory_that_cannot_be_listed_is_an_item_in_its_place(self, tmp_path, monkeypatch):
+        """
+        What it holds was not found, so the search says so - unless it lies in a
+        discovered History's media directory, whose History reports it.
+        """
+        make_tree(
+            tmp_path,
+            {
+                "A001/ascmhl/0001.mhl": _V2_MHL,
+                "A001/Clips/sub": None,
+                "A002": None,
+                "loose/sub": None,
+                "loose/x.mhl": b'<hashlist version="1.1"/>',
+            },
+        )
+        in_history, card, beside = tmp_path / "A001" / "Clips" / "sub", tmp_path / "A002", tmp_path / "loose" / "sub"
+        unlistable(monkeypatch, in_history, card, beside)
+
+        found = discovery.discover(tmp_path, recursive=True)
+        kinds = [AscmhlHistory, UnreadableDirectory, UnreadableDirectory, ClassicManifest]
+        assert [type(item) for item in found] == kinds
+        assert [item.label for item in found] == [str(tmp_path / "A001"), str(card), str(beside), "x.mhl"]
+        targets = discovery.schema_targets(tmp_path, recursive=True)
+        assert [t.path for t in targets if isinstance(t, UnreadableDirectory)] == [in_history, card, beside]
+        assert [item.label for item in discovery.discover(card)] == [str(card)]
+        with pytest.raises(MhlError, match="cannot be read: Permission denied") as excinfo:
+            discovery.all_readable(found)
+        assert (excinfo.value.subject, excinfo.value.code) == (str(card), 1)
+
     def test_a_named_manifest_or_history_folder_classifies_directly(self, tmp_path):
         make_tree(tmp_path, {"pkg/ascmhl/0001.mhl": _V2_MHL, "loose.mhl": b""})
         for src in (tmp_path / "pkg" / "ascmhl" / "0001.mhl", tmp_path / "pkg" / "ascmhl"):
@@ -289,9 +325,10 @@ class TestDiscoverScope:
                 "sub/deeper.mhl": b"",
             },
         )
-        names = {p.name for p in discovery.schema_targets(tmp_path)}
+        names = {p.name for p in discovery.all_readable(discovery.schema_targets(tmp_path))}
         assert names == {"card.mhl", "ascmhl_collection.xml", "0001.mhl", "ascmhl_chain.xml"}
-        assert "deeper.mhl" in {p.name for p in discovery.schema_targets(tmp_path, recursive=True)}
+        below = discovery.all_readable(discovery.schema_targets(tmp_path, recursive=True))
+        assert "deeper.mhl" in {p.name for p in below}
 
 
 class TestDiscoverInvariants:

@@ -22,9 +22,11 @@ from mhl_suite.osutils import UNENCODABLE, current_username, filename_timestamp,
 from mhl_suite.verify import ErrorKind, Status, SubsetScope, VerifyEntry, failure_label, failure_paren
 
 # manifest_status values:
-#   * "ok"        - all files verified (unknown files only warn)
-#   * "failed"    - one or more per-file failures
-#   * "error"     - manifest-level failure (malformed XML, etc.)
+#   * "ok"         - all files verified (unknown files only warn)
+#   * "failed"     - one or more per-file failures
+#   * "error"      - manifest-level failure (malformed XML, etc.)
+#   * "unreadable" - no manifest: a directory the search could not list, with
+#                    the OS's reason as manifest_error
 
 
 @dataclass
@@ -32,8 +34,8 @@ class ManifestResult:
     """Collected results for one manifest file."""
 
     manifest_path: Path
-    manifest_status: str  # "ok" | "failed" | "error"
-    manifest_error: str = ""  # set when manifest_status == "error"
+    manifest_status: str  # "ok" | "failed" | "error" | "unreadable"
+    manifest_error: str = ""  # set when manifest_status is "error" or "unreadable"
     file_results: list[VerifyEntry] = field(default_factory=list)
     subset: "SubsetScope | None" = None
 
@@ -115,7 +117,12 @@ _SEP_LIGHT = "-" * _W
 
 
 def _summary_line(
-    counts: ManifestResult, *, passed: bool, warn_weak: bool = False, n_manifests: int | None = None
+    counts: ManifestResult,
+    *,
+    passed: bool,
+    warn_weak: bool = False,
+    n_manifests: int | None = None,
+    n_unreadable: int = 0,
 ) -> str:
     """
     Build the ' | '-joined verdict line shared by the global summary and each
@@ -161,6 +168,8 @@ def _summary_line(
         parts.append(f"{counts.n_error} error")
     if counts.n_new:
         parts.append(f"{counts.n_new} new or unknown")
+    if n_unreadable:
+        parts.append(f"{n_unreadable} {'directory' if n_unreadable == 1 else 'directories'} unreadable")
     return " | ".join(parts)
 
 
@@ -200,6 +209,9 @@ def render_report(
     line(f"Finished:   {finished_at.astimezone().strftime(fmt)}")
     line()
 
+    unreadable = [mr for mr in manifest_results if mr.manifest_status == "unreadable"]
+    manifest_results = [mr for mr in manifest_results if mr.manifest_status != "unreadable"]
+
     # Aggregate counts across all manifests: every file result folded into one.
     n_manifests = len(manifest_results)
     totals = ManifestResult(src, "", file_results=[fr for mr in manifest_results for fr in mr.file_results])
@@ -208,7 +220,7 @@ def render_report(
     line("Summary")
     line(_SEP_LIGHT)
     passed = exit_status == ExitCode.OK or exit_status in WARNINGS
-    line(_summary_line(totals, passed=passed, warn_weak=True, n_manifests=n_manifests))
+    line(_summary_line(totals, passed=passed, warn_weak=True, n_manifests=n_manifests, n_unreadable=len(unreadable)))
     line()
 
     # -- Issues ---------------------------------------------------------------
@@ -220,6 +232,7 @@ def render_report(
             issue_lines.append(f"🚨 {mr.manifest_path}: {mr.manifest_error or 'manifest-level error'}")
             continue
         issue_lines.extend(_format_file_result(fr, indent="") for fr in mr.file_results if fr.status != Status.OK)
+    issue_lines.extend(f"🚨 unreadable directory: {mr.manifest_path}\n   ({mr.manifest_error})" for mr in unreadable)
 
     if issue_lines:
         line("Issues")

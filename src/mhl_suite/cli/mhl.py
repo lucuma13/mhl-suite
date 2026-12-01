@@ -80,9 +80,13 @@ from mhl_suite.cli.toolkit import (
 )
 from mhl_suite.discovery import (
     AscmhlHistory,
+    ClassicManifest,
     DiscoveredItem,
+    Found,
     StandaloneManifest,
     StatusLine,
+    UnreadableDirectory,
+    all_readable,
     classic_mhls_in,
     classify,
     diff_item,
@@ -92,6 +96,7 @@ from mhl_suite.discovery import (
     infer_subset_targets,
     is_chain_file,
     item_root,
+    report_unreadable,
     schema_check_file,
     schema_targets,
     subset_groups_at,
@@ -138,7 +143,7 @@ from mhl_suite.verify import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
     from mhl_suite.ascmhl_ops import FlattenResult
     from mhl_suite.bucket import BucketGeneration, BucketVerification
@@ -883,7 +888,7 @@ def flatten_bucket_urls(urls: "tuple[str, ...]", destination: str, verbose: bool
 # -----------------------------------------------------------------------------
 
 
-def _item_display_name(item: DiscoveredItem) -> str:
+def _item_display_name(item: Found) -> str:
     """The short name shown on the progress label: the manifest's filename."""
     return item.latest.name if isinstance(item, AscmhlHistory) else item.path.name
 
@@ -901,21 +906,26 @@ def _warn_nothing_found(src: "Path | BucketUrl", below: int, hint: "str | None" 
     log_warning(f"{message}\n  {hint}" if hint else message)
 
 
+def _mhls_among(found: "Iterable[object]") -> int:
+    """How many MHLs a search found, the directories it could not list aside."""
+    return sum(not isinstance(item, UnreadableDirectory) for item in found)
+
+
 def _pass_items(
     src: Path, recursive: bool, manifest: "Path | None" = None, *, subset_hint: bool = False
-) -> "list[DiscoveredItem]":
+) -> "list[Found]":
     """
     The items of a verify or diff pass: `src` paired with `manifest`, the one
-    item, else what discovery finds at `src`. With `subset_hint` (verify), the
-    warning for a directory holding none points at --subset when it lies inside
-    an ASC MHL history.
+    item, else what discovery finds at `src`, the directories it could not list
+    among them. With `subset_hint` (verify), the warning for a directory holding
+    none points at --subset when it lies inside an ASC MHL history.
     """
     if manifest is not None:
         return [StandaloneManifest(path=manifest, root=src)]
     items = discover(src, recursive=recursive)
     if src.is_dir() and not items:
         hint = _subset_hint(src) if subset_hint else None
-        _warn_nothing_found(src, 0 if recursive else len(discover(src, recursive=True)), hint)
+        _warn_nothing_found(src, 0 if recursive else _mhls_among(discover(src, recursive=True)), hint)
     return items
 
 
@@ -965,13 +975,13 @@ def _run(
     items = _pass_items(src, recursive, manifest, subset_hint=True)
     if not items:
         return 0, [], False
-    targets: list[tuple[DiscoveredItem, Subset | None]] = [(item, None) for item in items]
+    targets: list[tuple[Found, Subset | None]] = [(item, None) for item in items]
     code, results = _run_targets(targets, verbose, selection, directory_hashes, _diff_command(src, manifest, recursive))
     return code, results, True
 
 
 def _run_targets(
-    targets: "list[tuple[DiscoveredItem, Subset | None]]",
+    targets: "Sequence[tuple[Found, Subset | None]]",
     verbose: bool,
     selection: "str | list[str] | None" = None,
     directory_hashes: bool = False,
@@ -979,7 +989,8 @@ def _run_targets(
 ) -> "tuple[int, list[ManifestResult]]":
     """
     Execute the verification pass over `targets`: each discovered item with the
-    select subset its run is narrowed to.
+    select subset its run is narrowed to. A directory discovery could not list
+    is reported in its place and the pass goes on.
 
     Returns (exit_status, manifest_results).
 
@@ -1007,10 +1018,11 @@ def _run_targets(
     stays when the pass ends; the summary line prints after it. Otherwise each
     line goes to the stream of its kind (see _render_status).
     """
-    if directory_hashes and any(not isinstance(item, AscmhlHistory | StandaloneManifest) for item, _ in targets):
+    if directory_hashes and any(isinstance(item, ClassicManifest) for item, _ in targets):
         _notice("directory hashes apply to ASC MHLs only; classic MHLs record none")
 
     exit_status = 0
+    mhl_status = 0  # the pass's code over its MHLs alone
     manifest_results: list[ManifestResult] = []
     with live_bar(_VERIFY_HEADING) as bar:
         # Byte weights pace the bar; they come from the items' own parsed
@@ -1045,9 +1057,12 @@ def _run_targets(
             if mr is not None:
                 manifest_results.append(mr)
             exit_status = _pass_code(exit_status, code)
+            if not isinstance(item, UnreadableDirectory):
+                mhl_status = _pass_code(mhl_status, code)
         bar.finish(exit_status)
 
-    _log_summary(exit_status, manifest_results, verbose=verbose, diff_cmd=diff_cmd)
+    unreadable = any(isinstance(item, UnreadableDirectory) for item, _ in targets)
+    _log_summary(mhl_status, manifest_results, verbose=verbose, diff_cmd=diff_cmd, unreadable=unreadable)
     return exit_status, manifest_results
 
 
@@ -1077,6 +1092,15 @@ def _pass_exit_status(codes: "Iterable[int]") -> int:
     return exit_status
 
 
+def _unreadable_closing(failure: "str | None") -> str:
+    """
+    The closing line of a pass that met an unreadable directory: that alone, or
+    after what else failed.
+    """
+    said = f"{failure}, and some directories" if failure else "Some directories"
+    return f"❌ {said} are unreadable. See details above."
+
+
 def _log_summary(
     exit_status: int,
     manifest_results: "list[ManifestResult]",
@@ -1084,14 +1108,20 @@ def _log_summary(
     verbose: bool = False,
     diff_cmd: "str | None" = None,
     subset: bool = False,
+    unreadable: bool = False,
 ) -> None:
     """
     The closing line of a pass: success on stdout, failure on stderr. A subset
-    run's - `subset`, or a manifest result carrying a scope.
+    run's - `subset`, or a manifest result carrying a scope. `exit_status` is
+    the pass's code over its MHLs; `unreadable`, whether it met a directory it
+    could not list.
     """
     subset = subset or any(mr.subset is not None for mr in manifest_results)
     verified = "The selected files have" if subset else "All MHL manifests have"
-    if exit_status == 0:
+    failed = f"Verification failed for some of the {'selected' if subset else 'MHL'} files"
+    if unreadable:
+        log_error(_unreadable_closing(failed if exit_status and exit_status not in WARNINGS else None))
+    elif exit_status == 0:
         # Flag when any manifest relied on non-hash checks (<null>) - the ✨
         # becomes a ⚠️ warning and the qualifier is appended.
         has_size_only = any(mr.n_size_only for mr in manifest_results)
@@ -1113,9 +1143,7 @@ def _log_summary(
     elif exit_status in WARNINGS:
         log_warning(f"⚠️  {verified} been verified, with warnings. See details above.")
     else:
-        log_error(
-            f"❌ Verification failed for some of the {'selected' if subset else 'MHL'} files. See details above.",
-        )
+        log_error(f"❌ {failed}. See details above.")
 
 
 def _schema_check(src: Path, recursive: bool) -> int:
@@ -1126,20 +1154,30 @@ def _schema_check(src: Path, recursive: bool) -> int:
     """
     targets = schema_targets(src, recursive=recursive)
     if not targets:
-        _warn_nothing_found(src, 0 if recursive else len(schema_targets(src, recursive=True)))
+        _warn_nothing_found(src, 0 if recursive else _mhls_among(schema_targets(src, recursive=True)))
         return 0
-    return _close_schema_check([schema_check_file(path, emit=_render_status) for path in targets])
+    codes = [
+        report_unreadable(target, _render_status)
+        if isinstance(target, UnreadableDirectory)
+        else schema_check_file(target, emit=_render_status)
+        for target in targets
+    ]
+    return _close_schema_check(codes, len(targets) - _mhls_among(targets))
 
 
-def _close_schema_check(codes: "list[int]") -> int:
+def _close_schema_check(codes: "list[int]", unreadable: int = 0) -> int:
     """
     The closing line of a schema check over its files' codes, and its exit code.
+    `unreadable` of the codes are directories that could not be listed.
     """
     exit_status = next((code for code in codes if code), 0)
-    if exit_status == 0:
+    failed = "Schema check failed for some of the MHL files"
+    if unreadable:
+        log_error(_unreadable_closing(failed if sum(code != 0 for code in codes) > unreadable else None))
+    elif exit_status == 0:
         log_success("✨️ All MHL files are schema valid.")
     else:
-        log_error("❌ Schema check failed for some of the MHL files. See details above.")
+        log_error(f"❌ {failed}. See details above.")
     return exit_status
 
 
@@ -1217,7 +1255,7 @@ def _subset_targets_at(subset_paths: "tuple[str, ...]", at: Path) -> "list[tuple
     subset (discovery.subset_groups_at); every path must lie inside their data
     set. SubsetError (2) for a PATH holding no MHL.
     """
-    items = discover(at)
+    items = all_readable(discover(at))
     if not items:
         raise SubsetError(f"no MHL files found under '{at}' to verify the subset against")
     level = os.fspath(at if at.is_dir() else item_root(items[0]))
@@ -1261,19 +1299,28 @@ def diff(
         sys.exit(0)
     if patterns and any(isinstance(item, AscmhlHistory | StandaloneManifest) for item in items):
         _notice("exclude patterns apply to classic MHLs only; ASC MHLs use their recorded ignore patterns")
-    sys.exit(_close_diff([diff_item(item, verbose, emit=_render_status, exclude_patterns=patterns) for item in items]))
+    codes = [diff_item(item, verbose, emit=_render_status, exclude_patterns=patterns) for item in items]
+    sys.exit(_close_diff(codes, len(items) - _mhls_among(items)))
 
 
-def _close_diff(codes: "list[int]") -> int:
+def _close_diff(codes: "list[int]", unreadable: int = 0) -> int:
     """
     The closing line of a diff pass over its items' codes, and its exit code:
     the first non-zero one. The line tells found differences from items that
-    could not be diffed at all.
+    could not be diffed at all, and from the `unreadable` of the codes that are
+    directories that could not be listed.
     """
     exit_status = _pass_exit_status(codes)
     differences = any(code in _DIFF_FINDING_CODES for code in codes)
-    undiffable = any(code not in (ExitCode.OK, ExitCode.NEW_FILES, *_DIFF_FINDING_CODES) for code in codes)
-    if exit_status == 0:
+    ran = (ExitCode.OK, ExitCode.NEW_FILES, *_DIFF_FINDING_CODES)
+    undiffable = sum(code not in ran for code in codes) > unreadable
+    if unreadable and undiffable and differences:
+        log_error(_unreadable_closing("Differences found, some MHL files could not be diffed"))
+    elif unreadable and undiffable:
+        log_error(_unreadable_closing("Some MHL files could not be diffed"))
+    elif unreadable:
+        log_error(_unreadable_closing("Differences found for some of the MHL files" if differences else None))
+    elif exit_status == 0:
         log_success("✨️ No differences found.")
     elif exit_status == ExitCode.NEW_FILES:
         log_warning("⚠️  No differences found, but unknown files were found. See details above.")

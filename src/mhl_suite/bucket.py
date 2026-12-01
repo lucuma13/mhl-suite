@@ -67,6 +67,7 @@ from mhl_suite.classic_verify import (
 from mhl_suite.discovery import (
     AscmhlHistory,
     DiskLevels,
+    all_readable,
     discover,
     infer_subset_groups,
     item_root,
@@ -621,10 +622,10 @@ def _manifests_at(
     reach, counted in the mirror, which holds every manifest beneath the prefix.
     """
     with _mirror(store, url, on_phase) as (root, tree):
-        items = discover(root, recursive=recursive)
+        items = all_readable(discover(root, recursive=recursive))
         if not items:
             if on_nothing_found is not None:
-                on_nothing_found(0 if recursive else len(discover(root, recursive=True)))
+                on_nothing_found(0 if recursive else len(all_readable(discover(root, recursive=True))))
             return
         _phase(on_phase, "comparing…")
         for item in items:
@@ -716,7 +717,7 @@ def verify_bucket_subset(
     """
     if at is not None:
         with _mirror(store, at, on_phase) as (root, tree):
-            items = discover(root)
+            items = all_readable(discover(root))
             if not items:
                 raise SubsetError(f"no MHL files found under '{at}' to verify the subset against")
             groups = subset_groups_at(_located_in(at, root, urls), os.fspath(root), items, str(at))
@@ -818,10 +819,10 @@ def schema_check_bucket(
     verify_bucket does.
     """
     with _mirror(store, url, on_phase) as (root, _tree):
-        targets = schema_targets(root, recursive=recursive)
+        targets = all_readable(schema_targets(root, recursive=recursive))
         if not targets:
             if on_nothing_found is not None:
-                on_nothing_found(0 if recursive else len(schema_targets(root, recursive=True)))
+                on_nothing_found(0 if recursive else len(all_readable(schema_targets(root, recursive=True))))
             return []
         _phase(on_phase, "validating…")
         return [

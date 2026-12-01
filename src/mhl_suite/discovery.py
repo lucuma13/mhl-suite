@@ -36,7 +36,7 @@ import os
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeVar
 
 from lxml import etree
 
@@ -45,8 +45,9 @@ from mhl_suite._exit_codes import WARNINGS, ExitCode
 from mhl_suite.ascmhl_history import IgnoreMatcher, collect_recorded, verify_ascmhl
 from mhl_suite.ascmhl_ops import COLLECTION_FILENAME, diff_ascmhl
 from mhl_suite.classic_verify import diff_classic, verify_classic
+from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import is_os_junk
-from mhl_suite.osutils import relative_posix
+from mhl_suite.osutils import relative_posix, unreadable_message
 from mhl_suite.report import ManifestResult
 from mhl_suite.subset import Subset, SubsetError
 from mhl_suite.verify import RenderedLine, VerifyReport, render_diff_tagged, render_verify_tagged
@@ -236,12 +237,54 @@ class StandaloneManifest(_HistoryItem):
 DiscoveredItem = ClassicManifest | AscmhlHistory | StandaloneManifest
 
 
+@dataclass(eq=False)
+class UnreadableDirectory:
+    """
+    A directory the search could not list: the MHLs it may hold were not found.
+    """
+
+    path: Path
+    error: OSError
+
+    @property
+    def label(self) -> str:
+        return str(self.path)
+
+    @property
+    def reason(self) -> str:
+        return unreadable_message(self.path, self.error)
+
+    def weight(self) -> int:
+        return 0
+
+
+Found = DiscoveredItem | UnreadableDirectory  # what a search returns
+
+_T = TypeVar("_T")
+
+
+def all_readable(found: "Iterable[_T | UnreadableDirectory]") -> "list[_T]":
+    """
+    `found` when the search listed every directory, for a caller that cannot go
+    on without one: the first it could not list is an MhlError (1).
+    """
+    kept: list[_T] = []
+    for item in found:
+        if isinstance(item, UnreadableDirectory):
+            raise MhlError(
+                f"cannot be read: {item.error.strerror or item.error}", subject=item.path, code=ExitCode.ERROR
+            ) from item.error
+        kept.append(item)
+    return kept
+
+
 class _Walk(NamedTuple):
     """What one pass over a tree finds (see _walk)."""
 
     mhl_files: list[Path]  # every .mhl, sorted
     history_folders: list[Path]  # every ascmhl/ folder holding a chain
     directory_files: list[Path]  # every chain and collection file
+    unreadable: list[UnreadableDirectory]  # every directory that could not be listed
 
 
 _DIRECTORY_FILENAMES = frozenset({ascmhl_history.CHAIN_FILENAME, COLLECTION_FILENAME})
@@ -253,10 +296,15 @@ def _walk(root: Path, recursive: bool) -> _Walk:
     resource forks (filenames starting with '._'), sorted - plus every ascmhl/
     folder holding a chain file, a recorded History even when its generation
     files are gone, and every chain and collection file. Not `recursive`, the
-    pass covers `root` itself and its own ascmhl/ folder only.
+    pass covers `root` itself and its own ascmhl/ folder only. os.walk passes
+    over a directory it cannot list; `unreadable` keeps each one.
     """
-    walk = _Walk(mhl_files=[], history_folders=[], directory_files=[])
-    for dirpath, dirnames, filenames in os.walk(root):
+    walk = _Walk(mhl_files=[], history_folders=[], directory_files=[], unreadable=[])
+
+    def unreadable(error: OSError) -> None:
+        walk.unreadable.append(UnreadableDirectory(Path(error.filename), error))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         here = Path(dirpath)
         if not recursive:
             dirnames[:] = [d for d in dirnames if d == ascmhl_history.ASCMHL_FOLDER] if here == root else []
@@ -332,12 +380,20 @@ def _history_item(folder: Path) -> AscmhlHistory:
     return AscmhlHistory(root=folder.parent, manifests=_generation_files(folder))
 
 
-def discover(src: Path, *, recursive: bool = False) -> list[DiscoveredItem]:
+_FOLDED = (AscmhlHistory, UnreadableDirectory)  # what a discovered History's media directory takes in
+
+
+def discover(src: Path, *, recursive: bool = False) -> list[Found]:
     """
     Find and classify the manifests at `src` (or `src` itself when it is a file;
     the chain file, like a generation file, stands for its History), sorted by
     path. A directory stands for the manifests whose scope it is and with
     `recursive` for every manifest under it.
+
+    A directory that cannot be listed is an item too, in path order with the
+    manifests: what it holds was not found, and the caller says so. One inside a
+    discovered History's media directory is left to that History, which reports
+    it.
 
     ASC MHL Histories are deduplicated twice over: a History's generations
     verify as one unit, so its ascmhl/ folder contributes a single item however
@@ -361,7 +417,8 @@ def discover(src: Path, *, recursive: bool = False) -> list[DiscoveredItem]:
         return [_history_item(src)]
 
     walk = _walk(src, recursive)
-    items: dict[Path, DiscoveredItem] = {}  # key: classic file path / media directory
+    # key: classic file path / media directory / unreadable directory
+    items: dict[Path, Found] = {}
     for f in walk.mhl_files:
         if _routes_to_ascmhl(f):
             media_dir = f.parent.parent
@@ -372,16 +429,18 @@ def discover(src: Path, *, recursive: bool = False) -> list[DiscoveredItem]:
     for folder in walk.history_folders:
         if folder.parent not in items:
             items[folder.parent] = _history_item(folder)
+    for directory in walk.unreadable:
+        items[directory.path] = directory
 
     scopes = [key for key, item in items.items() if isinstance(item, AscmhlHistory)]
     return [
         items[key]
         for key in sorted(items)
-        if not (isinstance(items[key], AscmhlHistory) and any(scope in key.parents for scope in scopes))
+        if not (isinstance(items[key], _FOLDED) and any(scope in key.parents for scope in scopes))
     ]
 
 
-def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
+def schema_targets(src: Path, *, recursive: bool = False) -> "list[Path | UnreadableDirectory]":
     """
     The files `mhl xsd` validates, sorted by path: for a History's
     chain or generation file, every file of that ascmhl/ folder; for any other
@@ -389,7 +448,8 @@ def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
     directly in it and in its own ascmhl/ folder - with `recursive`, every one
     under it. Each file is still validated on its own, so nothing folds the way
     discover() folds for verify: a nested History's files and a packing list
-    outside any ascmhl/ folder are validated like the rest.
+    outside any ascmhl/ folder are validated like the rest, and every directory
+    that cannot be listed comes back in its place.
     """
     if src.is_file():
         folder = _history_folder_of(src)
@@ -399,7 +459,10 @@ def schema_targets(src: Path, *, recursive: bool = False) -> list[Path]:
     if not src.is_dir():
         return []
     walk = _walk(src, recursive)
-    return sorted([*walk.mhl_files, *walk.directory_files])
+    return sorted(
+        [*walk.mhl_files, *walk.directory_files, *walk.unreadable],
+        key=lambda target: target.path if isinstance(target, UnreadableDirectory) else target,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -792,8 +855,10 @@ _ASCMHL_SCHEMA_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.MALFORMED_XML: ("🚨 Malformed XML: {target} cannot be parsed.", "warning"),
 }
 
-# diff (spec 5.6.3 plus the size check), both dialects: the findings under the
-# status line say which files differ and how.
+_UNREADABLE_RESULTS: dict[int, tuple[str, str]] = {
+    ExitCode.ERROR: ("🚨 Unreadable directory: {target}", "warning"),
+}
+
 _DIFF_RESULTS: dict[int, tuple[str, str]] = {
     ExitCode.OK: ("✅ No differences: {target}", "success"),
     ExitCode.ERROR: ("🚨 Cannot diff: {target}", "warning"),
@@ -852,8 +917,14 @@ def _target(label: str, report: VerifyReport) -> str:
     return f"{label} ({scope.label})"
 
 
+def report_unreadable(item: UnreadableDirectory, emit: "Callable[[StatusLine], None] | None" = None) -> int:
+    """Emit the StatusLine of an unreadable directory; returns its code."""
+    _emit(emit, _UNREADABLE_RESULTS, ExitCode.ERROR, item.label, _findings([item.reason]))
+    return ExitCode.ERROR
+
+
 def verify_item(
-    item: DiscoveredItem,
+    item: Found,
     verbose: bool,
     selection: "str | list[str] | None" = None,
     emit: "Callable[[StatusLine], None] | None" = None,
@@ -886,8 +957,12 @@ def verify_item(
 
     Returns (exit_code, ManifestResult | None). ManifestResult is None when a
     classic item cannot be verified as a manifest at all (unreadable, not one,
-    malformed XML, a standalone ASC MHL manifest met in a walk).
+    malformed XML, a standalone ASC MHL manifest met in a walk). An unreadable
+    directory is 1, with a result that says so.
     """
+    if isinstance(item, UnreadableDirectory):
+        reason = str(item.error.strerror or item.error)
+        return report_unreadable(item, emit), ManifestResult(item.path, "unreadable", reason)
     if isinstance(item, AscmhlHistory):
         return _verify_ascmhl_item(item, verbose, selection, emit, on_bytes, directory_hashes, subset, on_total)
     if isinstance(item, StandaloneManifest):
@@ -1050,7 +1125,7 @@ def diff_status_line(report: VerifyReport, label: str, verbose: bool, kind: Veri
 
 
 def diff_item(
-    item: DiscoveredItem,
+    item: Found,
     verbose: bool,
     emit: "Callable[[StatusLine], None] | None" = None,
     exclude_patterns: "Sequence[str]" = (),
@@ -1061,8 +1136,10 @@ def diff_item(
     diffed alone: a classic manifest against its own folder, a History against
     its media directory, a standalone ASC MHL manifest against the root it was
     paired with. `exclude_patterns` apply to classic manifests only: an ASC MHL
-    manifest records its own ignore patterns.
+    manifest records its own ignore patterns. An unreadable directory is 1.
     """
+    if isinstance(item, UnreadableDirectory):
+        return report_unreadable(item, emit)
     if isinstance(item, AscmhlHistory | StandaloneManifest):
         manifest = item.path if isinstance(item, StandaloneManifest) else None
         report = diff_ascmhl(item.root, history=item.try_history(), manifest=manifest)

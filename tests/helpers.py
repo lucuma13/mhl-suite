@@ -6,6 +6,7 @@ and filesystem models pulled out of the old monolithic CLI test files so the
 test modules can share them without importing each other.
 """
 
+import errno
 import hashlib
 import os
 import re
@@ -82,6 +83,22 @@ def odd_name(parent: Path, name: str, content: bytes | None = b"data") -> Path:
     except (OSError, ValueError) as exc:
         pytest.skip(f"the filesystem does not take this name ({getattr(exc, 'strerror', None) or exc})")
     return path
+
+
+def unlistable(monkeypatch, *directories: Path) -> None:
+    """
+    Make listing each of `directories` fail as for a missing permission: chmod
+    stops neither root nor Windows.
+    """
+    refused = {os.fspath(directory) for directory in directories}
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.fspath(path) in refused:
+            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
 
 
 def sealed_tree(root: Path, spec: dict, *, algorithms=("md5",), **options) -> Path:

@@ -16,7 +16,7 @@ from mhl_suite import __version__, ascmhl_history
 from mhl_suite import hashing as core_hashing
 from mhl_suite.cli import toolkit
 from mhl_suite.testing import seal_helper
-from tests.helpers import make_tree, odd_name
+from tests.helpers import make_tree, odd_name, unlistable
 
 
 def make_card(tmp_path):
@@ -221,6 +221,79 @@ class TestUnreadableHistory:
         assert (rc, out) == (1, "")
         assert err.startswith(f"{status.get(verb, 'Error: ')}'{chain}' cannot be read: Input/output error\n")
         assert sorted(tmp_path.rglob("*")) == before
+
+
+class TestUnreadableDirectory:
+    """
+    A directory the search for MHLs cannot list is reported where its MHLs
+    would have come, by verify, diff and xsd alike: exit 1, the pass going on.
+    """
+
+    @pytest.fixture
+    def shoot(self, mhl, tmp_path, monkeypatch):
+        """Two cards, the second one not to be listed."""
+        shoot = tmp_path / "shoot"
+        make_tree(shoot, {"A001/a.mov": b"aa", "A002/a.mov": b"aa"})
+        assert mhl(["generate", shoot / "A001"])[0] == 0
+        unlistable(monkeypatch, shoot / "A002")
+        return shoot
+
+    @pytest.mark.parametrize(
+        ("verb", "others", "code", "closing"),
+        [
+            ("verify", "", 1, "Some"),
+            ("verify", "changed", 11, "Verification failed for some of the MHL files, and some"),
+            ("diff", "", 1, "Some"),
+            ("diff", "changed", 13, "Differences found for some of the MHL files, and some"),
+            ("diff", "stray", 1, "Some MHL files could not be diffed, and some"),
+            ("diff", "changed stray", 13, "Differences found, some MHL files could not be diffed, and some"),
+            ("xsd", "", 1, "Some"),
+            ("xsd", "stray", 1, "Schema check failed for some of the MHL files, and some"),
+        ],
+    )
+    def test_it_is_reported_and_the_pass_goes_on(self, mhl, shoot, verb, others, code, closing):
+        if "changed" in others:
+            (shoot / "A001" / "a.mov").write_bytes(b"aaaa")
+        if "stray" in others:
+            (shoot / "stray.mhl").write_bytes(b"<x/>")
+        rc, out, err = mhl([verb, "-r", shoot])
+
+        card = shoot / "A002"
+        assert rc == code
+        assert str(shoot / "A001") in out + err  # the other card had its turn
+        assert f"🚨 Unreadable directory: {card}\n'{card}' cannot be read: Permission denied\n" in err
+        assert err.endswith(f"❌ {closing} directories are unreadable. See details above.\n")
+
+    @pytest.mark.parametrize("verb", ["verify", "diff", "xsd"])
+    @pytest.mark.parametrize("unlisted", ["A001", "A001/ascmhl"])
+    def test_the_named_directory_and_its_history_folder_count_too(self, mhl, shoot, monkeypatch, verb, unlisted):
+        unlistable(monkeypatch, shoot / unlisted)
+        options = ["--directory-hashes"] if verb == "verify" else []  # no notice about classic MHLs either
+        rc, out, err = mhl([verb, *options, shoot / "A001"])
+        assert (rc, out) == (1, "")
+        assert err == (
+            f"🚨 Unreadable directory: {shoot / unlisted}\n"
+            f"'{shoot / unlisted}' cannot be read: Permission denied\n"
+            "❌ Some directories are unreadable. See details above.\n"
+        )
+
+    @pytest.mark.parametrize("unlisted", ["A001", "A001/ascmhl"])
+    def test_a_subset_run_at_it_ends_with_the_error(self, mhl, shoot, monkeypatch, unlisted):
+        unlistable(monkeypatch, shoot / unlisted)
+        rc, out, err = mhl(["verify", shoot / "A001", "--subset", shoot / "A001" / "a.mov"])
+        assert (rc, out, err) == (1, "", f"Error: '{shoot / unlisted}' cannot be read: Permission denied\n")
+
+    def test_a_pass_that_does_not_reach_it_says_nothing_of_it(self, mhl, shoot):
+        rc, out, err = mhl(["verify", shoot])
+        assert (rc, out) == (0, "")
+        assert err == f"No MHL files directly under '{shoot}' (1 found below; use -r for recursive search)\n"
+
+    def test_the_report_lists_it(self, mhl, shoot):
+        assert mhl(["verify", "-r", "--report", shoot])[0] == 1
+        log = next(shoot.glob("mhl_report_*.log")).read_text(encoding="utf-8")
+        assert "❌ FAILED | 1 manifest | 1 file | 1 verified | 1 directory unreadable\n" in log
+        assert f"🚨 unreadable directory: {shoot / 'A002'}\n   (Permission denied)\n" in log
+        assert log.count("📄") == 1
 
 
 class TestFileNameEncoding:

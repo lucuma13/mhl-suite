@@ -42,7 +42,15 @@ SURFACE = {
     ],
     "mhl_suite.classic_seal": ["exclude_spec"],  # the -e matcher
     "mhl_suite.classic_verify": ["AscManifestError", "parse_classic_bytes", "parse_classic_manifest"],
-    "mhl_suite.discovery": ["AscmhlHistory", "ClassicManifest", "DiscoveredItem", "discover", "hashlist_dialect"],
+    "mhl_suite.discovery": [
+        "AscmhlHistory",
+        "ClassicManifest",
+        "DiscoveredItem",
+        "UnreadableDirectory",
+        "all_readable",
+        "discover",
+        "hashlist_dialect",
+    ],
     "mhl_suite.errors": ["ExitCode", "MhlError"],
     "mhl_suite.hashing": ["Hasher", "get_hashes"],
     "mhl_suite.ignorelist": ["OS_JUNK_PATTERNS"],
