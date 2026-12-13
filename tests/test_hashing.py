@@ -77,11 +77,13 @@ class TestAdaptiveHashing:
         monkeypatch.setattr(core_hashing, "_probe_read_bw_multi", lambda lanes, n, **kw: read_bw_multi)
         monkeypatch.setattr(core_hashing.os, "cpu_count", lambda: cpu)
 
-    def _spy_pool(self, monkeypatch, *, on_close=None):
+    def _spy_pool(self, monkeypatch, *, on_close=None, before_results=None):
         """
         Record the worker count of every pool the controller starts (one per
         parallel stretch); `on_close` runs right after a pool's queue has been
-        cancelled - the hook the gated jobs below are released from.
+        cancelled - the hook the gated jobs below are released from - and
+        `before_results` each time the controller turns to a pool's results,
+        which is what it does before it judges the pool.
         """
         calls: list[int] = []
         real = core_hashing._Pool
@@ -90,6 +92,11 @@ class TestAdaptiveHashing:
             def __init__(self, jobs, workers, progress, beside=None):
                 calls.append(workers)
                 super().__init__(jobs, workers, progress, beside)
+
+            def results(self, timeout=None):
+                if before_results is not None:
+                    before_results()
+                return super().results(timeout)
 
             def close(self):
                 taken = super().close()
@@ -286,9 +293,11 @@ class TestAdaptiveHashing:
         """
         progress = core_hashing._Progress()
         outcomes: dict[int, str] = {}
+        under_way = threading.Barrier(3)  # the failure comes with all three in flight
 
         def make(i):
             def job(mon):
+                under_way.wait(5)
                 if i == 1:
                     outcomes[i] = "raised"
                     raise OSError("disk gone")
@@ -1226,11 +1235,35 @@ class TestAdaptiveHashing:
         a new pool.
         """
         seen = self._remeasuring(monkeypatch, seq_bws=[1e18, 1e-3], read_multis=[1e30], hash_bw=1e18)
-        calls = self._spy_pool(monkeypatch)
-        # 8 workers: 0 ends first and is judged while 1-8 are in flight; 9 is
-        # the first job never started, so it is the one sequential job before
-        # the re-measure promotes again.
-        jobs, sizes, threads = self._timed_jobs([0.01] + [0.1] * 16)
+        started: set[int] = set()
+        changed = threading.Condition()
+        demoted = threading.Event()
+
+        def pool_is_busy():
+            # Job 0 and the eight files in flight behind it (9), then the
+            # second pool's seven (17): a pool is judged with its workers busy,
+            # however slowly the threads start.
+            with changed:
+                changed.wait_for(lambda: len(started) in (9, 17), 5)
+
+        calls = self._spy_pool(monkeypatch, on_close=demoted.set, before_results=pool_is_busy)
+        # 8 workers: 0 ends first and is judged while 1-8 are in flight, held
+        # there until the demotion; 9 is the first job never started, so it is
+        # the one sequential job before the re-measure promotes again.
+        timed, sizes, threads = self._timed_jobs([0.01] + [0.1] * 16)
+
+        def held(i, job):
+            def wrapped(mon):
+                with changed:
+                    started.add(i)
+                    changed.notify_all()
+                if i:
+                    demoted.wait(5)
+                return job(mon)
+
+            return wrapped
+
+        jobs = [held(i, job) for i, job in enumerate(timed)]
         assert self._run(jobs, sizes, lambda: 1e18, pause=0.02) == list(range(17))
         assert {i for i, t in threads.items() if t is threading.current_thread()} == {9}
         assert calls == [8, 8]
