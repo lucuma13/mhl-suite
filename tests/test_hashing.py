@@ -768,9 +768,12 @@ class TestAdaptiveHashing:
         """
         fd = self._sparse_fd(tmp_path)
         opened: list[float] = []
+        probing = threading.Event()
+        ended: list[float] = []
 
         def fake_open(path, mode):
             opened.append(time.perf_counter())
+            probing.set()
             return self._EndlessFile(fd, delay=0.05)  # slow fakes: the streams' own bytes stay small
 
         monkeypatch.setattr(core_hashing, "open", fake_open, raising=False)
@@ -780,29 +783,26 @@ class TestAdaptiveHashing:
 
         progress = core_hashing._Progress()
         warm = core_hashing._Warmup()
-        stop = threading.Event()
 
         def job(mon):
-            while not stop.is_set():
-                mon(10 * self.MIB)
-                time.sleep(0.01)
+            probing.wait(5)  # the probe counts the job's bytes from its own start
+            mon(100 * self.MIB)
+            time.sleep(0.2)
+            ended.append(time.perf_counter())
             return 0
 
         jobs: list[core_hashing.HashJob[int]] = [job]
         with ThreadPoolExecutor(max_workers=1) as ex:
             warm._fut = ex.submit(warm.run, jobs, progress, float("inf"))
-            threading.Timer(0.25, stop.set).start()
-            start = time.perf_counter()
             try:
                 total = core_hashing._probe_read_bw_multi(
                     [((f"/fake/{i}",), 0) for i in range(4)], 4, companion=(progress, warm)
                 )
             finally:
-                stop.set()
                 os.close(fd)
         assert len(opened) == 4
-        assert max(opened[:3]) - start < 0.1, "three streams start at once beside the running job"
-        assert opened[3] - start >= 0.2, "the fourth only once the job has ended"
+        assert max(opened[:3]) < ended[0], "three streams start beside the running job"
+        assert opened[3] >= ended[0], "the fourth only once the job has ended"
         assert total >= 100 * self.MIB, "the job's bytes count (the slow fakes read a few MiB each at most)"
 
     def test_probe_lanes_interleave_files_from_the_middle_or_the_front(self):
