@@ -17,6 +17,7 @@ import pytest
 from mhl_suite import classic_seal as core_seal
 from mhl_suite import osutils
 from mhl_suite.sorting import sort_key
+from mhl_suite.verify import ErrorKind, Status, VerifyEntry, status_line
 from tests.helpers import _sensitive_fs
 
 
@@ -124,6 +125,18 @@ class TestToTerminalSep:
             osutils.to_terminal_sep("✅ ASC MHL verified: gs://bkt/show/A001")
             == "✅ ASC MHL verified: gs://bkt/show/A001"
         )
+
+    def test_the_os_text_at_the_end_of_a_line_is_left_as_it_is(self, monkeypatch):
+        """A file's line that ends in the OS's error message converts the path alone."""
+        monkeypatch.setattr(osutils.os, "sep", "\\")
+        entry = VerifyEntry("Clips/b.mov", Status.ERROR, error=ErrorKind.IO, detail="Input/output error")
+        assert osutils.to_terminal_sep(status_line(entry)) == "[ERROR] cannot verify Clips\\b.mov: Input/output error"
+        refused = OSError(errno.EIO, "Input/output error")
+        entry.detail = osutils.unreadable_message("Clips/b.mov", refused)
+        assert osutils.to_terminal_sep(status_line(entry)).endswith(
+            ": 'Clips\\b.mov' cannot be read: Input/output error"
+        )
+        assert osutils.to_terminal_sep(osutils.TerminalLine("a/b: ", "c/d").after("x/y ")) == "x\\y a\\b: c/d"
 
 
 class FakeStream:

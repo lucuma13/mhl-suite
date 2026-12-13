@@ -776,9 +776,9 @@ class StatusLine:
 def _findings(texts: "Iterable[str]") -> "list[RenderedLine]":
     """
     Plain text lines - a schema report, a hint, a parse error - as
-    findings.
+    findings, printed as they are.
     """
-    return [RenderedLine(text, finding=True) for text in texts if text]
+    return [RenderedLine(text, finding=True, verbatim=True) for text in texts if text]
 
 
 def _emit(

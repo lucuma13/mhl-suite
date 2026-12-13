@@ -33,7 +33,7 @@ from mhl_suite.cli import mhl as mhl_tool
 from mhl_suite.cli import toolkit
 from mhl_suite.testing import seal_helper
 from mhl_suite.verify import VERIFY_ALL, HashComparison, RenderedLine, Status, VerifyEntry, VerifyReport
-from tests.helpers import _sensitive_fs, get_hash, make_multi_hash_mhl, make_package, make_tree
+from tests.helpers import _sensitive_fs, get_hash, make_multi_hash_mhl, make_package, make_tree, terminal
 
 # -----------------------------------------------------------------------------
 # Module-level helpers
@@ -327,13 +327,13 @@ class TestVerifyTree:
         rc, _, err = mhl(["verify", root, "--directory-hashes"])
         assert rc == 12
         assert f"⚠️  ASC MHL verified, with directory hash mismatches: {root}" in err
-        assert "[WARNING] directory hash mismatch: Clips/" in err
-        assert "[WARNING] directory hash mismatch: ./" in err
+        assert terminal("[WARNING] directory hash mismatch: Clips/") in err
+        assert terminal("[WARNING] directory hash mismatch: ./") in err
         assert "Loose" not in err
         assert "with warnings" in err
         assert "Verification failed" not in err
         rc, _, err = mhl(["verify", "-v", root, "--directory-hashes"])
-        assert (rc, "[WARNING] unknown directory: Loose/" in err) == (12, True)
+        assert (rc, terminal("[WARNING] unknown directory: Loose/") in err) == (12, True)
 
     def test_unknown_files_never_mask_a_later_failure(self, mhl, tmp_path):
         """
@@ -470,8 +470,8 @@ class TestVerifyAlgorithmSelection:
         assert mhl(["generate", "-a", "xxh64", day / "B001"])[0] == 0  # adds xxh64 to the history
         rc, out, _ = mhl(["verify", "-v", "-r", "-a", "xxh64", day])
         assert rc == 0
-        assert "[OK] Clips/a.mov  xxhash64be:" in out
-        assert "[OK] Clips/b.mov  xxh64:" in out
+        assert terminal("[OK] Clips/a.mov  xxhash64be:") in out
+        assert terminal("[OK] Clips/b.mov  xxh64:") in out
 
     def test_default_uses_xxhash_when_md5_is_wrong(self, mhl, tmp_path):
         """md5 deliberately wrong but xxhash correct: the default (xxhash) passes."""
@@ -1018,7 +1018,7 @@ class TestStandaloneManifestVerify:
         assert rc == 0
         assert f"ASC MHL verified: {packing_list.name}" in out
         assert "[OK] a.txt" in out
-        assert "[OK] sub/b.txt" in out
+        assert terminal("[OK] sub/b.txt") in out
         assert "All MHL manifests have been successfully verified" in out
         assert not (copy / "ascmhl").exists()  # nothing written
 
@@ -1722,7 +1722,9 @@ class TestClassicMhlVerifyDispatch:
         assert (rc, mr) == (1, None)
         (status,) = emitted
         assert status.table is discovery._CLASSICMHL_UNREADABLE_RESULTS
-        assert status.lines == [RenderedLine(f"'{classic_mhl}' cannot be read: Permission denied", finding=True)]
+        assert status.lines == [
+            RenderedLine(f"'{classic_mhl}' cannot be read: Permission denied", finding=True, verbatim=True)
+        ]
 
     def test_null_entry_is_counted_as_size_only(self, classic_mhl, monkeypatch):
         """OK <null> results with size_only=True are counted in ManifestResult.n_size_only."""
@@ -2314,7 +2316,7 @@ class TestVerifySubset:
         rc, _, err = mhl(["verify", "--subset", root / "A001" / "C1.mov", "--subset", root / "B002" / "C3.mov"])
         assert rc == 11
         assert f"❌ ASC MHL verification failed: {root} (subset: 2 of 3 files)" in err
-        assert "[ERROR] hash mismatch: B002/C3.mov" in err
+        assert terminal("[ERROR] hash mismatch: B002/C3.mov") in err
         assert "❌ Verification failed for some of the selected files. See details above." in err
 
     def test_paths_are_ordinary_and_the_mhl_is_inferred(self, mhl, tmp_path, monkeypatch):
@@ -2384,7 +2386,7 @@ class TestVerifySubset:
         assert f"✅ ASC MHL verified: {root} (subset: 1 of 3 files)" in out
         assert f"✅ MHL verified: {first.name} (subset: 1 of " in out
         assert f"❌ Verification failed: {second.name} (subset: 1 of " in err
-        assert "[ERROR] hash mismatch: A001/C1.mov" in err
+        assert terminal("[ERROR] hash mismatch: A001/C1.mov") in err
 
     def test_nested_histories_resolve_to_the_closest_one(self, mhl, tmp_path):
         root = tmp_path / "Day01"
@@ -2410,7 +2412,7 @@ class TestVerifySubset:
         (root / "B002" / "late.mov").write_bytes(b"late")  # B002's and the root's pairs move; A001's stands
         rc, out, err = mhl(["verify", "-v", "--subset", root / "A001", "--directory-hashes"])
         assert (rc, err) == (0, "")
-        assert "[OK] A001/" in out
+        assert terminal("[OK] A001/") in out
         assert "[NOTICE] directory hashes" not in out + err
         rc, _, err = mhl(["verify", "--subset", root / "A001" / "C1.mov", "--directory-hashes"])
         assert (rc, "[NOTICE] directory hashes: no directory lies wholly inside the subset" in err) == (0, True)

@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 from mhl_suite import hashing
 from mhl_suite._exit_codes import ExitCode
 from mhl_suite.algorithms import HashCheck
-from mhl_suite.osutils import resolve_on_disk
+from mhl_suite.osutils import TerminalLine, resolve_on_disk
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -206,6 +206,8 @@ class VerifyReport:
     that the run checked sizes rather than hashes, so renderers can distinguish
     a size-only *run* from a size-only *entry* (a classic <null> record inside a
     hash run). `subset` is set when the run was narrowed to a select subset.
+    `load_error` marks the report of an MHL that could not be loaded: its
+    notice is the loader's message, printed as it is.
     """
 
     entries: list[VerifyEntry] = field(default_factory=list)
@@ -214,6 +216,7 @@ class VerifyReport:
     skipped: list[tuple[str, str]] = field(default_factory=list)
     size_only_mode: bool = False
     subset: "SubsetScope | None" = None
+    load_error: bool = False
 
 
 def verify_exit_code(entries: "list[VerifyEntry]", *, size_only: bool = False) -> ExitCode:
@@ -725,7 +728,9 @@ def status_line(entry: VerifyEntry, size_only_mode: bool = False) -> str:
         return _ok_line(entry, size_only_mode)
     label = failure_label(entry)
     if entry.status == Status.ERROR and entry.error == ErrorKind.IO:
-        return f"[ERROR] cannot verify {entry.path}: {entry.detail}"
+        prefix = f"[ERROR] cannot verify {entry.path}: "
+        detail = entry.detail
+        return detail.after(prefix) if isinstance(detail, TerminalLine) else TerminalLine(prefix, detail)
     return f"[{'WARNING' if entry.warning else 'ERROR'}] {label}: {entry.display_path}"
 
 
@@ -750,10 +755,15 @@ class RenderedLine(NamedTuple):
     failure or its detail, what the operator must see - or progress ([SKIP],
     [OK], [NEW]). The CLI sends findings to stderr and progress to stdout,
     whatever the manifest's outcome.
+
+    `verbatim` text is printed as it is: an error's own wording, a schema
+    report, a hint. Its paths are the OS's already, so the terminal rewrites no
+    separator in it.
     """
 
     text: str
     finding: bool
+    verbatim: bool = False
 
 
 def render_verify_lines(report: VerifyReport, verbose: bool) -> list[str]:
@@ -814,7 +824,7 @@ def _render_lines(
     unknown_warns: bool = False,
     list_unknown: bool = False,
 ) -> list[RenderedLine]:
-    out = [RenderedLine(notice, finding=True) for notice in report.notices]
+    out = [RenderedLine(notice, finding=True, verbatim=report.load_error) for notice in report.notices]
     progress: list[str] = []
     if verbose and not streamed:
         progress.extend(f"[SKIP] {path} ({reason})" for path, reason in report.skipped)

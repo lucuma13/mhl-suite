@@ -17,7 +17,7 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import hashing, refactor_mhl
-from tests.helpers import make_tree
+from tests.helpers import make_tree, terminal
 
 NS = "{urn:ASC:MHL:v2.0}"
 FILES = {"Clips/a.mov": b"data of a", "b.txt": b"data of b"}
@@ -142,8 +142,8 @@ class TestRefactorMhlContract:
             assert lines[0] == "[SKIP] .DS_Store (OS metadata)"
             lines = lines[1:]
         assert [line.split("  ")[0] for line in lines[:2]] in (
-            ["[OK] Clips/a.mov", "[OK] b.txt"],
-            ["[NEW] Clips/a.mov", "[NEW] b.txt"],
+            [terminal("[OK] Clips/a.mov"), "[OK] b.txt"],
+            [terminal("[NEW] Clips/a.mov"), "[NEW] b.txt"],
         )
         assert lines[2].startswith("Created ")
 
@@ -237,8 +237,8 @@ class TestRefactorAscFromMhl:
         assert (rc, err) == (0, "")
         digests = _digests(b"data of a")
         assert out.splitlines()[:3] == [
-            "[NEW] Clips/a.mov",
-            f"[OK] Clips/a.mov  md5: {digests['md5']}  xxh64: {digests['xxhash64be']}",
+            terminal("[NEW] Clips/a.mov"),
+            terminal(f"[OK] Clips/a.mov  md5: {digests['md5']}  xxh64: {digests['xxhash64be']}"),
             "[NEW] b.txt",
         ]
         gen1, gen2 = _generations(card)

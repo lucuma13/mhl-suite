@@ -1081,7 +1081,7 @@ def verify_ascmhl(
         if history is None:
             history = load_history(root) if manifest is None else load_manifest(manifest, root)
     except HistoryError as err:
-        return VerifyReport(code=err.code, notices=[str(err)])
+        return VerifyReport(code=err.code, notices=[str(err)], load_error=True)
 
     ignore = IgnoreMatcher(history)
     recorded = collect_recorded(history, ignore)

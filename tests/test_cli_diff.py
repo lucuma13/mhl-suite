@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from tests.helpers import make_tree
+from tests.helpers import make_tree, terminal
 
 
 def generation_count(root):
@@ -167,7 +167,7 @@ class TestDiffClassic:
         manifest = next(root.glob("*.mhl"))
         rc, _, err = mhl(["diff", "-v", manifest])
         assert rc == 21
-        assert "[WARNING] unknown file: Proxy/a.mp4" in err
+        assert terminal("[WARNING] unknown file: Proxy/a.mp4") in err
         assert "[WARNING] unknown file: notes.txt" in err
         rc, out, err = mhl(["diff", "-v", "-e", "Proxy/", "-e", "notes.txt", manifest])
         assert (rc, err) == (0, "")

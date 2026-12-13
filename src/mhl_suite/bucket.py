@@ -760,11 +760,11 @@ def _classic_report(run: "Callable[[], VerifyReport]") -> "tuple[VerifyReport, V
     except AscManifestError:
         return VerifyReport(code=ExitCode.ERROR), "standalone"
     except MalformedManifestError as exc:
-        return VerifyReport(code=ExitCode.MALFORMED_XML, notices=[exc.reason]), "classic"
+        return VerifyReport(code=ExitCode.MALFORMED_XML, notices=[exc.reason], load_error=True), "classic"
     except NotManifestError:
         return VerifyReport(code=ExitCode.ERROR), "classic"
     except UnreadableManifestError as exc:
-        return VerifyReport(code=ExitCode.ERROR, notices=[str(exc)]), "classic"
+        return VerifyReport(code=ExitCode.ERROR, notices=[str(exc)], load_error=True), "classic"
 
 
 def _verify_classic_object(

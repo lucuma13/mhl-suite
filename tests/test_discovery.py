@@ -553,7 +553,9 @@ class TestStandaloneManifestItem:
         code, _mr = discovery.verify_item(item, verbose=False, emit=emitted.append)
         assert code == 1
         (line,) = emitted
-        assert line.lines == [RenderedLine(f"'{item.path}' cannot be read: Permission denied", finding=True)]
+        assert line.lines == [
+            RenderedLine(f"'{item.path}' cannot be read: Permission denied", finding=True, verbatim=True)
+        ]
 
 
 class TestItemWeights:

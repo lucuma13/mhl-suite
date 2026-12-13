@@ -33,6 +33,11 @@ from tests.helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report,
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def _native(paths):
+    """The fixtures' macOS paths as the platform spells them: the parser hands them to os.path."""
+    return [os.path.normpath(p) for p in paths]
+
+
 class TestParse:
     @pytest.mark.parametrize("suffix", ["txt", "csv"])
     def test_shotput_fixture(self, suffix):
@@ -41,7 +46,7 @@ class TestParse:
         opt-in setting) with every checksum type selected and two destinations.
         """
         report = parse_report(str(FIXTURES / f"shotputpro_report_example.{suffix}"))
-        assert report.destinations == ["/Volumes/RAID/Transfer", "/Volumes/SHUTTLE/Transfer"]
+        assert report.destinations == _native(["/Volumes/RAID/Transfer", "/Volumes/SHUTTLE/Transfer"])
         assert [i.source.path.rsplit("/", 1)[-1] for i in report.items] == [
             "Clip 2.mov",
             "Clip 2.xml",
@@ -80,15 +85,17 @@ class TestParse:
     def test_offshoot_fixture(self):
         report = parse_report(str(FIXTURES / "offshoot_report_example.txt"))
         assert (report.tool, report.app_version) == ("OffShoot", "26.2.2 (2045)")
-        assert report.destinations == ["/Volumes/RAID/Transfer"]
-        assert [i.source.path for i in report.items] == [
-            "/Volumes/CARD_A001/Transfer/subfolder/Clip 2.mov",
-            "/Volumes/CARD_A001/Transfer/subfolder/Clip 2.xml",
-            "/Volumes/CARD_A001/Transfer/Clip 1.mov",
-            "/Volumes/CARD_A001/Transfer/Clip 1.xml",
-        ]
+        assert report.destinations == _native(["/Volumes/RAID/Transfer"])
+        assert _native(i.source.path for i in report.items) == _native(
+            [
+                "/Volumes/CARD_A001/Transfer/subfolder/Clip 2.mov",
+                "/Volumes/CARD_A001/Transfer/subfolder/Clip 2.xml",
+                "/Volumes/CARD_A001/Transfer/Clip 1.mov",
+                "/Volumes/CARD_A001/Transfer/Clip 1.xml",
+            ]
+        )
         first = report.items[0]
-        assert [d.path for d in first.destinations] == ["/Volumes/RAID/Transfer/subfolder/Clip 2.mov"]
+        assert _native(d.path for d in first.destinations) == _native(["/Volumes/RAID/Transfer/subfolder/Clip 2.mov"])
         # `Hash:` is labelled by the header's `Hash type: XXH64BE`; the extra `md5:` line rides along.
         assert first.destinations[0].digests == {"xxh64": "2ca6c1a89b2fba1a", "md5": "231fac30f3857071ae4e3f2b00fff7f7"}
         assert report.unsupported_labels == []
@@ -402,7 +409,7 @@ class TestJob:
         report = load_job(paths)
         assert report.name == f"shotputpro_report_example.{first} and shotputpro_report_example.{other}"
         assert report.app_version == "2026.3.1"  # the .txt's
-        assert report.destinations == ["/Volumes/RAID/Transfer", "/Volumes/SHUTTLE/Transfer"]  # the .txt's, explicit
+        assert report.destinations == _native(["/Volumes/RAID/Transfer", "/Volumes/SHUTTLE/Transfer"])  # the .txt's
         entry = report.items[-1].destinations[0]
         assert entry.modified == datetime.fromisoformat("2026-09-15T19:33:34+01:00")  # the .csv's, exact
         assert "reports shotputpro_report_example" in report.provenance({})

@@ -6,7 +6,7 @@ the wording rule holds wherever an error is raised from; these pin the shape
 and the exit code each kind carries.
 """
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -60,7 +60,7 @@ class TestRendering:
         assert str(MhlError([odd, odd], hint=[odd])) == f"{shown}\n       {shown}\n  {shown}"
 
     def test_a_path_like_subject_is_rendered_not_repr_d(self):
-        assert str(MhlError("not found", subject=Path("/data/card"))) == "'/data/card' not found"
+        assert str(MhlError("not found", subject=PurePosixPath("/data/card"))) == "'/data/card' not found"
 
 
 class TestExitCodes:

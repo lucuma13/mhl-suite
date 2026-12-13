@@ -16,7 +16,14 @@ import xxhash
 from lxml import etree
 
 from mhl_suite import hashing
-from tests.helpers import REPORT_CREATED, REPORT_MODIFIED, make_offshoot_report, make_shotput_report, make_tree
+from tests.helpers import (
+    REPORT_CREATED,
+    REPORT_MODIFIED,
+    make_offshoot_report,
+    make_shotput_report,
+    make_tree,
+    terminal,
+)
 
 # (tool, report suffix) pairs `report_job` can render; the ShotPut ones take
 # several destinations, an OffShoot log describes exactly one. "shotput-files"
@@ -172,12 +179,12 @@ class TestRefactorContract:
         lines = out.splitlines()
         assert lines[:3] == [
             "[SKIP] Clips (directory)",
-            "[SKIP] Clips/empty (directory)",
+            terminal("[SKIP] Clips/empty (directory)"),
             "[SKIP] .DS_Store (OS metadata)",
         ]
         assert [line.split("  ")[0] for line in lines[3:5]] in (
-            ["[OK] Clips/a.mov", "[OK] b.txt"],
-            ["[NEW] Clips/a.mov", "[NEW] b.txt"],
+            [terminal("[OK] Clips/a.mov"), "[OK] b.txt"],
+            [terminal("[NEW] Clips/a.mov"), "[NEW] b.txt"],
         )
         assert lines[5].startswith("Created ")
 
@@ -235,7 +242,7 @@ class TestRefactorContract:
         (dest / "Clips" / "empty").rmdir()
         shutil.rmtree(dest / "General")
         rc, out, err = dialect.refactor("-v", report)
-        absent = ["Clips/empty", "General", "General/Sony", "General/Sony/Planning"]
+        absent = [terminal(rel) for rel in ("Clips/empty", "General", "General/Sony", "General/Sony/Planning")]
         assert rc == 0
         assert len(dialect.manifests(dest)) == 1
         if dialect.records_directories:
@@ -253,7 +260,7 @@ class TestRefactorContract:
         rc, _, err = dialect.refactor(report)
         assert rc == 0
         if dialect.records_directories:
-            assert err.splitlines() == ["[WARNING] 1 missing empty directory: Clips/empty"]
+            assert err.splitlines() == [terminal("[WARNING] 1 missing empty directory: Clips/empty")]
         else:
             assert err == ""
 
@@ -296,7 +303,7 @@ class TestRefactorContract:
         assert rc == 0
         assert len(dialect.manifests(shuttle)) == 1
         if dialect.records_directories:
-            assert err.splitlines() == ["[WARNING] 3 missing empty directories: SONY, SONY/PRO, SONY/PRO/LUT"]
+            assert err.splitlines() == [terminal("[WARNING] 3 missing empty directories: SONY, SONY/PRO, SONY/PRO/LUT")]
         else:
             assert err == ""
 
@@ -312,7 +319,7 @@ class TestRefactorContract:
         assert (rc, out) == (10, "")
         assert err.splitlines() == [
             "[ERROR] missing directory: Clips",
-            "[ERROR] missing file: Clips/a.mov",
+            terminal("[ERROR] missing file: Clips/a.mov"),
             "[ERROR] missing file: b.txt",
         ]
         assert dialect.manifests(dest) == []

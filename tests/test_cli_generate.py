@@ -14,7 +14,7 @@ from mhl_suite import hashing as core_hashing
 from mhl_suite.ascmhl_history import load_history
 from mhl_suite.cli import mhl as mhl_tool
 from mhl_suite.cli import toolkit
-from tests.helpers import make_tree, odd_name
+from tests.helpers import make_tree, odd_name, terminal
 
 
 def generation_count(root):
@@ -114,7 +114,7 @@ class TestGenerate:
         rc, out, _ = mhl(["generate", root, "--directory-hashes"])
         assert rc == 0
         assert "<roothash>" in max((root / "ascmhl").glob("*.mhl")).read_text()
-        assert "[NEW] Empty/" in out
+        assert terminal("[NEW] Empty/") in out
 
     def test_exclude_option_is_recorded_and_applied(self, mhl, tmp_path):
         root = tmp_path / "card"
@@ -613,7 +613,7 @@ class TestGenerateSubset:
         monkeypatch.chdir(tmp_path)
         rc, out, err = mhl(["generate", "-v", "Day01", "--subset", "Day01/A001/C2.mov"])
         assert (rc, err) == (0, "")
-        assert "[NEW] A001/C2.mov" in out
+        assert terminal("[NEW] A001/C2.mov") in out
         assert out.count("Created new generation:") == 2
         assert (generation_count(root / "A001"), generation_count(root / "B002"), generation_count(root)) == (3, 2, 2)
         assert "<hashlistreference>" in max((root / "ascmhl").glob("*.mhl")).read_text()

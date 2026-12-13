@@ -570,8 +570,9 @@ class TestSealAtomicCollision:
         can construct known collision filenames without repeating the patch.
         """
         fixed = datetime(2025, 6, 1, 12, 0, 0, tzinfo=UTC)
+        tzset = getattr(time, "tzset", lambda: None)  # POSIX only: Windows keeps its own zone
         monkeypatch.setenv("TZ", "Etc/GMT-2")  # POSIX inverts the sign: this is GMT+2
-        time.tzset()
+        tzset()
 
         class _Info:
             ts = "2025-06-01_120000Z"
@@ -583,7 +584,7 @@ class TestSealAtomicCollision:
                 yield _Info()
         finally:
             monkeypatch.undo()
-            time.tzset()
+            tzset()
 
     def test_no_collision_writes_primary_path(self, mhl, tmp_path):
         """Under no collision the manifest lands at the bare timestamped name."""

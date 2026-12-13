@@ -335,8 +335,8 @@ class TestFlattenBucket:
         rc, out, err = mhl(["flatten", URL, str(out_dir), "-v"])
         assert (rc, err) == (0, "")
         assert re.fullmatch(
-            rf"Created packing list: {re.escape(str(out_dir))}/packinglist__\S+\.mhl\n"
-            rf"Updated collection: {re.escape(str(out_dir))}/ascmhl_collection.xml\n",
+            rf"Created packing list: {re.escape(os.path.join(out_dir, 'packinglist__'))}\S+\.mhl\n"
+            rf"Updated collection: {re.escape(os.path.join(out_dir, 'ascmhl_collection.xml'))}\n",
             out,
         )
         (packinglist,) = out_dir.glob("*.mhl")

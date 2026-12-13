@@ -54,6 +54,11 @@ def statuses(report):
     return {e.path: e.status for e in report.entries}
 
 
+def terminal(line: str) -> str:
+    """A line of local paths as the terminal shows it: with the platform's separator."""
+    return line.replace("/", os.sep)
+
+
 def make_tree(root: Path, spec: dict):
     """Create a directory tree from a {relpath: bytes_or_None_for_dir} spec."""
     root.mkdir(parents=True, exist_ok=True)
@@ -373,7 +378,7 @@ def make_shotput_report(
                     "N/A",
                 ]
                 lines.append(",".join(f'"{v}"' if "," in v else v for v in row))
-        report_path.write_text("\n".join(lines) + "\n")
+        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return report_path
 
     created, modified = (_local_date(d, day_first) for d in (REPORT_CREATED, REPORT_MODIFIED))
@@ -399,7 +404,7 @@ def make_shotput_report(
         + "".join(f"\t\tDestination {n}: {d}\n" for n, d in enumerate(destination_roots, start=1))
         + "\n"
     )
-    report_path.write_text(header + "".join(blocks))
+    report_path.write_text(header + "".join(blocks), encoding="utf-8")
     return report_path
 
 
@@ -431,6 +436,7 @@ def make_offshoot_report(
         f"Source: {source_root}\nDestination: {destination_root}\n\nPreset: \n\n"
         "Started: 18/09/2026, 00:10:16\nFinished: 18/09/2026, 00:10:16\nDuration: 0.1 seconds\n\n"
         f"Total Files Transferred: {len(rel_paths)}\nHash type: {hash_type}\nVerification mode: Transfer\n\n\n"
-        "Status: Success\n\n-- Transferred files --\n" + "\n".join(blocks)
+        "Status: Success\n\n-- Transferred files --\n" + "\n".join(blocks),
+        encoding="utf-8",
     )
     return report_path

@@ -155,21 +155,33 @@ if TYPE_CHECKING:
 # -----------------------------------------------------------------------------
 
 
+class _Run:
+    """What the sinks below know of the run in hand; set by parse_and_run."""
+
+    bucket = False
+
+
+def _terminal(line: str) -> str:
+    """
+    `line` as the terminal shows it: paths are stored forward-slash and a local
+    one is shown with the native separator. A bucket's object names keep their
+    slashes on every platform.
+    """
+    return line if _Run.bucket else to_terminal_sep(line)
+
+
 def print_lines(lines: "Iterable[str]") -> None:
-    """
-    Print rendered report lines; paths are stored forward-slash, the terminal
-    shows the native separator.
-    """
+    """Print rendered report lines."""
     for line in lines:
         _stdout_line(line)
 
 
 def _stdout_line(line: str) -> None:
-    log(to_terminal_sep(line), colour="", stream=sys.stdout)
+    log(_terminal(line), colour="", stream=sys.stdout)
 
 
 def _stderr_line(line: str) -> None:
-    log(to_terminal_sep(line), colour="", stream=sys.stderr)
+    log(_terminal(line), colour="", stream=sys.stderr)
 
 
 def _usage(message: str, *, subject: "object | None" = None, hint: "str | None" = None) -> str:
@@ -187,7 +199,7 @@ def line_sink(verbose: bool, console: "ConsoleLike | None" = None) -> "OnLine | 
     """
     if not verbose:
         return None
-    return lambda line: log(to_terminal_sep(line), colour="", stream=sys.stdout, console=console)
+    return lambda line: log(_terminal(line), colour="", stream=sys.stdout, console=console)
 
 
 # -----------------------------------------------------------------------------
@@ -213,7 +225,7 @@ def _render_status(sl: StatusLine, console: "ConsoleLike | None" = None) -> None
     _LOGGERS.get(severity, log_error)(template.format(target=sl.label), console=console)
     colour = "" if not sl.code else ORANGE if severity == "warning" else RED
     for finding, run in groupby(sl.lines, key=attrgetter("finding")):
-        lines = [to_terminal_sep(line.text) for line in run]
+        lines = [line.text if line.verbatim else _terminal(line.text) for line in run]
         if finding:
             log_lines(lines, colour=colour, stream=sys.stderr, console=console)
         else:
@@ -1679,6 +1691,7 @@ def parse_and_run(parser: argparse.ArgumentParser) -> None:
     args = parser.parse_args()
     if not hasattr(args, "verbose"):
         args.verbose = False
+    _Run.bucket = any(is_bucket_url(arg) for arg in sys.argv[1:])
     args.func(args)
 
 

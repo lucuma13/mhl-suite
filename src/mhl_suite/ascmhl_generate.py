@@ -84,6 +84,7 @@ from mhl_suite.errors import MhlError
 from mhl_suite.ignorelist import OS_JUNK_PATTERNS
 from mhl_suite.osutils import (
     DirNode,
+    TerminalLine,
     colliding_identity_groups,
     current_username,
     discard,
@@ -469,7 +470,7 @@ class GenerateResult:
     report: VerifyReport
     generate_code: ExitCode
     manifests_written: "list[Path]" = field(default_factory=list)
-    write_failures: "list[str]" = field(default_factory=list)
+    write_failures: "list[TerminalLine]" = field(default_factory=list)
     # Whether the per-file lines already reached an `on_line` sink as the run
     # produced them, so `lines` does not repeat them.
     streamed: bool = False
@@ -1131,7 +1132,9 @@ def _write_generation(level: _Level, manifest: ManifestOut, op_start: datetime, 
         # A manifest written but not chained would load as unchained (34):
         # leave nothing behind.
         discard(manifest_path)
-        result.write_failures.append(f"cannot write new generation {manifest_path}: {exc.strerror or exc}")
+        result.write_failures.append(
+            TerminalLine(f"cannot write new generation {manifest_path}: ", str(exc.strerror or exc))
+        )
         return
     level.manifest_path = manifest_path
     level.manifest_c4 = c4_digest
@@ -1306,7 +1309,7 @@ def generate_ascmhl(
     # an otherwise clean run that could not record its results.
     result.generate_code = verify_exit_code(entries)
     if result.write_failures:
-        result.report.notices.extend(f"[WARNING] {failure}" for failure in result.write_failures)
+        result.report.notices.extend(failure.after("[WARNING] ") for failure in result.write_failures)
         if result.generate_code == ExitCode.OK:
             result.generate_code = ExitCode.ERROR
     return result

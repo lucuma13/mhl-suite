@@ -240,14 +240,35 @@ def _stat_or_none(path: str) -> "os.stat_result | None":
 # -----------------------------------------------------------------------------
 
 
+class TerminalLine(str):
+    """
+    A line that ends in text of the OS's own, an error message: `line`, then
+    `os_text`. to_terminal_sep converts the first and leaves the second as it
+    is, so "Input/output error" keeps its slash.
+    """
+
+    os_text_at: int
+
+    def __new__(cls, line: str, os_text: str) -> "TerminalLine":
+        self = super().__new__(cls, line + os_text)
+        self.os_text_at = len(line)
+        return self
+
+    def after(self, prefix: str) -> "TerminalLine":
+        """This line with `prefix` in front of it."""
+        return TerminalLine(prefix + self[: self.os_text_at], self[self.os_text_at :])
+
+
 def to_terminal_sep(text: str) -> str:
     """
     Convert forward slashes to the platform separator for terminal display; a
-    no-op where os.sep is already '/' or for a cloud URL.
+    no-op where os.sep is already '/' or for a cloud URL. The OS's text at the
+    end of a TerminalLine is not converted.
     """
     if os.sep == "/" or "gs://" in text:
         return text
-    return text.replace("/", os.sep)
+    cut = text.os_text_at if isinstance(text, TerminalLine) else len(text)
+    return text[:cut].replace("/", os.sep) + text[cut:]
 
 
 def relative_posix(path: str, base: str) -> str:
@@ -667,9 +688,9 @@ def resolve_on_disk(
     return current
 
 
-def unreadable_message(path: "str | os.PathLike[str]", exc: OSError) -> str:
+def unreadable_message(path: "str | os.PathLike[str]", exc: OSError) -> TerminalLine:
     """The one wording for a path the OS refused to read: its strerror, or the exception text when there is none."""
-    return f"'{path}' cannot be read: {exc.strerror or exc}"
+    return TerminalLine(f"'{path}' cannot be read: ", str(exc.strerror or exc))
 
 
 def rename_target_taken(old: "str | os.PathLike[str]", new: "str | os.PathLike[str]") -> bool:
